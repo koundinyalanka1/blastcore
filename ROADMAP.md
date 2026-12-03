@@ -299,7 +299,7 @@ NTSC presets run before libretro pixel packing. The 320-pixel and 256-pixel mode
 
 ### 2026-12-03 · CI audio pacing and save formats
 
-Ubuntu run 47157108656 recorded 39.73 fps during the audio test’s 500 ms sampling window. The test now waits for each device batch and checks emulated frame count against sample demand and queue capacity. `cargo +stable test --offline --all-features --lib audio_is_resampled` passed on macOS. Both baseline scripts now keep the Apple silicon Homebrew tools on PATH. M14h keeps Blastcore’s native save formats. Automatic GPGX imports are deferred because cartridges differ in SRAM mapping and EEPROM support. Commercial save cross-loading was **not run**.
+Ubuntu run 47157108656 recorded 39.73 fps during the audio test’s 500 ms sampling window. The test now waits for each device batch and checks emulated frame count against sample demand and queue capacity. `cargo +stable test --offline --all-features --lib audio_is_resampled` passed on macOS. The next Ubuntu run passed. Hosted macOS then reported “Missing prerequisite: cargo”. Both baseline scripts now retain the runner’s PATH and honour CARGO_HOME. M14h keeps Blastcore’s native save formats. Automatic GPGX imports are deferred because cartridges differ in SRAM mapping and EEPROM support. Commercial save cross-loading was **not run**.
 
 ### 2026-12-03 · M14a–M14e: Blastcore as RetroPal's Sega core
 

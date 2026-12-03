@@ -7,7 +7,7 @@ if [[ ! -f Cargo.toml || ! -f tests/libretro_smoke.c ]]; then
     exit 2
 fi
 . scripts/env.sh
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
 # Explicit host target prevents inherited cross-compilation settings from
 # selecting another platform's library. Keep every generated artifact below target/.
