@@ -1,0 +1,7 @@
+# Keep LF in the repository and working tree on every OS: the shell scripts
+# fail under bash with CRLF endings.
+* text=auto eol=lf
+
+# Authored test ROMs and images are binary.
+*.bin binary
+*.png binary

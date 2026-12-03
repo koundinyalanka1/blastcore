@@ -1,0 +1,2010 @@
+//! Motorola 68000 interpreter with instruction-level cycle timing.
+//!
+//! Timing follows the MC68000 user's manual tables (base time plus effective
+//! address time). Bus accesses are logical word/byte transfers; prefetch is not
+//! modelled except that the stacked PC of group-0 frames approximates it.
+
+use crate::state::{StateReader, StateWriter};
+
+pub trait M68kBus {
+    fn read8(&mut self, addr: u32) -> u8;
+    fn read16(&mut self, addr: u32) -> u16;
+    fn write8(&mut self, addr: u32, value: u8);
+    fn write16(&mut self, addr: u32, value: u16);
+    /// Interrupt acknowledge; return a vector number or `None` for autovector.
+    fn irq_ack(&mut self, _level: u8) -> Option<u8> {
+        None
+    }
+    /// The RESET instruction pulses the external reset line.
+    fn reset_devices(&mut self) {}
+    /// TAS write-back; the Mega Drive bus ignores it.
+    fn tas_writeback(&self) -> bool {
+        true
+    }
+    /// The opcode about to execute.
+    fn opcode(&mut self, _op: u16) {}
+    /// The program counter at the next data read, for open-bus prefetch bits.
+    fn data_pc(&mut self, _pc: u32) {}
+}
+
+/// An opcode's cycle count with zeroed registers and memory: the fixed
+/// per-opcode figure Musashi-based emulators such as GPGX use when an access
+/// needs the time of the whole instruction.
+pub fn base_cycles(op: u16) -> u32 {
+    struct Zero(u16);
+    impl M68kBus for Zero {
+        fn read8(&mut self, _: u32) -> u8 {
+            0
+        }
+        fn read16(&mut self, a: u32) -> u16 {
+            if a == 0x1000 { self.0 } else { 0 }
+        }
+        fn write8(&mut self, _: u32, _: u8) {}
+        fn write16(&mut self, _: u32, _: u16) {}
+    }
+    static TABLE: std::sync::OnceLock<Box<[u16]>> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|op| {
+                let mut cpu = M68000::new();
+                cpu.pc = 0x1000;
+                cpu.step(&mut Zero(op)) as u16
+            })
+            .collect()
+    });
+    t[op as usize] as u32
+}
+
+const C: u16 = 1;
+const V: u16 = 2;
+const Z: u16 = 4;
+const N: u16 = 8;
+const X: u16 = 16;
+const SR_MASK: u16 = 0xa71f;
+
+#[derive(Clone, Copy, Debug)]
+struct AddressError {
+    addr: u32,
+    write: bool,
+    program: bool,
+}
+
+type R<T> = Result<T, AddressError>;
+
+#[derive(Clone, Copy)]
+enum Op {
+    D(usize),
+    A(usize),
+    M(u32),
+    I(u32),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct M68000 {
+    pub d: [u32; 8],
+    pub a: [u32; 8],
+    pub pc: u32,
+    sr: u16,
+    /// Inactive stack pointer (USP in supervisor mode, SSP in user mode).
+    other_sp: u32,
+    pub stopped: bool,
+    pub halted: bool,
+    /// External interrupt priority level requested by devices (0..=7).
+    pub ipl: u8,
+    ipl_prev: u8,
+    ir: u16,
+    inst_pc: u32,
+    trace_pending: bool,
+    cycles: u32,
+    /// Total CPU cycles executed since power-on.
+    pub total_cycles: u64,
+}
+
+fn sext8(v: u32) -> u32 {
+    v as u8 as i8 as i32 as u32
+}
+fn sext16(v: u32) -> u32 {
+    v as u16 as i16 as i32 as u32
+}
+fn mask(sz: u32) -> u32 {
+    match sz {
+        1 => 0xff,
+        2 => 0xffff,
+        _ => 0xffff_ffff,
+    }
+}
+fn msb(sz: u32) -> u32 {
+    match sz {
+        1 => 0x80,
+        2 => 0x8000,
+        _ => 0x8000_0000,
+    }
+}
+fn size_bits(bits: u16) -> Option<u32> {
+    match bits & 3 {
+        0 => Some(1),
+        1 => Some(2),
+        2 => Some(4),
+        _ => None,
+    }
+}
+
+impl M68000 {
+    pub fn new() -> Self {
+        Self {
+            sr: 0x2700,
+            ..Self::default()
+        }
+    }
+
+    pub fn sr(&self) -> u16 {
+        self.sr
+    }
+
+    pub fn usp(&self) -> u32 {
+        if self.sr & 0x2000 != 0 {
+            self.other_sp
+        } else {
+            self.a[7]
+        }
+    }
+
+    pub fn ssp(&self) -> u32 {
+        if self.sr & 0x2000 != 0 {
+            self.a[7]
+        } else {
+            self.other_sp
+        }
+    }
+
+    /// Debugger/test helper: set the full register file.
+    pub fn set_state(&mut self, sr: u16, usp: u32, ssp: u32) {
+        self.sr = sr & SR_MASK;
+        if self.sr & 0x2000 != 0 {
+            self.a[7] = ssp;
+            self.other_sp = usp;
+        } else {
+            self.a[7] = usp;
+            self.other_sp = ssp;
+        }
+    }
+
+    pub fn set_sr(&mut self, value: u16) {
+        let value = value & SR_MASK;
+        if (value ^ self.sr) & 0x2000 != 0 {
+            std::mem::swap(&mut self.a[7], &mut self.other_sp);
+        }
+        self.sr = value;
+    }
+
+    pub fn reset<B: M68kBus>(&mut self, bus: &mut B) {
+        self.set_sr(0x2700);
+        self.a[7] = u32::from(bus.read16(0)) << 16 | u32::from(bus.read16(2));
+        self.pc = u32::from(bus.read16(4)) << 16 | u32::from(bus.read16(6));
+        self.stopped = false;
+        self.halted = false;
+        self.ipl_prev = 0;
+        self.total_cycles += 132;
+    }
+
+    // ---------------------------------------------------------------- bus
+
+    fn rd<B: M68kBus>(&mut self, bus: &mut B, addr: u32, sz: u32) -> R<u32> {
+        let addr = addr & 0xff_ffff;
+        bus.data_pc(self.pc);
+        match sz {
+            1 => Ok(u32::from(bus.read8(addr))),
+            2 => {
+                self.align(addr, false)?;
+                Ok(u32::from(bus.read16(addr)))
+            }
+            _ => {
+                self.align(addr, false)?;
+                let hi = u32::from(bus.read16(addr));
+                let lo = u32::from(bus.read16((addr + 2) & 0xff_ffff));
+                Ok(hi << 16 | lo)
+            }
+        }
+    }
+
+    fn wr<B: M68kBus>(&mut self, bus: &mut B, addr: u32, sz: u32, v: u32) -> R<()> {
+        let addr = addr & 0xff_ffff;
+        match sz {
+            1 => bus.write8(addr, v as u8),
+            2 => {
+                self.align(addr, true)?;
+                bus.write16(addr, v as u16);
+            }
+            _ => {
+                self.align(addr, true)?;
+                bus.write16(addr, (v >> 16) as u16);
+                bus.write16((addr + 2) & 0xff_ffff, v as u16);
+            }
+        }
+        Ok(())
+    }
+
+    fn align(&self, addr: u32, write: bool) -> R<()> {
+        if addr & 1 != 0 {
+            Err(AddressError {
+                addr,
+                write,
+                program: false,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn fetch<B: M68kBus>(&mut self, bus: &mut B) -> R<u32> {
+        if self.pc & 1 != 0 {
+            return Err(AddressError {
+                addr: self.pc,
+                write: false,
+                program: true,
+            });
+        }
+        let v = bus.read16(self.pc & 0xff_ffff);
+        self.pc = self.pc.wrapping_add(2);
+        Ok(u32::from(v))
+    }
+
+    fn fetch_l<B: M68kBus>(&mut self, bus: &mut B) -> R<u32> {
+        let hi = self.fetch(bus)?;
+        Ok(hi << 16 | self.fetch(bus)?)
+    }
+
+    fn push<B: M68kBus>(&mut self, bus: &mut B, sz: u32, v: u32) -> R<()> {
+        self.a[7] = self.a[7].wrapping_sub(sz);
+        self.wr(bus, self.a[7], sz, v)
+    }
+
+    fn pop<B: M68kBus>(&mut self, bus: &mut B, sz: u32) -> R<u32> {
+        let v = self.rd(bus, self.a[7], sz)?;
+        self.a[7] = self.a[7].wrapping_add(sz);
+        Ok(v)
+    }
+
+    // ------------------------------------------------- effective addresses
+
+    fn ea_time(mode: u16, reg: u16, long: bool) -> u32 {
+        let t = match mode {
+            0 | 1 => 0,
+            2 | 3 => 4,
+            4 => 6,
+            5 => 8,
+            6 => 10,
+            _ => match reg {
+                0 => 8,
+                1 => 12,
+                2 => 8,
+                3 => 10,
+                4 => 4,
+                _ => 0,
+            },
+        };
+        if long && !(mode < 2) { t + 4 } else { t }
+    }
+
+    fn index<B: M68kBus>(&mut self, bus: &mut B, base: u32) -> R<u32> {
+        let ext = self.fetch(bus)?;
+        let r = ((ext >> 12) & 7) as usize;
+        let mut idx = if ext & 0x8000 != 0 {
+            self.a[r]
+        } else {
+            self.d[r]
+        };
+        if ext & 0x800 == 0 {
+            idx = sext16(idx);
+        }
+        Ok(base.wrapping_add(sext8(ext)).wrapping_add(idx))
+    }
+
+    /// Compute the address of a control/memory mode without (An)+/-(An).
+    fn ea_valid(mode: u16, reg: u16) -> bool {
+        mode < 7 || reg <= 4
+    }
+
+    fn ea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<Op> {
+        let r = reg as usize;
+        Ok(match mode {
+            0 => Op::D(r),
+            1 => Op::A(r),
+            2 => Op::M(self.a[r]),
+            3 => {
+                let a = self.a[r];
+                let inc = if sz == 1 && r == 7 { 2 } else { sz };
+                self.a[r] = a.wrapping_add(inc);
+                Op::M(a)
+            }
+            4 => {
+                let inc = if sz == 1 && r == 7 { 2 } else { sz };
+                self.a[r] = self.a[r].wrapping_sub(inc);
+                Op::M(self.a[r])
+            }
+            5 => {
+                let d = sext16(self.fetch(bus)?);
+                Op::M(self.a[r].wrapping_add(d))
+            }
+            6 => Op::M(self.index(bus, self.a[r])?),
+            _ => match reg {
+                0 => Op::M(sext16(self.fetch(bus)?)),
+                1 => Op::M(self.fetch_l(bus)?),
+                2 => {
+                    let base = self.pc;
+                    let d = sext16(self.fetch(bus)?);
+                    Op::M(base.wrapping_add(d))
+                }
+                3 => {
+                    let base = self.pc;
+                    Op::M(self.index(bus, base)?)
+                }
+                _ => Op::I(match sz {
+                    1 => self.fetch(bus)? & 0xff,
+                    2 => self.fetch(bus)?,
+                    _ => self.fetch_l(bus)?,
+                }),
+            },
+        })
+    }
+
+    fn read_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32) -> R<u32> {
+        Ok(match op {
+            Op::D(r) => self.d[r] & mask(sz),
+            Op::A(r) => self.a[r] & mask(sz),
+            Op::M(a) => self.rd(bus, a, sz)?,
+            Op::I(v) => v,
+        })
+    }
+
+    fn write_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32, v: u32) -> R<()> {
+        match op {
+            Op::D(r) => self.d[r] = (self.d[r] & !mask(sz)) | (v & mask(sz)),
+            Op::A(r) => self.a[r] = v,
+            Op::M(a) => self.wr(bus, a, sz, v)?,
+            Op::I(_) => {}
+        }
+        Ok(())
+    }
+
+    fn read_ea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<u32> {
+        let op = self.ea(bus, mode, reg, sz)?;
+        self.read_op(bus, op, sz)
+    }
+
+    // --------------------------------------------------------------- flags
+
+    fn set_nz(&mut self, v: u32, sz: u32) {
+        let v = v & mask(sz);
+        self.sr &= !(N | Z | V | C);
+        if v == 0 {
+            self.sr |= Z;
+        }
+        if v & msb(sz) != 0 {
+            self.sr |= N;
+        }
+    }
+
+    fn flag(&mut self, f: u16, on: bool) {
+        if on {
+            self.sr |= f;
+        } else {
+            self.sr &= !f;
+        }
+    }
+
+    fn add(&mut self, s: u32, d: u32, sz: u32, x: bool, keep_z: bool) -> u32 {
+        let m = mask(sz);
+        let (s, d) = (s & m, d & m);
+        let r64 = u64::from(s) + u64::from(d) + u64::from(x);
+        let r = (r64 as u32) & m;
+        let hb = msb(sz);
+        let carry = r64 > u64::from(m);
+        let ovf = (!(s ^ d) & (s ^ r) & hb) != 0;
+        let z = if keep_z {
+            (self.sr & Z != 0) && r == 0
+        } else {
+            r == 0
+        };
+        self.sr &= !(X | N | Z | V | C);
+        if carry {
+            self.sr |= X | C;
+        }
+        if ovf {
+            self.sr |= V;
+        }
+        if z {
+            self.sr |= Z;
+        }
+        if r & hb != 0 {
+            self.sr |= N;
+        }
+        r
+    }
+
+    /// d - s - x, setting X/N/Z/V/C (or N/Z/V/C for compares).
+    fn sub(&mut self, s: u32, d: u32, sz: u32, x: bool, keep_z: bool, cmp: bool) -> u32 {
+        let m = mask(sz);
+        let (s, d) = (s & m, d & m);
+        let r = d.wrapping_sub(s).wrapping_sub(u32::from(x)) & m;
+        let hb = msb(sz);
+        let borrow = u64::from(s) + u64::from(x) > u64::from(d);
+        let ovf = ((s ^ d) & (d ^ r) & hb) != 0;
+        let z = if keep_z {
+            (self.sr & Z != 0) && r == 0
+        } else {
+            r == 0
+        };
+        self.sr &= if cmp {
+            !(N | Z | V | C)
+        } else {
+            !(X | N | Z | V | C)
+        };
+        if borrow {
+            self.sr |= if cmp { C } else { X | C };
+        }
+        if ovf {
+            self.sr |= V;
+        }
+        if z {
+            self.sr |= Z;
+        }
+        if r & hb != 0 {
+            self.sr |= N;
+        }
+        r
+    }
+
+    fn cond(&self, cc: u16) -> bool {
+        let sr = self.sr;
+        let (c, v, z, n) = (sr & C != 0, sr & V != 0, sr & Z != 0, sr & N != 0);
+        match cc & 15 {
+            0 => true,
+            1 => false,
+            2 => !c && !z,
+            3 => c || z,
+            4 => !c,
+            5 => c,
+            6 => !z,
+            7 => z,
+            8 => !v,
+            9 => v,
+            10 => !n,
+            11 => n,
+            12 => n == v,
+            13 => n != v,
+            14 => !z && n == v,
+            _ => z || n != v,
+        }
+    }
+
+    // ---------------------------------------------------------- exceptions
+
+    fn exception<B: M68kBus>(&mut self, bus: &mut B, vector: u32) -> R<()> {
+        let old = self.sr;
+        self.set_sr((old | 0x2000) & !0x8000);
+        self.push(bus, 4, self.pc)?;
+        self.push(bus, 2, u32::from(old))?;
+        let new_pc = self.rd(bus, vector * 4, 4)?;
+        self.pc = new_pc;
+        Ok(())
+    }
+
+    fn trap<B: M68kBus>(&mut self, bus: &mut B, vector: u32, cycles: u32) {
+        self.cycles += cycles;
+        if let Err(e) = self.exception(bus, vector) {
+            self.address_error(bus, e);
+        }
+    }
+
+    fn address_error<B: M68kBus>(&mut self, bus: &mut B, e: AddressError) {
+        self.cycles += 50;
+        let old = self.sr;
+        self.set_sr((old | 0x2000) & !0x8000);
+        let fc = if old & 0x2000 != 0 { 4 } else { 0 } | if e.program { 2 } else { 1 };
+        let status = (self.ir & 0xffe0) | if e.write { 0 } else { 0x10 } | fc;
+        let frame = (|| -> R<()> {
+            self.push(bus, 4, self.pc)?;
+            self.push(bus, 2, u32::from(old))?;
+            self.push(bus, 2, u32::from(self.ir))?;
+            self.push(bus, 4, e.addr)?;
+            self.push(bus, 2, u32::from(status))?;
+            self.pc = self.rd(bus, 12, 4)?;
+            Ok(())
+        })();
+        if frame.is_err() {
+            self.halted = true;
+        }
+    }
+
+    /// Transfer control; an odd target faults while prefetching it.
+    fn jump(&mut self, pc: u32) -> R<()> {
+        if pc & 1 != 0 {
+            return Err(AddressError {
+                addr: pc,
+                write: false,
+                program: true,
+            });
+        }
+        self.pc = pc;
+        Ok(())
+    }
+
+    fn privileged(&self) -> bool {
+        self.sr & 0x2000 != 0
+    }
+
+    // ----------------------------------------------------------- execution
+
+    /// Whether the next `step` decodes an instruction (rather than taking an
+    /// interrupt or idling).
+    pub fn next_is_instruction(&self) -> bool {
+        let level = self.ipl & 7;
+        let edge7 = level == 7 && self.ipl_prev != 7;
+        !self.halted
+            && !self.trace_pending
+            && !(level > ((self.sr >> 8) & 7) as u8 || edge7)
+            && !self.stopped
+    }
+    /// The opcode the last `step` decoded.
+    pub fn opcode(&self) -> u16 {
+        self.ir
+    }
+
+    /// Execute one instruction (or interrupt entry) and return CPU cycles used.
+    pub fn step<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
+        self.cycles = 0;
+        if self.halted {
+            self.cycles = 4;
+        } else if self.trace_pending {
+            self.trace_pending = false;
+            self.trap(bus, 9, 30);
+        } else {
+            let level = self.ipl & 7;
+            let edge7 = level == 7 && self.ipl_prev != 7;
+            self.ipl_prev = level;
+            let mask_level = ((self.sr >> 8) & 7) as u8;
+            if level > mask_level || edge7 {
+                self.stopped = false;
+                self.interrupt(bus, level);
+            } else if self.stopped {
+                self.cycles = 4;
+            } else {
+                let trace = self.sr & 0x8000 != 0;
+                self.inst_pc = self.pc;
+                let result = self.fetch(bus).and_then(|op| {
+                    self.ir = op as u16;
+                    bus.opcode(op as u16);
+                    self.cycles += 4;
+                    self.execute(bus, op as u16)
+                });
+                if let Err(e) = result {
+                    self.address_error(bus, e);
+                } else if trace && !self.halted {
+                    self.trace_pending = true;
+                }
+            }
+        }
+        self.total_cycles += u64::from(self.cycles);
+        self.cycles
+    }
+
+    fn interrupt<B: M68kBus>(&mut self, bus: &mut B, level: u8) {
+        self.cycles += 44;
+        let old = self.sr;
+        let vector = bus.irq_ack(level).map_or(24 + u32::from(level), u32::from);
+        self.set_sr(((old | 0x2000) & !0x8000 & !0x0700) | (u16::from(level) << 8));
+        let r = (|| -> R<()> {
+            self.push(bus, 4, self.pc)?;
+            self.push(bus, 2, u32::from(old))?;
+            self.pc = self.rd(bus, vector * 4, 4)?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            self.address_error(bus, e);
+        }
+    }
+
+    fn illegal<B: M68kBus>(&mut self, bus: &mut B) -> R<()> {
+        self.pc = self.inst_pc;
+        let vector = match self.ir >> 12 {
+            0xa => 10,
+            0xf => 11,
+            _ => 4,
+        };
+        self.trap(bus, vector, 30);
+        Ok(())
+    }
+
+    fn privilege<B: M68kBus>(&mut self, bus: &mut B) -> R<()> {
+        self.pc = self.inst_pc;
+        self.trap(bus, 8, 30);
+        Ok(())
+    }
+
+    fn execute<B: M68kBus>(&mut self, bus: &mut B, op: u16) -> R<()> {
+        let mode = (op >> 3) & 7;
+        let reg = op & 7;
+        let rx = ((op >> 9) & 7) as usize;
+        match op >> 12 {
+            0x0 => self.group0(bus, op, mode, reg, rx),
+            0x1..=0x3 => self.op_move(bus, op, mode, reg),
+            0x4 => self.group4(bus, op, mode, reg, rx),
+            0x5 => self.group5(bus, op, mode, reg),
+            0x6 => self.op_branch(bus, op),
+            0x7 => {
+                if op & 0x100 != 0 {
+                    return self.illegal(bus);
+                }
+                let v = sext8(u32::from(op));
+                self.d[rx] = v;
+                self.set_nz(v, 4);
+                Ok(())
+            }
+            0x8 => self.group8(bus, op, mode, reg, rx),
+            0x9 | 0xd => self.add_sub(bus, op, mode, reg, rx, op >> 12 == 0xd),
+            0xb => self.group_b(bus, op, mode, reg, rx),
+            0xc => self.group_c(bus, op, mode, reg, rx),
+            0xe => self.group_e(bus, op, mode, reg, rx),
+            _ => self.illegal(bus),
+        }
+    }
+
+    // ----------------------------------------------------------- group 0
+
+    fn group0<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+    ) -> R<()> {
+        if op & 0x100 != 0 {
+            if mode == 1 {
+                return self.movep(bus, op, reg, rx);
+            }
+            let bit = self.d[rx];
+            return self.bit_op(bus, op, mode, reg, bit, false);
+        }
+        let kind = (op >> 9) & 7;
+        if kind == 4 {
+            let bit = self.fetch(bus)? & 0xff;
+            return self.bit_op(bus, op, mode, reg, bit, true);
+        }
+        if op & 0x3f == 0x3c && matches!(kind, 0 | 1 | 5) {
+            let imm = self.fetch(bus)? as u16;
+            let to_sr = match (op >> 6) & 3 {
+                0 => false,
+                1 => true,
+                _ => return self.illegal(bus),
+            };
+            if to_sr && !self.privileged() {
+                return self.privilege(bus);
+            }
+            let cur = if to_sr { self.sr } else { self.sr & 0xff };
+            let val = match kind {
+                0 => cur | imm,
+                1 => cur & imm,
+                _ => cur ^ imm,
+            };
+            if to_sr {
+                self.set_sr(val);
+            } else {
+                self.sr = (self.sr & 0xff00) | (val & 0x1f);
+            }
+            self.cycles += 16;
+            return Ok(());
+        }
+        let Some(sz) = size_bits(op >> 6) else {
+            return self.illegal(bus);
+        };
+        if kind == 7 || mode == 1 || !Self::ea_valid(mode, reg) {
+            return self.illegal(bus);
+        }
+        if mode == 7 && reg >= 2 && !(kind == 6 && reg < 4) {
+            return self.illegal(bus);
+        }
+        let imm = if sz == 4 {
+            self.fetch_l(bus)?
+        } else {
+            self.fetch(bus)? & mask(sz)
+        };
+        self.cycles += if sz == 4 { 8 } else { 4 };
+        let dst = self.ea(bus, mode, reg, sz)?;
+        let d = self.read_op(bus, dst, sz)?;
+        let long = sz == 4;
+        if mode == 0 {
+            self.cycles += match (kind, long) {
+                (6, true) => 2,
+                (_, true) => 4,
+                _ => 0,
+            };
+        } else {
+            self.cycles += Self::ea_time(mode, reg, long)
+                + if kind == 6 {
+                    0
+                } else if long {
+                    8
+                } else {
+                    4
+                };
+        }
+        let r = match kind {
+            0 => {
+                let r = d | imm;
+                self.set_nz_keep_x(r, sz);
+                r
+            }
+            1 => {
+                let r = d & imm;
+                self.set_nz_keep_x(r, sz);
+                r
+            }
+            2 => self.sub(imm, d, sz, false, false, false),
+            3 => self.add(imm, d, sz, false, false),
+            5 => {
+                let r = d ^ imm;
+                self.set_nz_keep_x(r, sz);
+                r
+            }
+            _ => {
+                self.sub(imm, d, sz, false, false, true);
+                return Ok(());
+            }
+        };
+        self.write_op(bus, dst, sz, r)
+    }
+
+    fn set_nz_keep_x(&mut self, v: u32, sz: u32) {
+        let x = self.sr & X;
+        self.set_nz(v, sz);
+        self.sr = (self.sr & !X) | x;
+    }
+
+    fn bit_op<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        bit: u32,
+        stat: bool,
+    ) -> R<()> {
+        let kind = (op >> 6) & 3;
+        if mode == 1 || !Self::ea_valid(mode, reg) {
+            return self.illegal(bus);
+        }
+        if kind != 0 && mode == 7 && reg >= 2 {
+            return self.illegal(bus);
+        }
+        if stat && kind == 0 && mode == 7 && reg == 4 {
+            return self.illegal(bus);
+        }
+        if mode == 0 {
+            let b = bit & 31;
+            let v = self.d[reg as usize];
+            self.flag(Z, v & (1 << b) == 0);
+            self.d[reg as usize] = match kind {
+                0 => v,
+                1 => v ^ (1 << b),
+                2 => v & !(1 << b),
+                _ => v | (1 << b),
+            };
+            self.cycles += match kind {
+                0 => 2,
+                2 => {
+                    if b < 16 {
+                        4
+                    } else {
+                        6
+                    }
+                }
+                _ => {
+                    if b < 16 {
+                        2
+                    } else {
+                        4
+                    }
+                }
+            } + if stat { 4 } else { 0 };
+            return Ok(());
+        }
+        let b = bit & 7;
+        if mode == 7 && reg == 4 {
+            self.cycles += 2;
+        }
+        let dst = self.ea(bus, mode, reg, 1)?;
+        let v = self.read_op(bus, dst, 1)?;
+        self.flag(Z, v & (1 << b) == 0);
+        self.cycles += Self::ea_time(mode, reg, false) + if stat { 4 } else { 0 };
+        if kind != 0 {
+            self.cycles += 4;
+            let r = match kind {
+                1 => v ^ (1 << b),
+                2 => v & !(1 << b),
+                _ => v | (1 << b),
+            };
+            self.write_op(bus, dst, 1, r)?;
+        }
+        Ok(())
+    }
+
+    fn movep<B: M68kBus>(&mut self, bus: &mut B, op: u16, reg: u16, rx: usize) -> R<()> {
+        let disp = sext16(self.fetch(bus)?);
+        let addr = self.a[reg as usize].wrapping_add(disp);
+        let long = op & 0x40 != 0;
+        let n = if long { 4 } else { 2 };
+        if op & 0x80 != 0 {
+            let v = self.d[rx];
+            for i in 0..n {
+                let byte = (v >> (8 * (n - 1 - i))) as u8;
+                bus.write8(addr.wrapping_add(2 * i) & 0xff_ffff, byte);
+            }
+        } else {
+            let mut v = 0u32;
+            for i in 0..n {
+                v = v << 8 | u32::from(bus.read8(addr.wrapping_add(2 * i) & 0xff_ffff));
+            }
+            if long {
+                self.d[rx] = v;
+            } else {
+                self.d[rx] = (self.d[rx] & 0xffff_0000) | v;
+            }
+        }
+        self.cycles += if long { 20 } else { 12 };
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- MOVE
+
+    fn op_move<B: M68kBus>(&mut self, bus: &mut B, op: u16, mode: u16, reg: u16) -> R<()> {
+        let sz = match op >> 12 {
+            1 => 1,
+            3 => 2,
+            _ => 4,
+        };
+        let dmode = (op >> 6) & 7;
+        let dreg = (op >> 9) & 7;
+        if !Self::ea_valid(mode, reg) || (sz == 1 && mode == 1) {
+            return self.illegal(bus);
+        }
+        if dmode == 7 && dreg > 1 {
+            return self.illegal(bus);
+        }
+        if dmode == 1 && sz == 1 {
+            return self.illegal(bus);
+        }
+        let long = sz == 4;
+        let v = self.read_ea(bus, mode, reg, sz)?;
+        self.cycles += Self::ea_time(mode, reg, long);
+        if dmode == 1 {
+            self.a[dreg as usize] = if sz == 2 { sext16(v) } else { v };
+            return Ok(());
+        }
+        let dst_time = match dmode {
+            4 => 4,
+            _ => Self::ea_time(dmode, dreg, false),
+        };
+        self.cycles += dst_time + if long && dmode >= 2 { 4 } else { 0 };
+        let x = self.sr & X;
+        self.set_nz(v, sz);
+        self.sr |= x;
+        let dst = self.ea(bus, dmode, dreg, sz)?;
+        self.write_op(bus, dst, sz, v)
+    }
+
+    // ----------------------------------------------------------- group 4
+
+    fn group4<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+    ) -> R<()> {
+        match op {
+            0x4afc => return self.illegal(bus),
+            0x4e40..=0x4e4f => {
+                self.trap(bus, 32 + u32::from(op & 15), 30);
+                return Ok(());
+            }
+            0x4e50..=0x4e57 => {
+                let d = sext16(self.fetch(bus)?);
+                let r = reg as usize;
+                self.push(bus, 4, self.a[r])?;
+                self.a[r] = self.a[7];
+                self.a[7] = self.a[7].wrapping_add(d);
+                self.cycles += 12;
+                return Ok(());
+            }
+            0x4e58..=0x4e5f => {
+                let r = reg as usize;
+                let v = self.rd(bus, self.a[r], 4)?;
+                self.a[7] = self.a[r].wrapping_add(4);
+                self.a[r] = v;
+                self.cycles += 8;
+                return Ok(());
+            }
+            0x4e60..=0x4e6f => {
+                if !self.privileged() {
+                    return self.privilege(bus);
+                }
+                if op & 8 == 0 {
+                    self.other_sp = self.a[reg as usize];
+                } else {
+                    self.a[reg as usize] = self.other_sp;
+                }
+                return Ok(());
+            }
+            0x4e70 => {
+                if !self.privileged() {
+                    return self.privilege(bus);
+                }
+                bus.reset_devices();
+                self.cycles += 128;
+                return Ok(());
+            }
+            0x4e71 => return Ok(()),
+            0x4e72 => {
+                if !self.privileged() {
+                    return self.privilege(bus);
+                }
+                let v = self.fetch(bus)? as u16;
+                self.set_sr(v);
+                self.stopped = true;
+                return Ok(());
+            }
+            0x4e73 => {
+                if !self.privileged() {
+                    return self.privilege(bus);
+                }
+                let sr = self.pop(bus, 2)? as u16;
+                let pc = self.pop(bus, 4)?;
+                self.set_sr(sr);
+                self.cycles += 16;
+                return self.jump(pc);
+            }
+            0x4e75 => {
+                let pc = self.pop(bus, 4)?;
+                self.cycles += 12;
+                return self.jump(pc);
+            }
+            0x4e76 => {
+                if self.sr & V != 0 {
+                    self.trap(bus, 7, 30);
+                }
+                return Ok(());
+            }
+            0x4e77 => {
+                let ccr = self.pop(bus, 2)? as u16;
+                self.sr = (self.sr & 0xff00) | (ccr & 0x1f);
+                let pc = self.pop(bus, 4)?;
+                self.cycles += 16;
+                return self.jump(pc);
+            }
+            _ => {}
+        }
+        if op & 0xff80 == 0x4e80 {
+            // JSR / JMP
+            if !Self::control(mode, reg) {
+                return self.illegal(bus);
+            }
+            let Op::M(addr) = self.ea(bus, mode, reg, 4)? else {
+                unreachable!()
+            };
+            let jsr = op & 0x40 == 0;
+            self.cycles += Self::jmp_time(mode, reg) + if jsr { 8 } else { 0 };
+            if jsr {
+                self.push(bus, 4, self.pc)?;
+            }
+            return self.jump(addr);
+        }
+        if op & 0x1c0 == 0x1c0 {
+            if !Self::control(mode, reg) {
+                return self.illegal(bus);
+            }
+            let Op::M(addr) = self.ea(bus, mode, reg, 4)? else {
+                unreachable!()
+            };
+            self.a[rx] = addr;
+            self.cycles += Self::lea_time(mode, reg);
+            return Ok(());
+        }
+        if op & 0x1c0 == 0x180 {
+            return self.chk(bus, mode, reg, rx);
+        }
+        if op & 0x1c0 == 0x140 {
+            return self.illegal(bus);
+        }
+        let size = (op >> 6) & 3;
+        match (op >> 8) & 0xf {
+            0x0 | 0x2 | 0x4 | 0x6 if size != 3 => {
+                let sz = size_bits(size).unwrap();
+                if mode == 1 || !Self::alterable(mode, reg) {
+                    return self.illegal(bus);
+                }
+                let long = sz == 4;
+                let dst = self.ea(bus, mode, reg, sz)?;
+                // CLR's dummy read is not modelled (as in GPGX), so it has no
+                // side effects on I/O such as the VDP control port.
+                let d = if (op >> 9) & 3 == 1 {
+                    0
+                } else {
+                    self.read_op(bus, dst, sz)?
+                };
+                self.cycles += if mode == 0 {
+                    if long { 2 } else { 0 }
+                } else {
+                    Self::ea_time(mode, reg, long) + if long { 8 } else { 4 }
+                };
+                let r = match (op >> 9) & 3 {
+                    0 => {
+                        let x = self.sr & X != 0;
+                        self.sub(d, 0, sz, x, true, false)
+                    }
+                    1 => {
+                        let x = self.sr & X;
+                        self.sr = (self.sr & !(N | V | C)) | Z | x;
+                        0
+                    }
+                    2 => self.sub(d, 0, sz, false, false, false),
+                    _ => {
+                        let r = !d & mask(sz);
+                        self.set_nz_keep_x(r, sz);
+                        r
+                    }
+                };
+                self.write_op(bus, dst, sz, r)
+            }
+            0x0 => {
+                // MOVE from SR (unprivileged on the 68000)
+                if mode == 1 || !Self::alterable(mode, reg) {
+                    return self.illegal(bus);
+                }
+                let dst = self.ea(bus, mode, reg, 2)?;
+                if mode != 0 {
+                    self.read_op(bus, dst, 2)?;
+                }
+                self.cycles += if mode == 0 {
+                    2
+                } else {
+                    4 + Self::ea_time(mode, reg, false)
+                };
+                self.write_op(bus, dst, 2, u32::from(self.sr))
+            }
+            0x4 | 0x6 => {
+                if mode == 1 || !Self::ea_valid(mode, reg) {
+                    return self.illegal(bus);
+                }
+                let to_sr = op & 0x200 != 0;
+                if to_sr && !self.privileged() {
+                    return self.privilege(bus);
+                }
+                let v = self.read_ea(bus, mode, reg, 2)? as u16;
+                self.cycles += 8 + Self::ea_time(mode, reg, false);
+                if to_sr {
+                    self.set_sr(v);
+                } else {
+                    self.sr = (self.sr & 0xff00) | (v & 0x1f);
+                }
+                Ok(())
+            }
+            0x8 => match size {
+                0 => {
+                    if mode == 1 || !Self::alterable(mode, reg) {
+                        return self.illegal(bus);
+                    }
+                    let dst = self.ea(bus, mode, reg, 1)?;
+                    let d = self.read_op(bus, dst, 1)?;
+                    let r = self.bcd_sub(d, 0);
+                    self.cycles += if mode == 0 {
+                        2
+                    } else {
+                        4 + Self::ea_time(mode, reg, false)
+                    };
+                    self.write_op(bus, dst, 1, r)
+                }
+                1 => {
+                    if mode == 0 {
+                        let v = self.d[reg as usize].rotate_left(16);
+                        self.d[reg as usize] = v;
+                        self.set_nz_keep_x(v, 4);
+                        return Ok(());
+                    }
+                    if !Self::control(mode, reg) {
+                        return self.illegal(bus);
+                    }
+                    let Op::M(addr) = self.ea(bus, mode, reg, 4)? else {
+                        unreachable!()
+                    };
+                    self.cycles += Self::lea_time(mode, reg) + 8;
+                    self.push(bus, 4, addr)
+                }
+                _ => {
+                    if mode == 0 {
+                        let r = reg as usize;
+                        if size == 2 {
+                            let v = sext8(self.d[r]) & 0xffff;
+                            self.d[r] = (self.d[r] & 0xffff_0000) | v;
+                            self.set_nz_keep_x(v, 2);
+                        } else {
+                            self.d[r] = sext16(self.d[r]);
+                            self.set_nz_keep_x(self.d[r], 4);
+                        }
+                        return Ok(());
+                    }
+                    self.movem(bus, op, mode, reg, false)
+                }
+            },
+            0xa => {
+                if size == 3 {
+                    if mode == 1 || !Self::alterable(mode, reg) {
+                        return self.illegal(bus);
+                    }
+                    let dst = self.ea(bus, mode, reg, 1)?;
+                    let v = self.read_op(bus, dst, 1)?;
+                    self.set_nz_keep_x(v, 1);
+                    if mode == 0 {
+                        self.write_op(bus, dst, 1, v | 0x80)?;
+                    } else {
+                        self.cycles += 6 + Self::ea_time(mode, reg, false);
+                        if bus.tas_writeback() {
+                            self.write_op(bus, dst, 1, v | 0x80)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let sz = size_bits(size).unwrap();
+                if !Self::ea_valid(mode, reg) || (mode == 1 && sz == 1) {
+                    return self.illegal(bus);
+                }
+                let v = self.read_ea(bus, mode, reg, sz)?;
+                self.cycles += Self::ea_time(mode, reg, sz == 4);
+                self.set_nz_keep_x(v, sz);
+                Ok(())
+            }
+            0xc if size >= 2 => self.movem(bus, op, mode, reg, true),
+            _ => self.illegal(bus),
+        }
+    }
+
+    fn control(mode: u16, reg: u16) -> bool {
+        matches!(mode, 2 | 5 | 6) || (mode == 7 && reg <= 3)
+    }
+
+    fn alterable(mode: u16, reg: u16) -> bool {
+        mode < 7 || reg <= 1
+    }
+
+    fn jmp_time(mode: u16, reg: u16) -> u32 {
+        match (mode, reg) {
+            (2, _) => 4,
+            (5, _) | (7, 0) | (7, 2) => 6,
+            (6, _) | (7, 3) => 10,
+            _ => 8,
+        }
+    }
+
+    fn movem_time(mode: u16, reg: u16) -> u32 {
+        match (mode, reg) {
+            (2..=4, _) => 0,
+            (6, _) | (7, 3) => 6,
+            (7, 1) => 8,
+            _ => 4,
+        }
+    }
+
+    fn lea_time(mode: u16, reg: u16) -> u32 {
+        match (mode, reg) {
+            (2, _) => 0,
+            (5, _) | (7, 0) | (7, 2) => 4,
+            (6, _) | (7, 3) => 8,
+            _ => 8,
+        }
+    }
+
+    fn chk<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, rx: usize) -> R<()> {
+        if mode == 1 || !Self::ea_valid(mode, reg) {
+            return self.illegal(bus);
+        }
+        let bound = self.read_ea(bus, mode, reg, 2)? as u16 as i16;
+        self.cycles += 4 + Self::ea_time(mode, reg, false);
+        let v = self.d[rx] as u16 as i16;
+        self.sr &= !(Z | V | C | N);
+        if v == 0 {
+            self.sr |= Z;
+        }
+        if v < 0 {
+            self.sr |= N;
+            self.trap(bus, 6, 30);
+        } else if v > bound {
+            self.trap(bus, 6, 30);
+        }
+        Ok(())
+    }
+
+    fn movem<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        to_regs: bool,
+    ) -> R<()> {
+        let sz = if op & 0x40 != 0 { 4 } else { 2 };
+        let list = self.fetch(bus)?;
+        let r = reg as usize;
+        if to_regs {
+            if mode < 2 || mode == 4 || !Self::ea_valid(mode, reg) || (mode == 7 && reg == 4) {
+                return self.illegal(bus);
+            }
+            let mut addr = match mode {
+                3 => self.a[r],
+                _ => {
+                    let Op::M(a) = self.ea(bus, mode, reg, sz)? else {
+                        unreachable!()
+                    };
+                    a
+                }
+            };
+            self.cycles += 8 + Self::movem_time(mode, reg);
+            for i in 0..16 {
+                if list & (1 << i) != 0 {
+                    let v = self.rd(bus, addr, sz)?;
+                    let v = if sz == 2 { sext16(v) } else { v };
+                    if i < 8 {
+                        self.d[i] = v;
+                    } else {
+                        self.a[i - 8] = v;
+                    }
+                    addr = addr.wrapping_add(sz);
+                    self.cycles += sz * 2;
+                }
+            }
+            // The 68000 performs one extra word read after the transfer.
+            self.rd(bus, addr, 2)?;
+            if mode == 3 {
+                self.a[r] = addr;
+            }
+        } else {
+            if mode < 2 || mode == 3 || !Self::alterable(mode, reg) {
+                return self.illegal(bus);
+            }
+            if mode == 4 {
+                let mut addr = self.a[r];
+                let initial = self.a[r];
+                for i in 0..16 {
+                    if list & (1 << i) != 0 {
+                        let idx = 15 - i;
+                        addr = addr.wrapping_sub(sz);
+                        let v = if idx < 8 {
+                            self.d[idx]
+                        } else if idx - 8 == r {
+                            initial
+                        } else {
+                            self.a[idx - 8]
+                        };
+                        if sz == 4 {
+                            self.wr(bus, addr.wrapping_add(2), 2, v & 0xffff)?;
+                            self.wr(bus, addr, 2, v >> 16)?;
+                        } else {
+                            self.wr(bus, addr, 2, v)?;
+                        }
+                        self.cycles += sz * 2;
+                    }
+                }
+                self.a[r] = addr;
+                self.cycles += 4;
+            } else {
+                let Op::M(mut addr) = self.ea(bus, mode, reg, sz)? else {
+                    unreachable!()
+                };
+                self.cycles += 4 + Self::movem_time(mode, reg);
+                for i in 0..16 {
+                    if list & (1 << i) != 0 {
+                        let v = if i < 8 { self.d[i] } else { self.a[i - 8] };
+                        self.wr(bus, addr, sz, v)?;
+                        addr = addr.wrapping_add(sz);
+                        self.cycles += sz * 2;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- group 5
+
+    fn group5<B: M68kBus>(&mut self, bus: &mut B, op: u16, mode: u16, reg: u16) -> R<()> {
+        let cc = (op >> 8) & 15;
+        if (op >> 6) & 3 == 3 {
+            if mode == 1 {
+                let disp = sext16(self.fetch(bus)?);
+                if self.cond(cc) {
+                    self.cycles += 8;
+                    return Ok(());
+                }
+                let r = reg as usize;
+                let cnt = (self.d[r] as u16).wrapping_sub(1);
+                self.d[r] = (self.d[r] & 0xffff_0000) | u32::from(cnt);
+                if cnt == 0xffff {
+                    self.cycles += 10;
+                } else {
+                    self.cycles += 6;
+                    return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
+                }
+                return Ok(());
+            }
+            if !Self::alterable(mode, reg) {
+                return self.illegal(bus);
+            }
+            let t = self.cond(cc);
+            let dst = self.ea(bus, mode, reg, 1)?;
+            if mode == 0 {
+                self.cycles += if t { 2 } else { 0 };
+            } else {
+                self.read_op(bus, dst, 1)?;
+                self.cycles += 4 + Self::ea_time(mode, reg, false);
+            }
+            return self.write_op(bus, dst, 1, if t { 0xff } else { 0 });
+        }
+        let sz = size_bits(op >> 6).unwrap();
+        if !Self::alterable(mode, reg) || (mode == 1 && sz == 1) {
+            return self.illegal(bus);
+        }
+        let mut data = u32::from((op >> 9) & 7);
+        if data == 0 {
+            data = 8;
+        }
+        let sub = op & 0x100 != 0;
+        if mode == 1 {
+            let r = reg as usize;
+            self.a[r] = if sub {
+                self.a[r].wrapping_sub(data)
+            } else {
+                self.a[r].wrapping_add(data)
+            };
+            self.cycles += 4;
+            return Ok(());
+        }
+        let long = sz == 4;
+        let dst = self.ea(bus, mode, reg, sz)?;
+        let d = self.read_op(bus, dst, sz)?;
+        self.cycles += if mode == 0 {
+            if long { 4 } else { 0 }
+        } else {
+            Self::ea_time(mode, reg, long) + if long { 8 } else { 4 }
+        };
+        let r = if sub {
+            self.sub(data, d, sz, false, false, false)
+        } else {
+            self.add(data, d, sz, false, false)
+        };
+        self.write_op(bus, dst, sz, r)
+    }
+
+    fn op_branch<B: M68kBus>(&mut self, bus: &mut B, op: u16) -> R<()> {
+        let cc = (op >> 8) & 15;
+        let base = self.pc;
+        let mut disp = sext8(u32::from(op));
+        let word = op & 0xff == 0;
+        if word {
+            disp = sext16(self.fetch(bus)?);
+        }
+        if cc == 1 {
+            self.push(bus, 4, self.pc)?;
+            self.cycles += 14;
+            return self.jump(base.wrapping_add(disp));
+        }
+        if self.cond(cc) {
+            self.cycles += 6;
+            return self.jump(base.wrapping_add(disp));
+        } else {
+            self.cycles += if word { 8 } else { 4 };
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- group 8
+
+    fn group8<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+    ) -> R<()> {
+        let opm = (op >> 6) & 7;
+        if opm == 3 || opm == 7 {
+            return self.divide(bus, mode, reg, rx, opm == 7);
+        }
+        if opm == 4 && mode < 2 {
+            return self.bcd(bus, op, mode, reg, rx, false);
+        }
+        self.logic(bus, op, mode, reg, rx, |a, b| a | b)
+    }
+
+    fn logic<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+        f: fn(u32, u32) -> u32,
+    ) -> R<()> {
+        let sz = size_bits(op >> 6).unwrap();
+        let long = sz == 4;
+        if !Self::ea_valid(mode, reg) || mode == 1 {
+            return self.illegal(bus);
+        }
+        if op & 0x100 == 0 {
+            let s = self.read_ea(bus, mode, reg, sz)?;
+            self.cycles += Self::ea_time(mode, reg, long)
+                + if long {
+                    if mode == 0 || (mode == 7 && reg == 4) {
+                        4
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+            let r = f(self.d[rx] & mask(sz), s);
+            self.set_nz_keep_x(r, sz);
+            self.d[rx] = (self.d[rx] & !mask(sz)) | (r & mask(sz));
+            Ok(())
+        } else {
+            if !Self::alterable(mode, reg) || mode == 0 {
+                return self.illegal(bus);
+            }
+            let dst = self.ea(bus, mode, reg, sz)?;
+            let d = self.read_op(bus, dst, sz)?;
+            self.cycles += Self::ea_time(mode, reg, long) + if long { 8 } else { 4 };
+            let r = f(self.d[rx] & mask(sz), d);
+            self.set_nz_keep_x(r, sz);
+            self.write_op(bus, dst, sz, r)
+        }
+    }
+
+    fn divide<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+        signed: bool,
+    ) -> R<()> {
+        if mode == 1 || !Self::ea_valid(mode, reg) {
+            return self.illegal(bus);
+        }
+        let s = self.read_ea(bus, mode, reg, 2)?;
+        self.cycles += Self::ea_time(mode, reg, false);
+        let dividend = self.d[rx];
+        if s == 0 {
+            self.sr &= !(V | C | N | Z);
+            if !signed {
+                self.flag(N, dividend & 0x8000_0000 != 0);
+            }
+            self.flag(Z, true);
+            // Divide by zero takes 38 cycles plus EA time (GPGX, M68000UM).
+            self.trap(bus, 5, 34);
+            return Ok(());
+        }
+        self.sr &= !C;
+        if signed {
+            let dv = dividend as i32;
+            let sv = s as u16 as i16 as i32;
+            self.cycles += divs_cycles(dv, sv as i16);
+            let q = (dv as i64) / (sv as i64);
+            let rem = (dv as i64) % (sv as i64);
+            if q > i64::from(i16::MAX) || q < i64::from(i16::MIN) {
+                self.sr |= V | N;
+                self.sr &= !Z;
+                return Ok(());
+            }
+            let q = q as u32 & 0xffff;
+            self.d[rx] = ((rem as u32) << 16) | q;
+            self.sr &= !V;
+            self.flag(Z, q == 0);
+            self.flag(N, q & 0x8000 != 0);
+        } else {
+            self.cycles += divu_cycles(dividend, s as u16);
+            let q = dividend / s;
+            let rem = dividend % s;
+            if q > 0xffff {
+                self.sr |= V | N;
+                self.sr &= !Z;
+                return Ok(());
+            }
+            self.d[rx] = (rem << 16) | q;
+            self.sr &= !V;
+            self.flag(Z, q == 0);
+            self.flag(N, q & 0x8000 != 0);
+        }
+        Ok(())
+    }
+
+    fn bcd<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+        add: bool,
+    ) -> R<()> {
+        if mode == 0 {
+            let s = self.d[reg as usize] & 0xff;
+            let d = self.d[rx] & 0xff;
+            let r = if add {
+                self.bcd_add(s, d)
+            } else {
+                self.bcd_sub(s, d)
+            };
+            self.d[rx] = (self.d[rx] & !0xff) | r;
+            self.cycles += 2;
+        } else {
+            let _ = op;
+            let s_op = self.ea(bus, 4, reg, 1)?;
+            let s = self.read_op(bus, s_op, 1)?;
+            let d_op = self.ea(bus, 4, rx as u16, 1)?;
+            let d = self.read_op(bus, d_op, 1)?;
+            let r = if add {
+                self.bcd_add(s, d)
+            } else {
+                self.bcd_sub(s, d)
+            };
+            self.write_op(bus, d_op, 1, r)?;
+            self.cycles += 14;
+        }
+        Ok(())
+    }
+
+    fn bcd_add(&mut self, s: u32, d: u32) -> u32 {
+        let x = u32::from(self.sr & X != 0);
+        let ss = d + s + x;
+        let bc = ((d & s) | (!ss & d) | (!ss & s)) & 0x88;
+        let dc = (((ss + 0x66) ^ ss) & 0x110) >> 1;
+        let corf = (bc | dc) - ((bc | dc) >> 2);
+        let rr = ss + corf;
+        let carry = ((bc | (ss & !rr)) >> 7) & 1 != 0;
+        let v = ((!ss & rr) >> 7) & 1 != 0;
+        self.flag(X | C, carry);
+        self.flag(V, v);
+        self.flag(N, rr & 0x80 != 0);
+        if rr & 0xff != 0 {
+            self.sr &= !Z;
+        }
+        rr & 0xff
+    }
+
+    fn bcd_sub(&mut self, s: u32, d: u32) -> u32 {
+        let x = u32::from(self.sr & X != 0);
+        let dd = d.wrapping_sub(s).wrapping_sub(x);
+        let bc = ((!d & s) | (dd & !d) | (dd & s)) & 0x88;
+        let corf = bc - (bc >> 2);
+        let rr = dd.wrapping_sub(corf);
+        let carry = ((bc | (!dd & rr)) >> 7) & 1 != 0;
+        let v = ((dd & !rr) >> 7) & 1 != 0;
+        self.flag(X | C, carry);
+        self.flag(V, v);
+        self.flag(N, rr & 0x80 != 0);
+        if rr & 0xff != 0 {
+            self.sr &= !Z;
+        }
+        rr & 0xff
+    }
+
+    // ------------------------------------------------------ ADD / SUB
+
+    fn add_sub<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+        is_add: bool,
+    ) -> R<()> {
+        let opm = (op >> 6) & 7;
+        if !Self::ea_valid(mode, reg) {
+            return self.illegal(bus);
+        }
+        if opm == 3 || opm == 7 {
+            let sz = if opm == 7 { 4 } else { 2 };
+            let s = self.read_ea(bus, mode, reg, sz)?;
+            let s = if sz == 2 { sext16(s) } else { s };
+            self.a[rx] = if is_add {
+                self.a[rx].wrapping_add(s)
+            } else {
+                self.a[rx].wrapping_sub(s)
+            };
+            self.cycles += Self::ea_time(mode, reg, sz == 4)
+                + if sz == 2 || mode < 2 || (mode == 7 && reg == 4) {
+                    4
+                } else {
+                    2
+                };
+            return Ok(());
+        }
+        let sz = size_bits(opm).unwrap();
+        let long = sz == 4;
+        if op & 0x100 != 0 && mode < 2 {
+            // ADDX / SUBX
+            let x = self.sr & X != 0;
+            if mode == 0 {
+                let s = self.d[reg as usize];
+                let d = self.d[rx];
+                let r = if is_add {
+                    self.add(s, d, sz, x, true)
+                } else {
+                    self.sub(s, d, sz, x, true, false)
+                };
+                self.d[rx] = (self.d[rx] & !mask(sz)) | r;
+                self.cycles += if long { 4 } else { 0 };
+            } else {
+                let s_op = self.ea(bus, 4, reg, sz)?;
+                let s = self.read_op(bus, s_op, sz)?;
+                let d_op = self.ea(bus, 4, rx as u16, sz)?;
+                let d = self.read_op(bus, d_op, sz)?;
+                let r = if is_add {
+                    self.add(s, d, sz, x, true)
+                } else {
+                    self.sub(s, d, sz, x, true, false)
+                };
+                if sz == 4 {
+                    let Op::M(a) = d_op else { unreachable!() };
+                    self.wr(bus, a.wrapping_add(2), 2, r & 0xffff)?;
+                    self.wr(bus, a, 2, r >> 16)?;
+                } else {
+                    self.write_op(bus, d_op, sz, r)?;
+                }
+                self.cycles += if long { 26 } else { 14 };
+            }
+            return Ok(());
+        }
+        if op & 0x100 == 0 {
+            if mode == 1 && sz == 1 {
+                return self.illegal(bus);
+            }
+            let s = self.read_ea(bus, mode, reg, sz)?;
+            self.cycles += Self::ea_time(mode, reg, long)
+                + if long {
+                    if mode < 2 || (mode == 7 && reg == 4) {
+                        4
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+            let d = self.d[rx];
+            let r = if is_add {
+                self.add(s, d, sz, false, false)
+            } else {
+                self.sub(s, d, sz, false, false, false)
+            };
+            self.d[rx] = (self.d[rx] & !mask(sz)) | r;
+            Ok(())
+        } else {
+            if !Self::alterable(mode, reg) {
+                return self.illegal(bus);
+            }
+            let dst = self.ea(bus, mode, reg, sz)?;
+            let d = self.read_op(bus, dst, sz)?;
+            self.cycles += Self::ea_time(mode, reg, long) + if long { 8 } else { 4 };
+            let s = self.d[rx];
+            let r = if is_add {
+                self.add(s, d, sz, false, false)
+            } else {
+                self.sub(s, d, sz, false, false, false)
+            };
+            self.write_op(bus, dst, sz, r)
+        }
+    }
+
+    // ----------------------------------------------------------- group B
+
+    fn group_b<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+    ) -> R<()> {
+        let opm = (op >> 6) & 7;
+        if !Self::ea_valid(mode, reg) {
+            return self.illegal(bus);
+        }
+        if opm == 3 || opm == 7 {
+            let sz = if opm == 7 { 4 } else { 2 };
+            let s = self.read_ea(bus, mode, reg, sz)?;
+            let s = if sz == 2 { sext16(s) } else { s };
+            self.cycles += 2 + Self::ea_time(mode, reg, sz == 4);
+            self.sub(s, self.a[rx], 4, false, false, true);
+            return Ok(());
+        }
+        let sz = size_bits(opm).unwrap();
+        let long = sz == 4;
+        if opm < 3 {
+            if mode == 1 && sz == 1 {
+                return self.illegal(bus);
+            }
+            let s = self.read_ea(bus, mode, reg, sz)?;
+            self.cycles += Self::ea_time(mode, reg, long) + if long { 2 } else { 0 };
+            self.sub(s, self.d[rx], sz, false, false, true);
+            return Ok(());
+        }
+        if mode == 1 {
+            let s_op = self.ea(bus, 3, reg, sz)?;
+            let s = self.read_op(bus, s_op, sz)?;
+            let d_op = self.ea(bus, 3, rx as u16, sz)?;
+            let d = self.read_op(bus, d_op, sz)?;
+            self.sub(s, d, sz, false, false, true);
+            self.cycles += if long { 16 } else { 8 };
+            return Ok(());
+        }
+        if !Self::alterable(mode, reg) {
+            return self.illegal(bus);
+        }
+        let dst = self.ea(bus, mode, reg, sz)?;
+        let d = self.read_op(bus, dst, sz)?;
+        self.cycles += if mode == 0 {
+            if long { 4 } else { 0 }
+        } else {
+            Self::ea_time(mode, reg, long) + if long { 8 } else { 4 }
+        };
+        let r = d ^ (self.d[rx] & mask(sz));
+        self.set_nz_keep_x(r, sz);
+        self.write_op(bus, dst, sz, r)
+    }
+
+    // ----------------------------------------------------------- group C
+
+    fn group_c<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+    ) -> R<()> {
+        let opm = (op >> 6) & 7;
+        if opm == 3 || opm == 7 {
+            if mode == 1 || !Self::ea_valid(mode, reg) {
+                return self.illegal(bus);
+            }
+            let s = self.read_ea(bus, mode, reg, 2)?;
+            self.cycles += 34 + Self::ea_time(mode, reg, false);
+            let r = if opm == 7 {
+                let s16 = s as u16;
+                let mut bits = (s16 << 1) ^ s16;
+                let mut n = 0;
+                while bits != 0 {
+                    n += u32::from(bits & 1);
+                    bits >>= 1;
+                }
+                self.cycles += 2 * n;
+                ((self.d[rx] as u16 as i16 as i32) * (s16 as i16 as i32)) as u32
+            } else {
+                self.cycles += 2 * (s as u16).count_ones();
+                (self.d[rx] & 0xffff) * (s & 0xffff)
+            };
+            self.d[rx] = r;
+            self.set_nz_keep_x(r, 4);
+            return Ok(());
+        }
+        if opm == 4 && mode < 2 {
+            return self.bcd(bus, op, mode, reg, rx, true);
+        }
+        if opm == 5 && mode < 2 {
+            let r = reg as usize;
+            if mode == 0 {
+                self.d.swap(rx, r);
+            } else {
+                self.a.swap(rx, r);
+            }
+            self.cycles += 2;
+            return Ok(());
+        }
+        if opm == 6 && mode == 1 {
+            std::mem::swap(&mut self.d[rx], &mut self.a[reg as usize]);
+            self.cycles += 2;
+            return Ok(());
+        }
+        self.logic(bus, op, mode, reg, rx, |a, b| a & b)
+    }
+
+    // ----------------------------------------------------------- group E
+
+    fn group_e<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        rx: usize,
+    ) -> R<()> {
+        let left = op & 0x100 != 0;
+        if (op >> 6) & 3 == 3 {
+            if op & 0x800 != 0 || mode < 2 || !Self::alterable(mode, reg) {
+                return self.illegal(bus);
+            }
+            let kind = (op >> 9) & 3;
+            let dst = self.ea(bus, mode, reg, 2)?;
+            let v = self.read_op(bus, dst, 2)?;
+            self.cycles += 4 + Self::ea_time(mode, reg, false);
+            let r = self.shift(kind, left, v, 1, 2);
+            return self.write_op(bus, dst, 2, r);
+        }
+        let sz = size_bits(op >> 6).unwrap();
+        let count = if op & 0x20 != 0 {
+            self.d[rx] & 63
+        } else {
+            let c = rx as u32;
+            if c == 0 { 8 } else { c }
+        };
+        let kind = (op >> 3) & 3;
+        let r = reg as usize;
+        let v = self.d[r] & mask(sz);
+        let res = self.shift(kind, left, v, count, sz);
+        self.d[r] = (self.d[r] & !mask(sz)) | res;
+        self.cycles += 2 + 2 * count + if sz == 4 { 2 } else { 0 };
+        Ok(())
+    }
+
+    fn shift(&mut self, kind: u16, left: bool, v: u32, count: u32, sz: u32) -> u32 {
+        let m = mask(sz);
+        let hb = msb(sz);
+        let mut v = v & m;
+        let mut c = false;
+        let mut ovf = false;
+        let mut x = self.sr & X != 0;
+        for _ in 0..count {
+            match (kind, left) {
+                (0, true) | (1, true) => {
+                    c = v & hb != 0;
+                    let nv = (v << 1) & m;
+                    if kind == 0 && (nv ^ v) & hb != 0 {
+                        ovf = true;
+                    }
+                    v = nv;
+                    x = c;
+                }
+                (0, false) => {
+                    c = v & 1 != 0;
+                    v = (v >> 1) | (v & hb);
+                    x = c;
+                }
+                (1, false) => {
+                    c = v & 1 != 0;
+                    v >>= 1;
+                    x = c;
+                }
+                (2, true) => {
+                    c = v & hb != 0;
+                    v = ((v << 1) & m) | u32::from(x);
+                    x = c;
+                }
+                (2, false) => {
+                    c = v & 1 != 0;
+                    v = (v >> 1) | if x { hb } else { 0 };
+                    x = c;
+                }
+                (_, true) => {
+                    c = v & hb != 0;
+                    v = ((v << 1) & m) | u32::from(c);
+                }
+                _ => {
+                    c = v & 1 != 0;
+                    v = (v >> 1) | if c { hb } else { 0 };
+                }
+            }
+        }
+        self.sr &= !(N | Z | V | C);
+        if kind == 2 {
+            self.flag(X, x);
+            c = x;
+        } else if kind != 3 && count > 0 {
+            self.flag(X, x);
+        }
+        self.flag(C, c && (count > 0 || kind == 2));
+        self.flag(V, ovf);
+        self.flag(Z, v == 0);
+        self.flag(N, v & hb != 0);
+        v
+    }
+
+    // -------------------------------------------------------- save states
+
+    pub fn save(&self, w: &mut StateWriter) {
+        for v in self.d.iter().chain(self.a.iter()) {
+            w.u32(*v);
+        }
+        w.u32(self.pc);
+        w.u16(self.sr);
+        w.u32(self.other_sp);
+        w.bool(self.stopped);
+        w.bool(self.halted);
+        w.u8(self.ipl);
+        w.u8(self.ipl_prev);
+        w.u64(self.total_cycles);
+    }
+
+    pub fn load(&mut self, r: &mut StateReader) {
+        for d in &mut self.d {
+            *d = r.u32();
+        }
+        for a in &mut self.a {
+            *a = r.u32();
+        }
+        self.pc = r.u32();
+        self.sr = r.u16();
+        self.other_sp = r.u32();
+        self.stopped = r.bool();
+        self.halted = r.bool();
+        self.ipl = r.u8();
+        self.ipl_prev = r.u8();
+        self.total_cycles = r.u64();
+    }
+}
+
+fn divu_cycles(dividend: u32, divisor: u16) -> u32 {
+    let divisor = u32::from(divisor) << 16;
+    let mut dividend = dividend;
+    if dividend >= divisor {
+        return 6;
+    }
+    let mut mcycles = 38;
+    let hdivisor = divisor;
+    for _ in 0..15 {
+        let temp = dividend;
+        dividend <<= 1;
+        if temp & 0x8000_0000 != 0 {
+            dividend = dividend.wrapping_sub(hdivisor);
+        } else {
+            mcycles += 2;
+            if dividend >= hdivisor {
+                dividend = dividend.wrapping_sub(hdivisor);
+                mcycles -= 1;
+            }
+        }
+    }
+    mcycles * 2 - 4
+}
+
+fn divs_cycles(dividend: i32, divisor: i16) -> u32 {
+    let mut mcycles = 6;
+    if dividend < 0 {
+        mcycles += 1;
+    }
+    let abs_dividend = dividend.unsigned_abs();
+    let abs_divisor = u32::from(divisor.unsigned_abs());
+    if (abs_dividend >> 16) >= abs_divisor {
+        return (mcycles + 2) * 2 - 4;
+    }
+    let mut aquot = abs_dividend / abs_divisor;
+    mcycles += 55;
+    if divisor >= 0 {
+        if dividend >= 0 {
+            mcycles -= 1;
+        } else {
+            mcycles += 1;
+        }
+    }
+    for _ in 0..15 {
+        if (aquot as i16) >= 0 {
+            mcycles += 1;
+        }
+        aquot <<= 1;
+    }
+    mcycles * 2 - 4
+}
+
+#[cfg(test)]
+mod tests;

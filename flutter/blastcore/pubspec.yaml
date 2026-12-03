@@ -1,0 +1,27 @@
+name: blastcore
+description: Sega Mega Drive, Sega CD, Pico, Master System, Game Gear and SG-1000 emulation with RetroAchievements for Flutter (Android, Android TV, iOS).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.27.0'
+
+dependencies:
+  ffi: ^2.1.0
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.yourmateapps.sega.blastcore
+        pluginClass: BlastcorePlugin
+      ios:
+        pluginClass: BlastcorePlugin

@@ -1,0 +1,1268 @@
+//! M7 libretro core for the Sega Genesis / Mega Drive.
+//!
+//! Video is XRGB8888 (RGB565 fallback) at 256/320 x 224/240, audio is the
+//! YM2612 + PSG mix at the YM2612 sample rate, and pads 1-2 use the Genesis Plus
+//! GX RetroPad layout (Y/B/A = A/B/C, L/X/R = X/Y/Z, Select = Mode).
+//! Save states use `Genesis::save_state`. Memory for RetroAchievements follows
+//! Genesis Plus GX: no memory maps, `SYSTEM_RAM` is the 64 KiB work RAM with each
+//! 16-bit word stored little-endian, and `SAVE_RAM` is the 64 KiB cartridge RAM.
+//! rcheevos maps these to RA addresses `$000000` and `$010000`.
+//!
+//! # Frontend safety/lifetime contract
+//! All calls and raw memory accesses must be serialized on the frontend core
+//! thread. Callbacks may reenter queries; mutating lifecycle reentry (including
+//! callback setters) is ignored. No callback runs with the state mutex held.
+//! Callback pointers must remain callable until replaced or deinit returns and
+//! must not unwind/longjmp across Rust. Non-null foreign pointers must be valid
+//! for their declared C object/buffer. Memory pointers expire on unload, load,
+//! init or deinit. Video/audio buffers are read-only and callback-scoped.
+
+mod abi;
+mod options;
+#[cfg(test)]
+mod tests;
+
+use self::abi::*;
+use self::options::{Aspect, Frameskip, Settings};
+use crate::cheats::Cheats;
+use crate::genesis::io::{Gun, Tap};
+use crate::genesis::{io::button, vdp::MAX_W};
+#[cfg(test)]
+use crate::machine::SAVE_RAM;
+use crate::machine::{CdMaps, Machine, SYSTEM_RAM, is_cd_image};
+use crate::sms::{Device, Model};
+use std::{
+    ffi::{c_char, c_int, c_uint, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr,
+    sync::{
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
+
+pub const MAX_ROM_BYTES: usize = 0xa0_0000;
+const NTSC_FPS: f64 = 53_693_175.0 / (3420.0 * 262.0);
+const NTSC_RATE: f64 = 53_693_175.0 / 1008.0;
+
+/// RetroPad id -> Genesis button.
+const PAD_MAP: [(c_uint, u16); 12] = [
+    (4, button::UP),
+    (5, button::DOWN),
+    (6, button::LEFT),
+    (7, button::RIGHT),
+    (1, button::A),
+    (0, button::B),
+    (8, button::C),
+    (3, button::START),
+    (10, button::X),
+    (9, button::Y),
+    (11, button::Z),
+    (2, button::MODE),
+];
+
+#[derive(Clone, Copy, Default)]
+struct Callbacks {
+    environment: Option<Environment>,
+    video: Option<Video>,
+    audio: Option<Audio>,
+    audio_batch: Option<AudioBatch>,
+    input_poll: Option<InputPoll>,
+    input_state: Option<InputState>,
+}
+
+struct Session {
+    machine: Machine,
+    halted: bool,
+    state_size: usize,
+    cd: Option<Box<CdMaps>>,
+    /// Cartridge bytes and path, to rebuild the machine when the model or
+    /// region option changes (empty for Sega CD).
+    rom: Vec<u8>,
+    path: Option<String>,
+    settings: Settings,
+    /// Previous output frame (packed rows), for the LCD ghosting filter.
+    lcd: Vec<u32>,
+    /// Frames skipped in a row by frameskip.
+    skipped: u16,
+    /// Minimum audio latency to report from the next `retro_run`.
+    latency: Option<c_uint>,
+    /// Geometry last reported: width, height, aspect ratio.
+    geometry: (usize, usize, f32),
+    cheats: Cheats,
+}
+
+/// Publish the GPGX Sega CD memory map (rcheevos maps its virtual
+/// `$010000` PRG-RAM and `$090000` word RAM through these descriptors).
+fn cd_maps(callback: Option<Environment>, machine: &mut Machine) -> Option<Box<CdMaps>> {
+    let Machine::Md(g) = machine else {
+        return None;
+    };
+    let s = g.hw.scd.as_ref()?;
+    let mut maps = Box::new(CdMaps {
+        prg: vec![0; s.hw.prg.len()],
+        word: vec![0; s.hw.word.len()],
+    });
+    maps.refresh(machine);
+    let ram = machine.memory(SYSTEM_RAM)?;
+    let desc =
+        |ptr: *mut u8, start: usize, len: usize, name: &'static std::ffi::CStr| MemoryDescriptor {
+            flags: MEMDESC_SYSTEM_RAM,
+            ptr: ptr.cast(),
+            offset: 0,
+            start,
+            select: 0,
+            disconnect: 0,
+            len,
+            addrspace: name.as_ptr(),
+        };
+    let descs = [
+        desc(
+            ram.as_mut_ptr(),
+            0xff_0000,
+            0x1_0000.min(ram.len()),
+            c"68KRAM",
+        ),
+        desc(
+            maps.prg.as_mut_ptr(),
+            1 << 31 | 0x2_0000,
+            maps.prg.len(),
+            c"PRGRAM",
+        ),
+        desc(
+            maps.word.as_mut_ptr(),
+            0x20_0000,
+            maps.word.len(),
+            c"WORDRAM",
+        ),
+    ];
+    let mut map = MemoryMap {
+        descriptors: descs.as_ptr(),
+        num_descriptors: descs.len() as c_uint,
+    };
+    environment(callback, SET_MEMORY_MAPS, &mut map);
+    Some(maps)
+}
+
+#[derive(Default)]
+struct Core {
+    callbacks: Callbacks,
+    initialized: bool,
+    format: c_int,
+    session: Option<Session>,
+    /// Devices the frontend chose per port, applied again to a rebuilt machine.
+    ports: [Option<c_uint>; 2],
+}
+
+/// Frontend audio buffer state from `SET_AUDIO_BUFFER_STATUS_CALLBACK`:
+/// active, occupancy in percent and underrun-likely flag.
+static AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUDIO_OCCUPANCY: AtomicU32 = AtomicU32::new(0);
+static AUDIO_UNDERRUN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn audio_buffer_status(active: bool, occupancy: c_uint, underrun: bool) {
+    AUDIO_ACTIVE.store(active, Ordering::Relaxed);
+    AUDIO_OCCUPANCY.store(occupancy, Ordering::Relaxed);
+    AUDIO_UNDERRUN.store(underrun, Ordering::Relaxed);
+}
+
+/// Longest run of skipped frames before one is drawn regardless (as GPGX).
+const FRAMESKIP_MAX: u16 = 60;
+
+/// Register or drop the audio buffer callback for `frameskip` and return the
+/// minimum audio latency to request: six frames rounded up to 32 ms, as GPGX.
+fn frameskip_init(callback: Option<Environment>, frameskip: Frameskip, fps: f64) -> c_uint {
+    AUDIO_ACTIVE.store(false, Ordering::Relaxed);
+    AUDIO_OCCUPANCY.store(0, Ordering::Relaxed);
+    AUDIO_UNDERRUN.store(false, Ordering::Relaxed);
+    if frameskip == Frameskip::Disabled {
+        if let Some(env) = callback {
+            // SAFETY: a null callback struct pointer turns reporting off.
+            unsafe { env(SET_AUDIO_BUFFER_STATUS_CALLBACK, ptr::null_mut()) };
+        }
+        return 0;
+    }
+    let mut status = AudioBufferStatusCallback {
+        callback: Some(audio_buffer_status),
+    };
+    if !environment(callback, SET_AUDIO_BUFFER_STATUS_CALLBACK, &mut status) {
+        return 0;
+    }
+    let ms = (6000.0 / fps.max(1.0)).round() as c_uint;
+    (ms + 0x1f) & !0x1f
+}
+
+/// Visible picture for the options: rows of `MAX_W` pixels from the returned
+/// slice, its size, and the frame width that decides the dot clock.
+fn picture<'a>(machine: &'a Machine, s: &Settings) -> (&'a [u32], usize, usize, usize) {
+    match machine {
+        Machine::Md(_) => {
+            let (frame, w, h) = machine.video();
+            (frame, w, h, w)
+        }
+        Machine::Ms(m) => {
+            let vdp = &m.hw.vdp;
+            let (mut x, mut y, mut w, mut h) = vdp.view();
+            if m.hw.model == Model::GameGear && s.gg_extra {
+                (x, y, w, h) = (0, 0, 256, y * 2 + h);
+            }
+            let full = w;
+            if s.left_border > 0 && m.hw.model == Model::MasterSystem && vdp.regs[0] & 0x20 != 0 {
+                x += 8;
+                w -= 8 * s.left_border as usize;
+            }
+            (&vdp.frame[y * MAX_W + x..], w, h, full)
+        }
+    }
+}
+
+/// Display aspect ratio as GPGX computes it: the region's pixel aspect from
+/// the video sample rate against the dot clock, 6:5 pixels for the Game Gear.
+fn aspect(machine: &Machine, s: &Settings, w: usize, h: usize, full: usize) -> f32 {
+    let (w, h) = (w as f64, h as f64);
+    let pal = machine.pal();
+    let small_gg =
+        matches!(machine, Machine::Ms(m) if m.hw.model == Model::GameGear) && !s.gg_extra;
+    let rate = match s.aspect {
+        Aspect::Auto if small_gg => return (1.2 * w / h) as f32,
+        Aspect::FourThree => return 4.0 / 3.0,
+        Aspect::Uncorrected => return (w / h) as f32,
+        Aspect::NtscPar => 135_000_000.0 / 11.0,
+        Aspect::PalPar => 14_750_000.0,
+        Aspect::Auto if pal => 14_750_000.0,
+        Aspect::Auto => 135_000_000.0 / 11.0,
+    };
+    let clock = if pal { 53_203_424.0 } else { 53_693_175.0 };
+    let dot = clock / if full == 320 { 8.0 } else { 10.0 };
+    (rate / dot * w / (h * 2.0)) as f32
+}
+
+/// GPGX's LCD ghosting: a channel getting darker keeps 80% of the
+/// difference from the previous output.
+fn ghost(frame: &[u32], w: usize, h: usize, prev: &mut Vec<u32>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(w * h);
+    for row in frame.chunks(MAX_W).take(h) {
+        out.extend_from_slice(&row[..w]);
+    }
+    if prev.len() == out.len() {
+        for (p, &old) in out.iter_mut().zip(prev.iter()) {
+            let mut v = 0;
+            for shift in [16, 8, 0] {
+                let (new, old) = ((*p >> shift) & 0xff, (old >> shift) & 0xff);
+                let c = if old > new {
+                    new + ((204 * (old - new)) >> 8)
+                } else {
+                    new
+                };
+                v |= c << shift;
+            }
+            *p = v;
+        }
+    }
+    prev.clone_from(&out);
+    out
+}
+
+static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+fn core() -> MutexGuard<'static, Core> {
+    CORE.get_or_init(|| Mutex::new(Core::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// All ABI entry points use this boundary.
+fn boundary<T: Default>(f: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            // Do not continue a possibly partially executed machine after a panic.
+            if let Some(session) = core().session.as_mut() {
+                session.halted = true;
+            }
+            T::default()
+        }
+    }
+}
+
+struct Busy;
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn lifecycle<T: Default>(f: impl FnOnce() -> T) -> T {
+    if BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return T::default();
+    }
+    let _busy = Busy;
+    f()
+}
+
+fn environment<T>(callback: Option<Environment>, command: c_uint, data: &mut T) -> bool {
+    callback.is_some_and(|callback| {
+        // SAFETY: registered frontend function; data has the C layout appropriate
+        // to command at every call site and lives until the callback returns.
+        unsafe { callback(command, ptr::from_mut(data).cast()) }
+    })
+}
+
+/// Port devices: 6-button pad (default), 3-button pad, Mega Mouse, multitaps, light guns.
+fn controller_info(callback: Option<Environment>, sms: bool) {
+    let sms_types = [
+        ControllerDescription {
+            desc: c"Control Pad".as_ptr(),
+            id: DEVICE_JOYPAD,
+        },
+        ControllerDescription {
+            desc: c"Paddle Control".as_ptr(),
+            id: DEVICE_PADDLE,
+        },
+        ControllerDescription {
+            desc: c"Sports Pad".as_ptr(),
+            id: DEVICE_SPORTSPAD,
+        },
+        ControllerDescription {
+            desc: c"Light Phaser".as_ptr(),
+            id: DEVICE_PHASER,
+        },
+        ControllerDescription {
+            desc: c"Graphic Board".as_ptr(),
+            id: DEVICE_GRAPHIC_BOARD,
+        },
+        ControllerDescription {
+            desc: c"Master Tap".as_ptr(),
+            id: DEVICE_MASTER_TAP,
+        },
+    ];
+    if sms {
+        let port = || ControllerInfo {
+            types: sms_types.as_ptr(),
+            num_types: sms_types.len() as c_uint,
+        };
+        let mut info = [
+            port(),
+            port(),
+            ControllerInfo {
+                types: ptr::null(),
+                num_types: 0,
+            },
+        ];
+        environment(callback, SET_CONTROLLER_INFO, &mut info);
+        return;
+    }
+    let types = [
+        ControllerDescription {
+            desc: c"Pad (Auto)".as_ptr(),
+            id: DEVICE_JOYPAD,
+        },
+        ControllerDescription {
+            desc: c"3-Button Pad".as_ptr(),
+            id: DEVICE_PAD3,
+        },
+        ControllerDescription {
+            desc: c"6-Button Pad".as_ptr(),
+            id: DEVICE_PAD6,
+        },
+        ControllerDescription {
+            desc: c"Mega Mouse".as_ptr(),
+            id: DEVICE_MEGA_MOUSE,
+        },
+        ControllerDescription {
+            desc: c"Team Player".as_ptr(),
+            id: DEVICE_TEAM_PLAYER,
+        },
+        ControllerDescription {
+            desc: c"EA 4-Way Play".as_ptr(),
+            id: DEVICE_WAYPLAY,
+        },
+        ControllerDescription {
+            desc: c"Sega Activator".as_ptr(),
+            id: DEVICE_ACTIVATOR,
+        },
+        ControllerDescription {
+            desc: c"XE-1AP".as_ptr(),
+            id: DEVICE_XE_1AP,
+        },
+        ControllerDescription {
+            desc: c"Menacer".as_ptr(),
+            id: DEVICE_MENACER,
+        },
+        ControllerDescription {
+            desc: c"Justifiers".as_ptr(),
+            id: DEVICE_JUSTIFIERS,
+        },
+    ];
+    // Light guns plug into port B only.
+    let port = |n: usize| ControllerInfo {
+        types: types.as_ptr(),
+        num_types: n as c_uint,
+    };
+    let mut info = [
+        port(types.len() - 2),
+        port(types.len()),
+        ControllerInfo {
+            types: ptr::null(),
+            num_types: 0,
+        },
+    ];
+    environment(callback, SET_CONTROLLER_INFO, &mut info);
+}
+
+fn input_descriptors(callback: Option<Environment>) {
+    const NAMES: [&std::ffi::CStr; 12] = [
+        c"Up", c"Down", c"Left", c"Right", c"A", c"B", c"C", c"Start", c"X", c"Y", c"Z", c"Mode",
+    ];
+    let mut list = Vec::with_capacity(25);
+    for port in 0..2 {
+        for (&(id, _), name) in PAD_MAP.iter().zip(NAMES) {
+            list.push(InputDescriptor {
+                port,
+                device: DEVICE_JOYPAD,
+                index: 0,
+                id,
+                description: name.as_ptr(),
+            });
+        }
+    }
+    list.push(InputDescriptor {
+        port: 0,
+        device: 0,
+        index: 0,
+        id: 0,
+        description: ptr::null(),
+    });
+    if let Some(cb) = callback {
+        // SAFETY: the array is null-terminated and outlives the callback.
+        unsafe { cb(SET_INPUT_DESCRIPTORS, list.as_mut_ptr().cast()) };
+    }
+}
+
+macro_rules! setter {
+    ($name:ident, $field:ident, $ty:ty) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(callback: Option<$ty>) {
+            boundary(|| {
+                lifecycle(|| {
+                    core().callbacks.$field = callback;
+                })
+            });
+        }
+    };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_environment(callback: Option<Environment>) {
+    boundary(|| {
+        lifecycle(|| {
+            core().callbacks.environment = callback;
+            environment(callback, SET_SUPPORT_NO_GAME, &mut false);
+            environment(callback, SET_SUPPORT_ACHIEVEMENTS, &mut true);
+            options::declare(callback);
+        })
+    });
+}
+
+setter!(retro_set_video_refresh, video, Video);
+setter!(retro_set_audio_sample, audio, Audio);
+setter!(retro_set_audio_sample_batch, audio_batch, AudioBatch);
+setter!(retro_set_input_poll, input_poll, InputPoll);
+setter!(retro_set_input_state, input_state, InputState);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_init() {
+    boundary(|| {
+        lifecycle(|| {
+            let mut core = core();
+            core.session = None;
+            core.initialized = true;
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_deinit() {
+    boundary(|| {
+        lifecycle(|| {
+            *core() = Core::default();
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_api_version() -> c_uint {
+    boundary(|| 1)
+}
+
+/// `library_version`, followed by the revision a build system passes as
+/// `GIT_VERSION` (see `scripts/build-libretro.sh`).
+fn library_version() -> *const c_char {
+    static VERSION: OnceLock<std::ffi::CString> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let v = match option_env!("BLASTCORE_GIT_VERSION").unwrap_or("") {
+                "" => "0.2.0".to_owned(),
+                git => format!("0.2.0 {git}"),
+            };
+            std::ffi::CString::new(v).unwrap_or_default()
+        })
+        .as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_get_system_info(info: *mut SystemInfo) {
+    boundary(|| {
+        if !info.is_null() {
+            // SAFETY: frontend supplies a writable, aligned SystemInfo.
+            unsafe {
+                info.write(SystemInfo {
+                    library_name: c"Blastcore".as_ptr(),
+                    library_version: library_version(),
+                    valid_extensions: c"bin|md|gen|smd|sms|gg|sg|sc|cue|iso".as_ptr(),
+                    need_fullpath: false,
+                    block_extract: false,
+                })
+            };
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_get_system_av_info(info: *mut AvInfo) {
+    boundary(|| {
+        if !info.is_null() {
+            // SAFETY: frontend supplies a writable, aligned AvInfo.
+            unsafe { info.write(av_info()) };
+        }
+    });
+}
+
+fn av_info() -> AvInfo {
+    let (fps, rate, w, h, ratio) =
+        core()
+            .session
+            .as_ref()
+            .map_or((NTSC_FPS, NTSC_RATE, 320, 224, 0.0), |s| {
+                let (fps, rate) = s.machine.timing();
+                let (_, w, h, full) = picture(&s.machine, &s.settings);
+                let ratio = aspect(&s.machine, &s.settings, w, h, full);
+                (fps, rate, w as c_uint, h as c_uint, ratio)
+            });
+    AvInfo {
+        geometry: Geometry {
+            base_width: w,
+            base_height: h,
+            max_width: 320,
+            max_height: 240,
+            aspect_ratio: ratio,
+        },
+        timing: Timing {
+            fps,
+            sample_rate: rate,
+        },
+    }
+}
+
+/// Apply changed core options. Runs from `retro_run`, where a frontend
+/// accepts new geometry and timing; callbacks run without the state lock.
+fn update_options(callback: Option<Environment>) {
+    let mut updated = false;
+    if !environment(callback, GET_VARIABLE_UPDATE, &mut updated) || !updated {
+        return;
+    }
+    let settings = Settings::read(callback);
+    let (rebuilt, frameskip) = {
+        let mut core = core();
+        let ports = core.ports;
+        let Some(s) = core.session.as_mut() else {
+            return;
+        };
+        let old = std::mem::replace(&mut s.settings, settings);
+        let mut rebuilt = false;
+        if settings.setup != old.setup && !s.rom.is_empty() {
+            if let Some(mut machine) = Machine::load_with(&s.rom, s.path.as_deref(), settings.setup)
+            {
+                machine.adopt(&mut s.machine);
+                for (port, device) in ports.iter().enumerate() {
+                    if let Some(device) = *device {
+                        port_device(&mut machine, port, device);
+                    }
+                }
+                s.state_size = machine.save_state().len();
+                s.machine = machine;
+                s.cheats.apply_rom(&mut s.machine);
+                s.halted = false;
+                s.lcd.clear();
+                rebuilt = true;
+            }
+        }
+        s.machine.set_sprite_limit(!settings.no_sprite_limit);
+        let fps = s.machine.timing().0;
+        (
+            rebuilt,
+            (rebuilt || settings.frameskip != old.frameskip).then_some(fps),
+        )
+    };
+    if rebuilt {
+        let mut info = av_info();
+        environment(callback, SET_SYSTEM_AV_INFO, &mut info);
+    }
+    if let Some(fps) = frameskip {
+        let ms = frameskip_init(callback, settings.frameskip, fps);
+        if let Some(s) = core().session.as_mut() {
+            s.latency = Some(ms);
+        }
+    }
+}
+
+/// Whether to skip presenting this frame: the frontend disabled video, or
+/// frameskip sees the audio buffer running low (at most 60 frames in a row).
+fn frame_skip(callback: Option<Environment>) -> bool {
+    // All bits set: a frontend that acknowledges without writing keeps video on.
+    let mut flags: c_int = -1;
+    let mut skip = environment(callback, GET_AUDIO_VIDEO_ENABLE, &mut flags) && flags & 1 == 0;
+    let mut core = core();
+    let Some(s) = core.session.as_mut() else {
+        return skip;
+    };
+    if s.settings.frameskip != Frameskip::Disabled && AUDIO_ACTIVE.load(Ordering::Relaxed) && !skip
+    {
+        skip = match s.settings.frameskip {
+            Frameskip::Auto => AUDIO_UNDERRUN.load(Ordering::Relaxed),
+            Frameskip::Manual => {
+                AUDIO_OCCUPANCY.load(Ordering::Relaxed) < s.settings.frameskip_threshold
+            }
+            Frameskip::Disabled => false,
+        };
+        if !skip || s.skipped >= FRAMESKIP_MAX {
+            skip = false;
+            s.skipped = 0;
+        } else {
+            s.skipped += 1;
+        }
+    }
+    skip
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
+    boundary(|| {
+        lifecycle(|| {
+            core().session = None;
+            if !core().initialized || info.is_null() {
+                return false;
+            }
+            // SAFETY: non-null info must point to a live, aligned C GameInfo.
+            let info = unsafe { &*info };
+            let path = (!info.path.is_null())
+                // SAFETY: a non-null path is a NUL-terminated C string.
+                .then(|| unsafe { std::ffi::CStr::from_ptr(info.path) }.to_str().ok())
+                .flatten();
+            let callback = core().callbacks.environment;
+            let settings = Settings::read(callback);
+            let mut rom = Vec::new();
+            let machine = if let Some(path) = path.filter(|p| is_cd_image(p)) {
+                sega_cd(callback, path)
+            } else {
+                if info.data.is_null() || !(0x200..=MAX_ROM_BYTES + 512).contains(&info.size) {
+                    return false;
+                }
+                // SAFETY: frontend guarantees size readable bytes for this call.
+                rom = unsafe { std::slice::from_raw_parts(info.data.cast::<u8>(), info.size) }
+                    .to_vec();
+                Machine::load_with(&rom, path, settings.setup)
+            };
+            let Some(mut machine) = machine else {
+                return false;
+            };
+            machine.set_sprite_limit(!settings.no_sprite_limit);
+            let latency = frameskip_init(callback, settings.frameskip, machine.timing().0);
+            let state_size = machine.save_state().len();
+            let cd = cd_maps(callback, &mut machine);
+            let mut format = FORMAT_XRGB8888;
+            if !environment(callback, SET_PIXEL_FORMAT, &mut format) {
+                format = FORMAT_RGB565;
+                if !environment(callback, SET_PIXEL_FORMAT, &mut format) {
+                    format = FORMAT_0RGB1555;
+                }
+            }
+            environment(callback, SET_SUPPORT_ACHIEVEMENTS, &mut true);
+            input_descriptors(callback);
+            controller_info(callback, matches!(machine, Machine::Ms(_)));
+            let mut core = core();
+            core.format = format;
+            core.ports = [None; 2];
+            core.session = Some(Session {
+                machine,
+                halted: false,
+                state_size,
+                cd,
+                rom,
+                path: path.map(str::to_owned),
+                settings,
+                lcd: Vec::new(),
+                skipped: 0,
+                latency: Some(latency),
+                geometry: (0, 0, 0.0),
+                cheats: Cheats::default(),
+            });
+            true
+        })
+    })
+}
+
+/// Sega CD: read the CUE/ISO image from `path` and boot the user's BIOS for
+/// the disc region from the frontend system directory (GPGX file names).
+fn sega_cd(callback: Option<Environment>, path: &str) -> Option<Machine> {
+    let mut dir: *const std::ffi::c_char = ptr::null();
+    if !environment(callback, GET_SYSTEM_DIRECTORY, &mut dir) || dir.is_null() {
+        return None;
+    }
+    // SAFETY: the frontend returns a NUL-terminated path valid during the call.
+    let dir = unsafe { std::ffi::CStr::from_ptr(dir) }.to_str().ok()?;
+    Machine::load_cd(path, std::path::Path::new(dir))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_unload_game() {
+    boundary(|| lifecycle(|| core().session = None));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_reset() {
+    boundary(|| {
+        lifecycle(|| {
+            if let Some(s) = core().session.as_mut() {
+                s.machine.reset();
+                s.halted = false;
+            }
+        })
+    });
+}
+
+/// Pack `h` rows of `w` pixels, `stride` apart, into the negotiated format.
+fn convert(frame: &[u32], stride: usize, w: usize, h: usize, format: c_int) -> (Vec<u8>, usize) {
+    let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
+    let mut out = Vec::with_capacity(w * h * bpp);
+    for row in frame.chunks(stride).take(h) {
+        for &p in &row[..w] {
+            let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+            match format {
+                FORMAT_XRGB8888 => out.extend_from_slice(&p.to_ne_bytes()),
+                FORMAT_RGB565 => {
+                    let v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
+                    out.extend_from_slice(&(v as u16).to_ne_bytes());
+                }
+                _ => {
+                    let v = (r >> 3) << 10 | (g >> 3) << 5 | b >> 3;
+                    out.extend_from_slice(&(v as u16).to_ne_bytes());
+                }
+            }
+        }
+    }
+    (out, w * bpp)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_run() {
+    boundary(|| {
+        lifecycle(|| {
+            let callbacks = core().callbacks;
+            if core().session.is_none() {
+                return;
+            }
+            update_options(callbacks.environment);
+            let latency = core().session.as_mut().and_then(|s| s.latency.take());
+            if let Some(mut ms) = latency {
+                environment(callbacks.environment, SET_MINIMUM_AUDIO_LATENCY, &mut ms);
+            }
+            let skip = frame_skip(callbacks.environment);
+            if let Some(poll) = callbacks.input_poll {
+                // SAFETY: registered callback, no state lock is held.
+                unsafe { poll() };
+            }
+            let (taps, gun, sms, act, xe) = match core().session.as_ref().map(|s| &s.machine) {
+                Some(Machine::Md(g)) => {
+                    let io = &g.hw.io;
+                    (io.tap, io.gun, None, io.activator, io.xe)
+                }
+                Some(Machine::Ms(m)) => (
+                    [Tap::None; 2],
+                    Gun::None,
+                    Some(m.hw.devices),
+                    [false; 2],
+                    [false; 2],
+                ),
+                None => ([Tap::None; 2], Gun::None, None, [false; 2], [false; 2]),
+            };
+            let mut xe_axes = [(128u8, 128u8, 128u8); 2];
+            let mut sms_tap = [0u16; 8];
+            // SMS per port: analog X/Y, phaser off-screen, raw aim X/Y, trigger, board buttons.
+            let mut sms_in = [(128u8, 128u8, true, 0i16, 0i16, false, 0u16); 2];
+            // Frontend users in order: (multitap pad?, pad index).
+            let mut users = Vec::new();
+            for (p, &t) in taps.iter().enumerate() {
+                match t {
+                    Tap::None => users.push((false, p)),
+                    Tap::TeamPlayer => users.extend((0..4).map(|i| (true, p * 4 + i))),
+                    Tap::WayPlay if p == 0 => users.extend((0..4).map(|i| (true, i))),
+                    Tap::WayPlay => {}
+                }
+            }
+            let mut pads = [0u16; 2];
+            let mut tap_pads = [0u16; 8];
+            // Per gun: off-screen, raw screen X/Y, buttons.
+            let mut guns = [(true, 0i16, 0i16, 0u16); 2];
+            let mut pointer = (0, 0, false);
+            let mut mice = [(0i16, 0i16, 0u16); 2];
+            if let Some(state) = callbacks.input_state {
+                for (port, m) in mice.iter_mut().enumerate() {
+                    let q = |id| unsafe { state(port as c_uint, DEVICE_MOUSE, 0, id) };
+                    // GPGX: left/right/middle = B/C/A, wheel down = Start; Y points up.
+                    let b = [
+                        (2, button::B),
+                        (3, button::C),
+                        (6, button::A),
+                        (5, button::START),
+                    ];
+                    let buttons = b
+                        .iter()
+                        .filter(|&&(id, _)| q(id) != 0)
+                        .fold(0, |a, b| a | b.1);
+                    *m = (q(0), q(1).saturating_neg(), buttons);
+                }
+                // SAFETY: registered callback, no state lock is held.
+                pointer = unsafe {
+                    (
+                        state(0, DEVICE_POINTER, 0, 0),
+                        state(0, DEVICE_POINTER, 0, 1),
+                        state(0, DEVICE_POINTER, 0, 2) != 0,
+                    )
+                };
+                // Gun 1 takes port B's user; the second Justifier takes the next free one.
+                let gun_user = users.iter().position(|&u| u == (false, 1)).unwrap_or(1);
+                let gun_count = match gun {
+                    Gun::None => 0,
+                    Gun::Menacer => 1,
+                    Gun::Justifiers => 2,
+                };
+                for (k, g) in guns.iter_mut().enumerate().take(gun_count) {
+                    let user = if k == 0 { gun_user } else { users.len() } as c_uint;
+                    // SAFETY: registered callback, no state lock is held.
+                    let q = |id| unsafe { state(user, DEVICE_LIGHTGUN, 0, id) };
+                    let b = [
+                        (2, button::A),
+                        (3, button::B),
+                        (4, button::C),
+                        (6, button::START),
+                    ];
+                    let buttons = b
+                        .iter()
+                        .filter(|&&(id, _)| q(id) != 0)
+                        .fold(0, |a, b| a | b.1);
+                    *g = (q(15) != 0, q(13), q(14), buttons);
+                }
+                for (p, d) in sms.iter().flatten().enumerate() {
+                    let u = p as c_uint;
+                    let i = &mut sms_in[p];
+                    match d {
+                        Device::Paddle | Device::SportsPad => {
+                            // SAFETY: registered callback, no state lock is held.
+                            let a = |id| unsafe { state(u, DEVICE_ANALOG, 0, id) };
+                            (i.0, i.1) = (
+                                ((a(0) as i32 + 0x8000) >> 8) as u8,
+                                ((a(1) as i32 + 0x8000) >> 8) as u8,
+                            );
+                        }
+                        Device::Phaser => {
+                            // SAFETY: registered callback, no state lock is held.
+                            let q = |id| unsafe { state(u, DEVICE_LIGHTGUN, 0, id) };
+                            (i.2, i.3, i.4, i.5) = (q(15) != 0, q(13), q(14), q(2) != 0);
+                        }
+                        Device::GraphicBoard => {
+                            // SAFETY: registered callback, no state lock is held.
+                            let q = |d, id| unsafe { state(u, d, 0, id) };
+                            let a =
+                                |id| ((q(DEVICE_POINTER, id) as i32 + 0x7fff) * 255 / 0xfffe) as u8;
+                            (i.0, i.1) = (a(0), a(1));
+                            // Mouse right, middle, left = Menu, Do, Pen.
+                            i.6 = [3, 6, 2]
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &id)| q(DEVICE_MOUSE, id) != 0)
+                                .fold(0, |v, (k, _)| v | 1 << k);
+                        }
+                        Device::MasterTap => {
+                            // Port A's tap takes users 1-4; port B's the next four.
+                            let tap_a = sms.is_some_and(|d| d[0] == Device::MasterTap);
+                            let base = if p == 0 {
+                                0
+                            } else if tap_a {
+                                4
+                            } else {
+                                1
+                            };
+                            for k in 0..4 {
+                                sms_tap[p * 4 + k] = PAD_MAP
+                                    .iter()
+                                    // SAFETY: registered callback, no state lock is held.
+                                    .filter(|&&(id, _)| unsafe {
+                                        state(base + k as c_uint, DEVICE_JOYPAD, 0, id)
+                                    } != 0)
+                                    .fold(0, |v, b| v | b.1);
+                            }
+                        }
+                        Device::Pad => {}
+                    }
+                }
+                for (user, &(tap, i)) in users.iter().enumerate() {
+                    let pad = if tap { &mut tap_pads[i] } else { &mut pads[i] };
+                    if !tap && act[i] {
+                        // Activator: RetroPad button id k drives IR sensor k + 1.
+                        for id in 0..16 {
+                            // SAFETY: registered callback, no state lock is held.
+                            if unsafe { state(user as c_uint, DEVICE_JOYPAD, 0, id) } != 0 {
+                                *pad |= 1 << id;
+                            }
+                        }
+                        continue;
+                    }
+                    if !tap && xe[i] {
+                        // GPGX libretro XE-1AP layout: left stick, right stick throttle.
+                        let u = user as c_uint;
+                        // SAFETY: registered callback, no state lock is held.
+                        let a = |s, id| unsafe { state(u, DEVICE_ANALOG, s, id) } as i32;
+                        let (rx, ry) = (a(1, 0), a(1, 1));
+                        let t = if rx.abs() > ry.abs() {
+                            rx + 0x8000
+                        } else {
+                            0x7fff - ry
+                        };
+                        let s = |v: i32| ((v + 0x8000) >> 8) as u8;
+                        xe_axes[i] = (s(a(0, 0)), s(a(0, 1)), (t >> 8) as u8);
+                        let map = [
+                            (11, 0x200),
+                            (13, 0x100),
+                            (10, 0x20),
+                            (12, 0x10),
+                            (1, 0x2000),
+                            (0, 0x1000),
+                            (2, 0x400),
+                            (3, 0x800),
+                        ];
+                        for (id, bit) in map {
+                            // SAFETY: registered callback, no state lock is held.
+                            if unsafe { state(u, DEVICE_JOYPAD, 0, id) } != 0 {
+                                *pad |= bit;
+                            }
+                        }
+                        continue;
+                    }
+                    for &(id, bit) in &PAD_MAP {
+                        // SAFETY: registered callback, no state lock is held.
+                        if unsafe { state(user as c_uint, DEVICE_JOYPAD, 0, id) } != 0 {
+                            *pad |= bit;
+                        }
+                    }
+                }
+            }
+            let output = {
+                let mut core = core();
+                let format = core.format;
+                core.session.as_mut().map(|s| {
+                    if let Machine::Md(g) = &mut s.machine {
+                        g.hw.io.tap_pads = tap_pads;
+                        let (w, h) = (g.hw.vdp.width as i32, g.hw.vdp.height as i32);
+                        for (k, &(off, x, y, b)) in guns.iter().enumerate() {
+                            let scale = |v: i16, n: i32| ((v as i32 + 0x7fff) * n / 0xfffe) as i16;
+                            g.hw.io.gun_xy[k] = if off {
+                                (-1000, -1000)
+                            } else {
+                                (scale(x, w), scale(y, h))
+                            };
+                            g.hw.io.gun_buttons[k] = b;
+                        }
+                        for (p, &(x, y, b)) in mice.iter().enumerate() {
+                            if g.hw.io.mouse[p] {
+                                g.hw.io.mouse_xy[p] = (x, y);
+                                pads[p] = b;
+                            }
+                        }
+                    }
+                    if let Machine::Md(g) = &mut s.machine {
+                        g.hw.io.xe_axes = xe_axes;
+                    }
+                    if let Machine::Ms(m) = &mut s.machine {
+                        m.hw.tap_pads = sms_tap;
+                        let (_, _, w, h) = m.hw.vdp.view();
+                        let scale =
+                            |v: i16, n: usize| ((v as i32 + 0x7fff) * n as i32 / 0xfffe) as i16;
+                        for (p, &(x, y, off, gx, gy, trig, board)) in sms_in.iter().enumerate() {
+                            if m.hw.devices[p] == Device::GraphicBoard {
+                                pads[p] = board;
+                            }
+                            m.hw.analog[p] = (x, y);
+                            m.hw.gun_xy[p] = if off {
+                                (-1000, -1000)
+                            } else {
+                                (scale(gx, w), scale(gy, h))
+                            };
+                            if trig && m.hw.devices[p] == Device::Phaser {
+                                pads[p] |= button::A;
+                            }
+                        }
+                    }
+                    let audio = if s.halted {
+                        Vec::new()
+                    } else {
+                        s.cheats.apply_ram(&mut s.machine);
+                        s.machine.run(pads, pointer)
+                    };
+                    if let Some(m) = &mut s.cd {
+                        m.refresh(&s.machine);
+                    }
+                    let (frame, w, h, full) = picture(&s.machine, &s.settings);
+                    let ratio = aspect(&s.machine, &s.settings, w, h, full);
+                    let resized = s.geometry != (w, h, ratio);
+                    s.geometry = (w, h, ratio);
+                    let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
+                    let (video, pitch) = if skip {
+                        (Vec::new(), w * bpp)
+                    } else if s.settings.lcd {
+                        let packed = ghost(frame, w, h, &mut s.lcd);
+                        convert(&packed, w, w, h, format)
+                    } else {
+                        convert(frame, MAX_W, w, h, format)
+                    };
+                    (video, pitch, w, h, audio, resized)
+                })
+            };
+            let Some((frame, pitch, w, h, audio, resized)) = output else {
+                return;
+            };
+            if resized {
+                let mut info = av_info();
+                environment(callbacks.environment, SET_GEOMETRY, &mut info.geometry);
+            }
+            if let Some(video) = callbacks.video {
+                // A skipped frame passes no pixels: the frontend shows the last one.
+                let pixels = if skip {
+                    ptr::null()
+                } else {
+                    frame.as_ptr().cast()
+                };
+                // SAFETY: packed pixels in the negotiated format, callback-scoped.
+                unsafe { video(pixels, w as c_uint, h as c_uint, pitch) };
+            }
+            if let Some(batch) = callbacks.audio_batch {
+                let mut done = 0;
+                let frames = audio.len() / 2;
+                while done < frames {
+                    // SAFETY: interleaved stereo samples, callback-scoped.
+                    let n = unsafe { batch(audio[done * 2..].as_ptr(), frames - done) };
+                    if n == 0 {
+                        break;
+                    }
+                    done += n.min(frames - done);
+                }
+            } else if let Some(sample) = callbacks.audio {
+                for lr in audio.chunks_exact(2) {
+                    // SAFETY: registered synchronous sample callback.
+                    unsafe { sample(lr[0], lr[1]) };
+                }
+            }
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
+    boundary(|| {
+        let mut core = core();
+        let Some(s) = core.session.as_mut() else {
+            return ptr::null_mut();
+        };
+        s.machine
+            .memory(id)
+            .map_or(ptr::null_mut(), |m| m.as_mut_ptr().cast())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
+    boundary(|| {
+        let mut core = core();
+        let Some(s) = core.session.as_mut() else {
+            return 0;
+        };
+        s.machine.memory(id).map_or(0, |m| m.len())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_get_region() -> c_uint {
+    boundary(|| core().session.as_ref().is_some_and(|s| s.machine.pal()) as c_uint)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_serialize_size() -> usize {
+    boundary(|| core().session.as_ref().map_or(0, |s| s.state_size))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
+    boundary(|| {
+        let core = core();
+        let Some(s) = core.session.as_ref() else {
+            return false;
+        };
+        let state = s.machine.save_state();
+        if data.is_null() || size < state.len() {
+            return false;
+        }
+        // SAFETY: frontend supplies size writable bytes.
+        unsafe { ptr::copy_nonoverlapping(state.as_ptr(), data.cast::<u8>(), state.len()) };
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
+    boundary(|| {
+        lifecycle(|| {
+            let mut core = core();
+            let Some(s) = core.session.as_mut() else {
+                return false;
+            };
+            if data.is_null() || size < s.state_size {
+                return false;
+            }
+            // SAFETY: frontend supplies size readable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), s.state_size) };
+            let ok = s.machine.load_state(bytes);
+            if let Some(m) = &mut s.cd {
+                m.refresh(&s.machine);
+            }
+            if ok {
+                s.halted = false;
+            }
+            ok
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_cheat_reset() {
+    boundary(|| {
+        lifecycle(|| {
+            if let Some(s) = core().session.as_mut() {
+                s.cheats.clear();
+                s.cheats.apply_rom(&mut s.machine);
+            }
+        })
+    });
+}
+
+/// Set cheat `index` to `code`, one or more GPGX-format codes joined with
+/// `+` (see `cheats.rs`). A later call with the same index replaces it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_cheat_set(index: c_uint, enabled: bool, code: *const c_char) {
+    boundary(|| {
+        lifecycle(|| {
+            if code.is_null() {
+                return;
+            }
+            // SAFETY: a non-null code is a NUL-terminated C string for the call.
+            let code = unsafe { std::ffi::CStr::from_ptr(code) }.to_string_lossy();
+            if let Some(s) = core().session.as_mut() {
+                let md = matches!(s.machine, Machine::Md(_));
+                s.cheats.set(index, enabled, &code, md);
+                s.cheats.apply_rom(&mut s.machine);
+            }
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint) {
+    boundary(|| {
+        if port < 2 {
+            let mut core = core();
+            core.ports[port as usize] = Some(device);
+            if let Some(s) = core.session.as_mut() {
+                port_device(&mut s.machine, port as usize, device);
+            }
+        }
+    });
+}
+
+/// Connect `device` (a libretro device id) to port `p` of `machine`.
+fn port_device(machine: &mut Machine, p: usize, device: c_uint) {
+    if let Machine::Ms(m) = machine {
+        let d = match device {
+            DEVICE_PADDLE => Device::Paddle,
+            DEVICE_SPORTSPAD => Device::SportsPad,
+            DEVICE_PHASER => Device::Phaser,
+            DEVICE_GRAPHIC_BOARD => Device::GraphicBoard,
+            DEVICE_MASTER_TAP => Device::MasterTap,
+            _ => Device::Pad,
+        };
+        if m.hw.devices[p] != d {
+            m.hw.set_device(p, d);
+        }
+    }
+    if let Machine::Md(g) = machine {
+        g.hw.io.six_button[p] = match device {
+            DEVICE_PAD3 => false,
+            DEVICE_PAD6 => true,
+            _ => g.hw.io.six_default,
+        };
+        let mouse = matches!(device, DEVICE_MOUSE | DEVICE_MEGA_MOUSE);
+        if g.hw.io.mouse[p] != mouse {
+            g.hw.io.set_mouse(p, mouse);
+        }
+        let tap = match device {
+            DEVICE_TEAM_PLAYER => Tap::TeamPlayer,
+            DEVICE_WAYPLAY => Tap::WayPlay,
+            _ => Tap::None,
+        };
+        if g.hw.io.tap[p] != tap {
+            g.hw.io.set_tap(p, tap);
+        }
+        let gun = match device {
+            DEVICE_MENACER if p == 1 => Gun::Menacer,
+            DEVICE_JUSTIFIERS if p == 1 => Gun::Justifiers,
+            _ => Gun::None,
+        };
+        let act = device == DEVICE_ACTIVATOR;
+        if g.hw.io.activator[p] != act {
+            g.hw.io.set_activator(p, act);
+        }
+        let xe = device == DEVICE_XE_1AP;
+        if g.hw.io.xe[p] != xe {
+            g.hw.io.set_xe(p, xe);
+        }
+        if p == 1 && g.hw.io.gun != gun {
+            g.hw.io.set_gun(gun);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_load_game_special(
+    _kind: c_uint,
+    _info: *const GameInfo,
+    _count: usize,
+) -> bool {
+    boundary(|| {
+        lifecycle(|| {
+            core().session = None;
+            false
+        })
+    })
+}

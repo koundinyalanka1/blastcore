@@ -1,0 +1,17 @@
+# Build output
+/target/
+
+# Optional local media and reference tools (ROMs, BIOS, GPGX, test vectors).
+# Never commit personal cartridges, discs, firmware or saves.
+/local-media/
+/games/
+
+# Native libraries produced by the Flutter plugin's tool/build_*.sh
+/flutter/blastcore/ios/Frameworks/
+/flutter/blastcore/android/src/main/jniLibs/
+/flutter/blastcore/android/.cxx/
+
+.DS_Store
+
+# Editor-local settings
+.vscode/

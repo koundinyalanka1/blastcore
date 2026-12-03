@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Invoke from the repository root: bash scripts/check-libretro.sh
+# Offline headless checks (Linux or macOS); no frontend, ROM download or external headers.
+set -euo pipefail
+if [[ ! -f Cargo.toml || ! -f tests/libretro_smoke.c ]]; then
+    echo "Run this script from the repository root." >&2
+    exit 2
+fi
+. scripts/env.sh
+export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Explicit host target prevents inherited cross-compilation settings from
+# selecting another platform's library. Keep every generated artifact below target/.
+host=$(rustc +stable -vV | sed -n 's/^host: //p')
+export CARGO_TARGET_DIR="$PWD/target/libretro-check/build"
+out="$PWD/target/libretro-check"
+mkdir -p "$out"
+timeout 180 cargo +stable test --locked --offline \
+    --features libretro --target "$host" --lib libretro::tests
+cargo +stable build --locked --offline --features libretro \
+    --target "$host" --release --lib
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/libretro_smoke.c \
+    -ldl -o "$out/libretro_smoke"
+cp "$CARGO_TARGET_DIR/$host/release/libblastcore.$DYLIB" "$out/blastcore_libretro.$DYLIB"
+cp packaging/blastcore_libretro.info "$out/blastcore_libretro.info"
+# Timeout makes a callback-query deadlock a failing check, not a hung build.
+timeout 60 "$out/libretro_smoke" "$out/blastcore_libretro.$DYLIB" tests/roms/genesis_smoke.bin
+echo "Core artifacts: target/libretro-check/"

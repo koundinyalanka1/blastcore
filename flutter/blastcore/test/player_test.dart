@@ -1,0 +1,63 @@
+// Runs against desktop builds of the native libraries:
+//   bash scripts/check-flutter.sh   (sets BLASTCORE_LIB_DIR)
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:blastcore/blastcore.dart';
+
+final rom = '${Directory.current.path}/../../tests/roms/genesis_smoke.bin';
+
+Future<void> waitFrames(SegaPlayer p, int n) async {
+  final end = DateTime.now().add(const Duration(seconds: 20));
+  while (p.frameCount < n && DateTime.now().isBefore(end)) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+void main() {
+  late Directory dir;
+  setUp(() => dir = Directory.systemTemp.createTempSync('sega_test'));
+  tearDown(() => dir.deleteSync(recursive: true));
+
+  test('runs frames on the native thread and exposes video, memory and states', () async {
+    final p = SegaPlayer.open(rom, systemDir: dir.path)!;
+    expect(p.consoleId, 1);
+    p.fastForward = true;
+    p.start();
+    await waitFrames(p, 60);
+    expect(p.frameCount, greaterThanOrEqualTo(60));
+    expect(p.videoSize, (320, 224));
+    final frame = p.copyFrame()!;
+    expect(frame.length, 320 * 224 * 4);
+    final pixels = frame.buffer.asUint32List();
+    expect(pixels.any((px) => px != pixels.first), isTrue, reason: 'tiles and sprite drawn');
+    expect(p.readMemory(0, 16).length, 16);
+    final state = '${dir.path}/s.state';
+    expect(p.saveState(state), isTrue);
+    expect(p.loadState(state), isTrue);
+    expect(p.readAudio(256, rate: 48000).length, 512);
+    await p.close();
+    expect(p.isClosed, isTrue);
+  });
+
+  test('local multiplayer: Team Player gives four players', () async {
+    final p = SegaPlayer.open(rom, systemDir: dir.path)!;
+    expect(p.userCount, 2);
+    expect(p.setPortDevice(0, SegaPortDevice.teamPlayer), isTrue);
+    expect(p.userCount, 5);
+    expect(p.setPortDevice(1, SegaPortDevice.teamPlayer), isTrue);
+    expect(p.userCount, 8);
+    expect(p.setPortDevice(0, SegaPortDevice.masterTap), isFalse);
+    for (var u = 0; u < 8; u++) {
+      p.setButtons(u, SegaButtons.start);
+    }
+    p.fastForward = true;
+    p.start();
+    await waitFrames(p, 10);
+    await p.close();
+  });
+
+  test('rejects missing content', () {
+    expect(SegaPlayer.open('${dir.path}/missing.md', systemDir: dir.path), isNull);
+  });
+}
