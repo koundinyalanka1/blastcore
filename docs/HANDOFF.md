@@ -10,7 +10,7 @@ Read this first, then `ROADMAP.md` (M14) and `docs/RETROPAL.md`.
 - The user allowed commits and pushes to both repos (Blastcore and RetroPal at `~/flutter_projects/yage`).
 
 ## State
-- Blastcore: branch `retropal-integration`, pushed (M14a–M14e done: build, options, cheats, frameskip). Check CI run 47157108656 (`gh` is not installed, so use curl on the API).
+- Blastcore: branch `retropal-integration`, pushed (M14a–M14e done). **CI run 47157108656 FAILED**: the "Baseline" step on ubuntu-latest (macOS was cancelled). The local `scripts/check.sh` passes on macOS. Fix this first: read the job log with curl (`gh` is not installed) and suspect Linux-only differences, such as `sed -i`, `objdump` or the toolchain.
 - RetroPal: branch `ios-13-cores`, pushed (commit f5db7da). Nothing has been swapped yet.
 - Test ROMs: the user was asked for the list below, to put in `~/Downloads/retropal_test_roms`. None are there yet and they must never be committed.
   - Mega Drive: Sonic 1, Sonic 2, Phantasy Star IV, Wonder Boy in Monster World, SF2' Special Champion Edition, Virtua Racing, Super SF2, Sonic & Knuckles plus Sonic 3, Micro Machines 2.
