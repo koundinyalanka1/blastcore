@@ -119,18 +119,29 @@ fn audio_is_resampled_to_device_rate_and_paces_emulation() {
     let mut buf = vec![0i16; 960 * 2];
     p.read_audio(&mut buf);
     p.start();
-    let t = Instant::now();
-    let mut pulled = 0;
-    while t.elapsed() < Duration::from_millis(500) {
-        pulled += p.read_audio(&mut buf);
-        std::thread::sleep(Duration::from_millis(20));
+    // Model a device that requests 20 ms at a time. Wait for each batch
+    // to exist so a busy test runner cannot turn the check into an underrun.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut audible = false;
+    for _ in 0..25 {
+        loop {
+            let a = lock(&p.shared.audio);
+            if a.queue.len() >= (a.in_rate * 0.021) as usize {
+                break;
+            }
+            drop(a);
+            assert!(Instant::now() < deadline, "audio producer stalled");
+            p.read_audio(&mut []); // keep device pacing active while waiting
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(p.read_audio(&mut buf), 960);
+        audible |= buf.iter().any(|&s| s != 0);
     }
-    // The device pulls ~48 frames/ms; emulation must follow it, not run free.
-    let secs = t.elapsed().as_secs_f64();
-    let fps = p.frame_count() as f64 / secs;
-    assert!((40.0..80.0).contains(&fps), "fps {fps}");
-    assert!(pulled > 10_000);
-    assert!(buf.iter().any(|&s| s != 0));
+    // Half a second of output consumes 30 video frames. The producer can
+    // also have up to its 64 ms queue target plus one frame in flight.
+    let frames = p.frame_count();
+    assert!((29..=35).contains(&frames), "produced {frames} frames");
+    assert!(audible);
 }
 
 #[test]

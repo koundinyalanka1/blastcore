@@ -8,7 +8,7 @@ if [[ ! -f Cargo.toml || ! -f scripts/check-libretro.sh ]]; then
 fi
 . scripts/env.sh
 # Use the rustup toolchain and system tools, not whatever else is on PATH.
-export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 for tool in cargo rustc cc; do
     command -v "$tool" >/dev/null || { echo "Missing prerequisite: $tool" >&2; exit 2; }
 done

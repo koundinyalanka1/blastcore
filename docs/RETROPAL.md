@@ -72,7 +72,7 @@ which RetroPal acknowledges and then discards.
 | Options set on TV | `system_hw` (`game gear`, `master system`, `mega drive / genesis`, `sg-1000 II`), `overscan`, `left_border`, `gg_extra`, `audio_filter` all `disabled`; `ym2413_core=mame`; `ym2612=mame (ym2612)` | `system_hw`, `overscan`, `left_border`, `gg_extra` and `audio_filter`, with every GPGX value | Done: `system_hw`, `left_border`, `gg_extra` (M14c). Open: `overscan` (M14f), `audio_filter` (M14g). The YM chip-core choices do not apply to Blastcore, which has one implementation of each; RetroPal drops those pushes |
 | Cheats | `retro_cheat_set` with Game Genie, Pro Action Replay and raw codes | GPGX's formats. MD: Game Genie `ABCD-EFGH`, patch or PAR `AAAAAA:DDDD`. SMS/GG: Game Genie `DDA-AAA[-RRR]`, Action Replay `00AA-AADD`, Fusion RAM `AAAA:DD`, Fusion ROM `RRAAAA:DD`. Codes can be joined with `+`. ROM patches are applied in place (SMS/GG only when the compare byte matches). Work-RAM and Sega CD RAM writes repeat every frame | Done (M14d). Every code decodes as GPGX's own decoder decodes it (`scripts/check-gpgx-cheats.sh`). Differences, on purpose: a byte-sized RAM code writes the byte it names, where GPGX's little-endian builds write the other byte of that 68000 word; lower case and lists separated by spaces, newlines, commas or semicolons are accepted; a cheat is identified by its index, so editing it replaces its codes |
 | RetroAchievements memory | `SYSTEM_RAM` and `SAVE_RAM` in GPGX layout; Sega CD descriptors | Same layout; the offline rcheevos check covers every system | Done (`scripts/check-rcheevos.sh`) |
-| Battery saves | `SAVE_RAM` bridged to `<rom>.sav` | Reads and writes the same bytes GPGX does, so existing `.sav` files keep working | Verify in M14h (SAVE_RAM differential and cross-load). EEPROM carts are missing (M14h) |
+| Battery saves | `SAVE_RAM` bridged to `<rom>.sav` | Uses Blastcore’s native battery layout and a separate save location in RetroPal | Native round-trip covered by the player tests. EEPROM carts are missing (M14h) |
 | States, rewind | GPGX format | Blastcore format with a magic header and full validation. GPGX states are rejected without side effects. The size is fixed for a loaded game | Done: rejection test (M14c). RetroPal keys state slots by core (migration below) |
 | Netplay | Input-delay lockstep | Deterministic frames and RAM for identical inputs; states reproduce the same future | Done: replay-determinism test (M14c). Two-device run in T5 |
 | Audio | 44,100 Hz | Blastcore reports the native mix rate (53,267 Hz on an NTSC Mega Drive). RetroPal trusts a reported rate between 8 and 192 kHz | Check at T5. If Android rejects the rate, add a 44.1 kHz output stage (M14m) |
@@ -95,7 +95,7 @@ ignored `games/`), are never committed, and no automated baseline depends on the
 | T0 Baseline | Blastcore, every change | Formatting, Clippy, unit and ABI tests, CLI signatures, C smoke test, offline RA checks | `bash scripts/check.sh` |
 | T1 Artifacts | Blastcore, host with NDK and Xcode | Build every RetroPal artifact through `Makefile.libretro` with RetroPal's variables, then verify ELF and Mach-O properties and run RetroPal's store-multiple scan on armeabi-v7a | `bash scripts/check-mobile.sh` |
 | T2 Contract | Blastcore, host | Every option key and value RetroPal uses is declared and accepted through both the `SET_VARIABLES` and v2 paths, and changing it has an observable effect. Cheat decoding and application. Foreign-state rejection. Fixed state size. Rollback determinism: save, run N frames and hash, then reload, run N frames and compare | `cargo test --features libretro`, plus the C contract test in `check.sh`; `scripts/check-gpgx-cheats.sh` compares cheat decoding with GPGX's decoder |
-| T3 Differential | Blastcore, local media | Compare against GPGX at RetroPal's pin `51348f6`: homebrew sweeps, real ROMs (frames, work RAM, `SAVE_RAM`) and `.sav` cross-loading | `scripts/check-gpgx-diff.sh`, `sweep-gpgx.sh`, `check-homebrew.sh` ([DIAGNOSTICS.md](DIAGNOSTICS.md)) |
+| T3 Differential | Blastcore, local media | Compare against GPGX at RetroPal's pin `51348f6`: homebrew sweeps, real ROMs (frames and work RAM), plus native battery round trips | `scripts/check-gpgx-diff.sh`, `sweep-gpgx.sh`, `check-homebrew.sh` ([DIAGNOSTICS.md](DIAGNOSTICS.md)) |
 | T4 RetroPal host suites | RetroPal branch | RetroPal's binary-pin tests against the Blastcore binaries (extensions, option values, `setOption` values, console options, settings wiring, iOS core host), plus its native C tests and script tests (manifest, builder, notices) | `flutter test`, the `native/test` CTest suite, `python3 -m unittest` in `scripts/` |
 | T5 Emulator and simulator | RetroPal on the Android emulator (x86_64) and iOS simulator | Per console, with a real ROM: boot to animated frames, input, audio pitch and continuity, battery save → unload → reload, state round trip, one cheat of each format, every registry option toggled and observed, RA hash identity, and a 10-minute two-instance netplay run without desync | Manual checklist recorded in the ROADMAP log; RetroPal's simulator qualification |
 | T6 Devices | Physical iPhone, iPad, arm64 Android phone, Android TV (including a 32-bit ARM model) | Release build without a debugger: sustained full speed, no audio underruns, thermals, frameskip under load, controllers | RetroPal Orders 3 and 6 |
@@ -138,9 +138,10 @@ these edits have been made. Apply them on a RetroPal branch once that work lands
 
 ## Migration for existing users
 
-- **Battery saves:** `<rom>.sav` files keep working once M14h confirms the
-  `SAVE_RAM` layout matches GPGX's. EEPROM carts have no save support until
-  EEPROM lands (M14h), so those titles block G3.
+- **Battery saves.** Keep existing GPGX files for use with their original core.
+  RetroPal writes Blastcore saves separately. A shared extension or matching
+  file size cannot identify a cartridge’s byte layout. EEPROM carts still
+  need emulation and save support in M14h.
 - **States:** the formats are incompatible. Blastcore returns `false` for a GPGX
   state and leaves the running game untouched.
 - **Options:** per-game overrides are renamed. The values do not change.
