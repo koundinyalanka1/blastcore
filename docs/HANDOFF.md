@@ -1,0 +1,65 @@
+# Handoff: M14 RetroPal swap (2026-12-03)
+
+Read this first, then `ROADMAP.md` (M14) and `docs/RETROPAL.md`.
+
+## User decisions (2026-12-03)
+- Existing RetroPal users must have no problems after the update; do whatever the GPGX→Blastcore swap needs to be clean.
+- Saves: Blastcore keeps its **own** battery-save and state formats. GPGX saves and states are not converted, and SAVE_RAM is not made byte-identical to GPGX. There is no state importer.
+- Option keys are `blastcore_<GPGX suffix>` with GPGX's value strings. RetroPal migrates stored `genesis_plus_gx_*` overrides to the new keys.
+- Every option RetroPal shows must work. Keep meaningful GPGX features (cheats, FM and similar), not GPGX's hacks.
+- The user allowed commits and pushes to both repos (Blastcore and RetroPal at `~/flutter_projects/yage`).
+
+## State
+- Blastcore: branch `retropal-integration`, pushed (M14a–M14e done: build, options, cheats, frameskip). Check CI run 47157108656 (`gh` is not installed, so use curl on the API).
+- RetroPal: branch `ios-13-cores`, pushed (commit f5db7da). Nothing has been swapped yet.
+- Test ROMs: the user was asked for the list below, to put in `~/Downloads/retropal_test_roms`. None are there yet and they must never be committed.
+  - Mega Drive: Sonic 1, Sonic 2, Phantasy Star IV, Wonder Boy in Monster World, SF2' Special Champion Edition, Virtua Racing, Super SF2, Sonic & Knuckles plus Sonic 3, Micro Machines 2.
+  - Master System: Sonic, Phantasy Star (J), Ys (J), Micro Machines.
+  - Game Gear: Sonic.
+  - SG-1000: Flicky.
+
+## Next steps, in order
+1. Record the saves decision:
+   - In `docs/RETROPAL.md`, update the contract rows "Battery saves … Verify in M14h" and the migration section.
+   - In `ROADMAP.md` M14h, remove "SAVE_RAM byte for byte as GPGX". EEPROM support stays a feature.
+2. **YM2413 (FM)**: write a new, independent `src/chips/ym2413.rs` and wire it into `src/sms/mod.rs`.
+   - Chip: OPLL with 9 channels (6 plus 5 rhythm), one sample per 72 Z80 cycles (49716 Hz).
+     - The instrument ROM is hardware data. Check the values against `core/sound/opll.c` (Nuked-OPLL) in the GPGX tree: `~/flutter_projects/yage/build/libretro-cores/genesis_plus_gx`.
+     - Design notes: phase is 19-bit with 10-bit output, using a log-sin and exp table pair (output ±4084).
+       - Carrier phase is `pg + 2*(mod>>1)`. Feedback is `(o0+o1) >> (9-FB)`.
+       - MULT×2 table: 1,2,4,…,20,20,24,24,30,30.
+       - KSL is OPL-style: `max(0, kslrom[f>>5]*2 - (8-blk)*16)`, shifted >>2 / >>1 / >>0 for KSL 1/2/3.
+       - Total level: modulator TL×2; carrier volume×8 (units of 0.375 dB).
+       - Envelope:
+         - States are damp → attack → decay → sustain → release.
+         - Release rate is 5 if SUS is set, else RR for sustained tones and 7 for percussive tones.
+         - Only carriers release on key-off.
+       - LFOs: AM is a 0..105 triangle stepped every 64 samples, using `>>3`. PM has 8 steps of 1024 samples, with depth from `fnum>>6`.
+       - Rhythm: the HH/CYM phases keep running, with a 23-bit noise LFSR. Register mirrors: $19–$1F, $29–$2F and $39–$3F map to reg−9.
+   - Mix: hold the latest FM sample into the 16-cycle PSG mix (`Sms::clock_audio`).
+     - Scale melody ×1.95 against Blastcore's PSG, since a GPGX channel is ±2047×2 against a PSG channel of 4200 peak to peak, and Blastcore's PSG is 8191 peak to peak.
+     - Rhythm is ×2 of melody. The FM status bit gates the output.
+   - Ports (GPGX `memz80.c` semantics):
+     - **Japanese SMS** decodes the full address. $F0 is address, $F1 is data.
+       - $F2 write: the PSG is muted if `(d+1)&2`, FM status = `d&1`, and the register keeps `d`.
+       - $F2 read returns `reg&3`, even with FM disabled (the register resets to 0).
+       - Only $C0, $C1, $DC and $DD read the I/O chip; other ports read $FF.
+     - **Export SMS**: FM writes go to ports $C0–$FF with `!(port&4)` (bit 0 selects data or address, bit 1 is status), with no PSG mute.
+       - Read: `0xFF & (FM ? 0xF8|status : 0xFF) & (I/O enabled ? io : 0xFF)`.
+   - Option `blastcore_ym2413` (auto, disabled, enabled). Auto means a Master System with region Japan NTSC.
+     - GPGX also turns FM on for CRCs flagged `fm` in `sms_cart.c` game_list, for example Ys (J) 0x32759751 and many export titles. Decide whether to carry that list.
+     - RetroPal's effective default is `disabled`.
+   - Bump the SMS `STATE_MAGIC` to `\x07` and save the chip state. Add tests.
+3. **NTSC filter** `blastcore_blargg_ntsc_filter` (disabled, monochrome, composite, svideo, rgb): an independent composite simulation that leaves the aspect unchanged.
+4. Overscan and audio_filter are **not** needed. RetroPal only forces GPGX's defaults for them, so drop those pushes.
+5. **RetroPal swap** (new branch from `ios-13-cores`):
+   - `scripts/libretro_cores.json`: add a blastcore entry (repo `https://github.com/koundinyalanka1/blastcore.git`, ref `retropal-integration`) with an iOS framework `blastcore_libretro` and bundle `com.yourmateapps.retropal.blastcore`. Also update REQUIRED_CORES and the native notices (Apache-2.0).
+   - `lib/core/core_catalog.dart`: `CoreRuntimeProfile._('blastcore', [sms, gg, md, sg1000], iosFramework: 'blastcore_libretro')`.
+   - `lib/models/console_option.dart` (lines 449–520): rename the keys to `blastcore_*`.
+   - `lib/models/core_runtime_profile.dart` (410–480): update the defaults.
+   - `lib/services/emulator_service.dart` (3467–3497): drop ym2413_core, ym2612, enhanced_vscroll, overclock, overscan and audio_filter.
+   - `native/yage_env_callback.c:829`: `is_multi_core` checks `genesis_plus_gx`.
+   - Migrate `genesis_plus_gx_*` to `blastcore_*` in `_parseConsoleCoreOptions` (`lib/models/emulator_settings.dart`).
+   - Update the Xcode embeds, Info.plist UTIs and RunnerTests.
+   - Build the jniLibs (Git LFS) and iOS frameworks, then run flutter test, CTest and the python unittests.
+6. After building, run `bash scripts/check.sh` and `scripts/check-mobile.sh`, add a ROADMAP log entry, then commit and push.

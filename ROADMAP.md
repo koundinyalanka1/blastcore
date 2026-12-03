@@ -245,6 +245,9 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
 | In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option and cheats. Open: the remaining video and sound options, saves, the GPGX parity slices, the RetroPal branch and qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
+**Handoff (2026-12-03):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
+
+
 **Current priority: M14.** Continue
 [M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps) in its order of
 work. The next slice is M14f (`overscan`, then the NTSC filter), then M14g. The
