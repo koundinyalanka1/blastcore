@@ -18,6 +18,7 @@
 //! init or deinit. Video/audio buffers are read-only and callback-scoped.
 
 mod abi;
+mod ntsc;
 mod options;
 #[cfg(test)]
 mod tests;
@@ -551,13 +552,19 @@ fn av_info() -> AvInfo {
                 let (fps, rate) = s.machine.timing();
                 let (_, w, h, full) = picture(&s.machine, &s.settings);
                 let ratio = aspect(&s.machine, &s.settings, w, h, full);
-                (fps, rate, w as c_uint, h as c_uint, ratio)
+                (
+                    fps,
+                    rate,
+                    s.settings.ntsc.width(w, full) as c_uint,
+                    h as c_uint,
+                    ratio,
+                )
             });
     AvInfo {
         geometry: Geometry {
             base_width: w,
             base_height: h,
-            max_width: 320,
+            max_width: 640,
             max_height: 240,
             aspect_ratio: ratio,
         },
@@ -600,6 +607,9 @@ fn update_options(callback: Option<Environment>) {
                 s.lcd.clear();
                 rebuilt = true;
             }
+        }
+        if let Machine::Ms(m) = &mut s.machine {
+            m.set_fm(settings.fm);
         }
         s.machine.set_sprite_limit(!settings.no_sprite_limit);
         let fps = s.machine.timing().0;
@@ -680,6 +690,9 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
             let Some(mut machine) = machine else {
                 return false;
             };
+            if let Machine::Ms(m) = &mut machine {
+                m.set_fm(settings.fm);
+            }
             machine.set_sprite_limit(!settings.no_sprite_limit);
             let latency = frameskip_init(callback, settings.frameskip, machine.timing().0);
             let state_size = machine.save_state().len();
@@ -1028,18 +1041,28 @@ pub extern "C" fn retro_run() {
                     }
                     let (frame, w, h, full) = picture(&s.machine, &s.settings);
                     let ratio = aspect(&s.machine, &s.settings, w, h, full);
-                    let resized = s.geometry != (w, h, ratio);
-                    s.geometry = (w, h, ratio);
+                    let output_w = s.settings.ntsc.width(w, full);
+                    let resized = s.geometry != (output_w, h, ratio);
+                    s.geometry = (output_w, h, ratio);
                     let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
                     let (video, pitch) = if skip {
-                        (Vec::new(), w * bpp)
-                    } else if s.settings.lcd {
-                        let packed = ghost(frame, w, h, &mut s.lcd);
-                        convert(&packed, w, w, h, format)
+                        (Vec::new(), output_w * bpp)
                     } else {
-                        convert(frame, MAX_W, w, h, format)
+                        let ghosted;
+                        let (source, stride) = if s.settings.lcd {
+                            ghosted = ghost(frame, w, h, &mut s.lcd);
+                            (&ghosted[..], w)
+                        } else {
+                            (frame, MAX_W)
+                        };
+                        if s.settings.ntsc == ntsc::Ntsc::Disabled {
+                            convert(source, stride, w, h, format)
+                        } else {
+                            let filtered = s.settings.ntsc.render(source, stride, w, h, output_w);
+                            convert(&filtered, output_w, output_w, h, format)
+                        }
                     };
-                    (video, pitch, w, h, audio, resized)
+                    (video, pitch, output_w, h, audio, resized)
                 })
             };
             let Some((frame, pitch, w, h, audio, resized)) = output else {
@@ -1139,11 +1162,12 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
             let Some(s) = core.session.as_mut() else {
                 return false;
             };
-            if data.is_null() || size < s.state_size {
+            if data.is_null() || size == 0 {
                 return false;
             }
             // SAFETY: frontend supplies size readable bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), s.state_size) };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size.min(s.state_size)) };
             let ok = s.machine.load_state(bytes);
             if let Some(m) = &mut s.cd {
                 m.refresh(&s.machine);

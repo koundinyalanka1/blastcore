@@ -5,11 +5,28 @@
 mod tests;
 pub mod vdp;
 
-use crate::chips::psg::Psg;
+use crate::chips::{psg::Psg, ym2413::Ym2413};
 use crate::cpu::z80::{Z80, Z80Bus};
 use crate::genesis::{NTSC_MCLK, PAL_MCLK, io::button};
 use crate::state::{StateReader, StateWriter};
 use vdp::{Kind, Vdp};
+
+// Cartridge checksums with a known FM soundtrack in the GPGX database.
+const FM_CARTS: &[u32] = &[
+    0x01d67c0b, 0x05ea5353, 0x07301f83, 0x0c6fac4e, 0x0e333b6e, 0x11645549, 0x156948f9, 0x1890f407,
+    0x1a390b93, 0x1c951f8e, 0x21a21352, 0x22cca9bb, 0x29bc7fad, 0x2bcdb8fa, 0x2f2e3bc9, 0x301a59aa,
+    0x3084cf11, 0x31b8040b, 0x32759751, 0x3cff6e80, 0x4077efd9, 0x42fc47ee, 0x4752cae7, 0x47fa618d,
+    0x4847bc91, 0x48651325, 0x48d44a13, 0x4cc11df9, 0x4e684ec0, 0x516ed32e, 0x51bd14be, 0x5589d8d2,
+    0x56bd2455, 0x58d5fc48, 0x5b5f9106, 0x5cbfe997, 0x5dabfdc3, 0x6586bd1f, 0x6605d36a, 0x679e1676,
+    0x6bd5c2bf, 0x6c827520, 0x70e89681, 0x79ac8e7f, 0x7abc70e9, 0x7e0ef8cb, 0x8132ab2c, 0x871562b0,
+    0x8cbef0c1, 0x8ecd201c, 0x908e7524, 0x91a0fc4e, 0x955a009e, 0x98e4ae4a, 0x9a8b28ec, 0x9afab511,
+    0x9e9deb18, 0xa04cf71a, 0xa3ef13cb, 0xa4852757, 0xa4ac35d8, 0xa51376fe, 0xa55d89f3, 0xa6fa42d0,
+    0xaa7d6f45, 0xaab67ec3, 0xabd48ad2, 0xac6009a7, 0xae920e4b, 0xb1da6a30, 0xb52d60c8, 0xb746a6f5,
+    0xb81f6fa5, 0xb8b141f9, 0xb9fdf6d9, 0xbb54b6b0, 0xbba2fe98, 0xbba74147, 0xbea27d5c, 0xbf0411ad,
+    0xc0ce19b1, 0xc13896d5, 0xc547eb1b, 0xc722fb42, 0xd11d32e4, 0xd29889ad, 0xd6f43dda, 0xd8c4165b,
+    0xde9f8517, 0xdfb0b161, 0xe030e66c, 0xe1fff1bb, 0xe421e466, 0xe7f62e6d, 0xe8511b08, 0xe8b82066,
+    0xf97e9875, 0xf9dbb533, 0xfbf96c81, 0xff614eb3,
+];
 
 const LINE_CYCLES: u32 = 228;
 /// One output sample every 5 PSG ticks (Z80 clock / 80, about 44.7 kHz).
@@ -22,7 +39,7 @@ pub(crate) fn power_on_mclk(total_lines: u16, pal: bool) -> u32 {
     let lines = total_lines as u32 - 192 + 159 - if pal { 27 } else { 0 };
     (lines * 3420 + 1004) / 7 * 7
 }
-const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x06";
+const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x07";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
@@ -54,6 +71,12 @@ pub struct Hw {
     japan: bool,
     pub vdp: Vdp,
     pub psg: Psg,
+    fm: Ym2413,
+    fm_auto: bool,
+    fm_enabled: bool,
+    audio_control: u8,
+    fm_cycles: u8,
+    fm_sample: i32,
     /// Pad state using the `genesis::io::button` bits (B = button 1, C = button 2).
     pub buttons: [u16; 2],
     pub devices: [Device; 2],
@@ -318,6 +341,29 @@ impl Z80Bus for Hw {
                 _ => 0xff,
             };
         }
+        if self.model == Model::MasterSystem && port >= 0xc0 {
+            if self.japan {
+                if port == 0xf2 {
+                    return self.audio_control & 3;
+                }
+                if !matches!(port, 0xc0 | 0xc1 | 0xdc | 0xdd) {
+                    return 0xff;
+                }
+            }
+            let board = if !self.japan && self.fm_enabled && port & 4 == 0 {
+                0xf8 | (self.audio_control & 1)
+            } else {
+                0xff
+            };
+            let pad = if self.mem_ctrl & 4 != 0 {
+                0xff
+            } else if port & 1 == 0 {
+                self.pad_dc()
+            } else {
+                self.pad_dd()
+            };
+            return board & pad;
+        }
         match port & 0xc1 {
             0x40 if self.access >= LINE_CYCLES => {
                 let next = (self.line + 1) % self.vdp.total_lines();
@@ -339,6 +385,21 @@ impl Z80Bus for Hw {
         if self.model == Model::GameGear && port < 7 {
             if port == 6 {
                 self.psg.stereo = v;
+            }
+            return;
+        }
+        if self.fm_enabled
+            && port >= 0xc0
+            && (if self.japan {
+                (0xf0..=0xf2).contains(&port)
+            } else {
+                port & 4 == 0
+            })
+        {
+            match port & 3 {
+                0 => self.fm.address = v,
+                1 => self.fm.write(v),
+                _ => self.audio_control = v,
             }
             return;
         }
@@ -444,6 +505,8 @@ impl Sms {
         let japan = japan.unwrap_or(
             model == Model::Sg1000 || header.is_none_or(|o| matches!(data[o + 15] >> 4, 3 | 5)),
         );
+        let fm_auto = model == Model::MasterSystem
+            && ((japan && !pal) || FM_CARTS.binary_search(&crc32(rom)).is_ok());
         let kind = match model {
             Model::Sg1000 => Kind::Tms,
             Model::MasterSystem => Kind::Sms,
@@ -472,6 +535,12 @@ impl Sms {
                 japan,
                 vdp: Vdp::new(kind, pal),
                 psg: Psg::new(),
+                fm: Ym2413::default(),
+                fm_auto,
+                fm_enabled: fm_auto,
+                audio_control: 0,
+                fm_cycles: 0,
+                fm_sample: 0,
                 buttons: [0; 2],
                 devices: [Device::Pad; 2],
                 analog: [(128, 128); 2],
@@ -524,9 +593,28 @@ impl Sms {
         let sprite_limit = h.vdp.sprite_limit;
         h.vdp = Vdp::new(h.vdp.kind, self.pal);
         h.vdp.sprite_limit = sprite_limit;
+        self.psg_acc = 0;
+        self.mix = (0, 0, 0);
+        self.audio.clear();
         h.psg = Psg::new();
+        h.fm = Ym2413::default();
+        h.audio_control = 0;
+        h.fm_cycles = 0;
+        h.fm_sample = 0;
         self.debt = power_on_mclk(h.vdp.total_lines(), self.pal) / 15;
         self.fresh = true;
+    }
+
+    pub fn set_fm(&mut self, enabled: Option<bool>) {
+        let h = &mut self.hw;
+        let enabled = h.model == Model::MasterSystem && enabled.unwrap_or(h.fm_auto);
+        if h.fm_enabled != enabled {
+            h.fm_enabled = enabled;
+            h.fm = Ym2413::default();
+            h.audio_control = 0;
+            h.fm_sample = 0;
+            h.fm_cycles = 0;
+        }
     }
 
     pub fn pal(&self) -> bool {
@@ -620,7 +708,22 @@ impl Sms {
         while self.psg_acc >= 16 {
             self.psg_acc -= 16;
             self.hw.psg.tick();
-            let (l, r) = self.hw.psg.output();
+            let h = &mut self.hw;
+            let (mut l, mut r) = h.psg.output();
+            if h.fm_enabled {
+                h.fm_cycles += 16;
+                if h.fm_cycles >= 72 {
+                    h.fm_cycles -= 72;
+                    h.fm_sample = h.fm.clock();
+                }
+                if h.japan && h.audio_control.wrapping_add(1) & 2 != 0 {
+                    (l, r) = (0, 0);
+                }
+                if h.audio_control & 1 != 0 {
+                    l += h.fm_sample;
+                    r += h.fm_sample;
+                }
+            }
             self.mix = (self.mix.0 + l, self.mix.1 + r, self.mix.2 + 1);
             if self.mix.2 == SAMPLE_CYCLES / 16 {
                 let n = self.mix.2 as i32;
@@ -659,12 +762,17 @@ impl Sms {
         w.bool(self.pause);
         w.bool(self.fresh);
         w.u64(self.frames);
+        w.u8(h.audio_control);
+        w.u8(h.fm_cycles);
+        w.i32(h.fm_sample);
+        h.fm.save(&mut w);
         w.buf
     }
 
     /// Restore a state; RAM allocations keep their addresses for frontends.
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        if data.len() < 8 || &data[..8] != STATE_MAGIC {
+        let legacy = data.starts_with(b"SMSMS\x00\x00\x06");
+        if !legacy && !data.starts_with(STATE_MAGIC) {
             return false;
         }
         let mut r = StateReader::new(&data[8..]);
@@ -697,6 +805,18 @@ impl Sms {
         next.pause = r.bool();
         next.fresh = r.bool();
         next.frames = r.u64();
+        if legacy {
+            h.audio_control = 0;
+            h.fm_cycles = 0;
+            h.fm_sample = 0;
+            h.fm = Ym2413::default();
+        } else {
+            h.audio_control = r.u8();
+            h.fm_cycles = r.u8();
+            h.fm_sample = r.i32();
+            h.fm.load(&mut r);
+            r.bad |= h.fm_cycles >= 72 || h.fm_sample.unsigned_abs() > 160000;
+        }
         if r.bad
             || !r.at_end()
             || next.debt > 313 * LINE_CYCLES

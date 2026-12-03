@@ -6,6 +6,7 @@
 
 use super::abi::*;
 use super::environment;
+use super::ntsc::Ntsc;
 use crate::machine::Setup;
 use crate::sms::Model;
 use std::ffi::{CStr, CString, c_uint, c_void};
@@ -24,7 +25,7 @@ struct Def {
 
 const OFF_ON: &[(&CStr, &CStr)] = &[(c"disabled", c"Disabled"), (c"enabled", c"Enabled")];
 
-const CATEGORIES: [(&CStr, &CStr, &CStr); 3] = [
+const CATEGORIES: [(&CStr, &CStr, &CStr); 4] = [
     (
         c"system",
         c"System",
@@ -35,6 +36,7 @@ const CATEGORIES: [(&CStr, &CStr, &CStr); 3] = [
         c"Video",
         c"Aspect ratio, visible area, filters and frameskip.",
     ),
+    (c"audio", c"Audio", c"Sound hardware."),
     (
         c"hacks",
         c"Emulation Hacks",
@@ -120,6 +122,28 @@ const DEFS: &[Def] = &[
         default: c"disabled",
     },
     Def {
+        key: c"blastcore_ym2413",
+        desc: c"Master System FM (YM2413)",
+        info: c"Auto enables FM on Japanese NTSC Master Systems and known FM cartridges.",
+        category: c"audio",
+        values: &[(c"auto", c"Auto"), (c"disabled", c"Disabled"), (c"enabled", c"Enabled")],
+        default: c"auto",
+    },
+    Def {
+        key: c"blastcore_blargg_ntsc_filter",
+        desc: c"NTSC Video Filter",
+        info: c"Simulate the colour and horizontal resolution of an analog video connection.",
+        category: c"video",
+        values: &[
+            (c"disabled", c"Disabled"),
+            (c"monochrome", c"Monochrome"),
+            (c"composite", c"Composite"),
+            (c"svideo", c"S-Video"),
+            (c"rgb", c"RGB"),
+        ],
+        default: c"disabled",
+    },
+    Def {
         key: c"blastcore_lcd_filter",
         desc: c"LCD Ghosting Filter",
         info: c"Mimic the slow pixel response of the Game Gear and Genesis Nomad LCD panels.",
@@ -196,9 +220,51 @@ pub(super) fn values(key: &CStr) -> Vec<&'static CStr> {
         .collect()
 }
 
+// Keep the actual ABI definitions in the binary. RetroPal reads them from
+// ELF relocations during its option-contract tests on the build host.
+struct Definitions([CoreOptionV2Definition; DEFS.len() + 1]);
+// SAFETY: these immutable definitions point exclusively at static strings.
+unsafe impl Sync for Definitions {}
+static V2: Definitions = {
+    const EMPTY: CoreOptionV2Definition = CoreOptionV2Definition {
+        key: ptr::null(),
+        desc: ptr::null(),
+        desc_categorized: ptr::null(),
+        info: ptr::null(),
+        info_categorized: ptr::null(),
+        category_key: ptr::null(),
+        values: [CoreOptionValue {
+            value: ptr::null(),
+            label: ptr::null(),
+        }; NUM_CORE_OPTION_VALUES_MAX],
+        default_value: ptr::null(),
+    };
+    let mut defs = [const { EMPTY }; DEFS.len() + 1];
+    let mut i = 0;
+    while i < DEFS.len() {
+        let d = &DEFS[i];
+        let entry = &mut defs[i];
+        entry.key = d.key.as_ptr();
+        entry.desc = d.desc.as_ptr();
+        entry.info = d.info.as_ptr();
+        entry.category_key = d.category.as_ptr();
+        entry.default_value = d.default.as_ptr();
+        let mut j = 0;
+        while j < d.values.len() {
+            let (value, label) = d.values[j];
+            entry.values[j] = CoreOptionValue {
+                value: value.as_ptr(),
+                label: label.as_ptr(),
+            };
+            j += 1;
+        }
+        i += 1;
+    }
+    Definitions(defs)
+};
+
 struct Tables {
     categories: Vec<CoreOptionV2Category>,
-    definitions: Vec<CoreOptionV2Definition>,
     variables: Vec<Variable>,
     _strings: Vec<CString>,
 }
@@ -223,42 +289,6 @@ fn tables() -> &'static Tables {
             key: ptr::null(),
             desc: ptr::null(),
             info: ptr::null(),
-        });
-        let empty = CoreOptionValue {
-            value: ptr::null(),
-            label: ptr::null(),
-        };
-        let mut definitions: Vec<_> = DEFS
-            .iter()
-            .map(|d| {
-                let mut values = [empty; NUM_CORE_OPTION_VALUES_MAX];
-                for (slot, &(value, label)) in values.iter_mut().zip(d.values) {
-                    *slot = CoreOptionValue {
-                        value: value.as_ptr(),
-                        label: label.as_ptr(),
-                    };
-                }
-                CoreOptionV2Definition {
-                    key: d.key.as_ptr(),
-                    desc: d.desc.as_ptr(),
-                    desc_categorized: ptr::null(),
-                    info: d.info.as_ptr(),
-                    info_categorized: ptr::null(),
-                    category_key: d.category.as_ptr(),
-                    values,
-                    default_value: d.default.as_ptr(),
-                }
-            })
-            .collect();
-        definitions.push(CoreOptionV2Definition {
-            key: ptr::null(),
-            desc: ptr::null(),
-            desc_categorized: ptr::null(),
-            info: ptr::null(),
-            info_categorized: ptr::null(),
-            category_key: ptr::null(),
-            values: [empty; NUM_CORE_OPTION_VALUES_MAX],
-            default_value: ptr::null(),
         });
         // SET_VARIABLES: "Description; default|other|...".
         let strings: Vec<CString> = DEFS
@@ -290,7 +320,6 @@ fn tables() -> &'static Tables {
         });
         Tables {
             categories,
-            definitions,
             variables,
             _strings: strings,
         }
@@ -307,7 +336,7 @@ pub(super) fn declare(callback: Option<Environment>) {
     if environment(callback, GET_CORE_OPTIONS_VERSION, &mut version) && version >= 2 {
         let mut options = CoreOptionsV2 {
             categories: t.categories.as_ptr(),
-            definitions: t.definitions.as_ptr(),
+            definitions: V2.0.as_ptr(),
         };
         if environment(callback, SET_CORE_OPTIONS_V2, &mut options) {
             return;
@@ -367,6 +396,8 @@ pub(super) struct Settings {
     pub(super) left_border: u8,
     pub(super) gg_extra: bool,
     pub(super) lcd: bool,
+    pub(super) ntsc: Ntsc,
+    pub(super) fm: Option<bool>,
     pub(super) frameskip: Frameskip,
     /// Audio buffer occupancy (percent) below which Manual frameskip skips.
     pub(super) frameskip_threshold: c_uint,
@@ -381,6 +412,8 @@ impl Default for Settings {
             left_border: 0,
             gg_extra: false,
             lcd: false,
+            ntsc: Ntsc::Disabled,
+            fm: None,
             frameskip: Frameskip::Disabled,
             frameskip_threshold: 33,
             no_sprite_limit: false,
@@ -430,6 +463,18 @@ impl Settings {
             _ => 0,
         };
         s.gg_extra = on(c"blastcore_gg_extra");
+        s.fm = match get(c"blastcore_ym2413").as_deref() {
+            Some("enabled") => Some(true),
+            Some("disabled") => Some(false),
+            _ => None,
+        };
+        s.ntsc = match get(c"blastcore_blargg_ntsc_filter").as_deref() {
+            Some("monochrome") => Ntsc::Monochrome,
+            Some("composite") => Ntsc::Composite,
+            Some("svideo") => Ntsc::Svideo,
+            Some("rgb") => Ntsc::Rgb,
+            _ => Ntsc::Disabled,
+        };
         s.lcd = on(c"blastcore_lcd_filter");
         s.frameskip = match get(c"blastcore_frameskip").as_deref() {
             Some("auto") => Frameskip::Auto,

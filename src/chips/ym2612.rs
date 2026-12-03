@@ -426,7 +426,7 @@ impl Ym2612 {
         }
     }
 
-    fn op_out(phase: u32, att: u32) -> i32 {
+    pub(super) fn op_out(phase: u32, att: u32) -> i32 {
         let t = tables();
         let p = phase & 0x3ff;
         let mut q = (p & 0xff) as usize;

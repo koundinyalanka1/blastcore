@@ -641,6 +641,11 @@ fn core_options_are_declared_through_both_option_apis() {
             ("blastcore_aspect_ratio", "Uncorrected"),
             ("blastcore_no_sprite_limit", "enabled"),
             ("blastcore_lcd_filter", "enabled"),
+            ("blastcore_ym2413", "auto"),
+            ("blastcore_ym2413", "enabled"),
+            ("blastcore_ym2413", "disabled"),
+            ("blastcore_blargg_ntsc_filter", "composite"),
+            ("blastcore_blargg_ntsc_filter", "svideo"),
             ("blastcore_frameskip", "auto"),
             ("blastcore_frameskip_threshold", "45"),
             ("blastcore_system_hw", "game gear"),
@@ -874,4 +879,30 @@ fn cheats_rewrite_ram_each_frame_and_survive_a_rebuild() {
     set(1, true, c"000120:4E71");
     retro_cheat_reset();
     assert_eq!(header(), original);
+}
+
+#[test]
+fn ntsc_option_updates_video_pitch_and_preserves_display_aspect() {
+    let _t = Test::new();
+    callbacks();
+    retro_init();
+    assert!(load(SMOKE));
+    for _ in 0..3 {
+        retro_run();
+    }
+    let aspect = av_info().geometry.aspect_ratio;
+    for (mode, width) in [
+        ("composite", 640),
+        ("monochrome", 640),
+        ("svideo", 640),
+        ("rgb", 640),
+        ("disabled", 320),
+    ] {
+        set_option("blastcore_blargg_ntsc_filter", mode);
+        retro_run();
+        let g = av_info().geometry;
+        let o = observed();
+        assert_eq!((o.width, o.pitch), (width, width as usize * 4));
+        assert_eq!((g.base_width, g.aspect_ratio), (width, aspect));
+    }
 }

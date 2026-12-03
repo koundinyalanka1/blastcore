@@ -140,8 +140,8 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14c · Core options | Declared through `SET_VARIABLES` or `SET_CORE_OPTIONS_V2` as `blastcore_<GPGX suffix>` with GPGX's values: `system_hw`, `region_detect`, `vdp_mode`, `aspect_ratio`, `left_border`, `gg_extra`, `no_sprite_limit`. A model or region change rebuilds the machine and keeps battery RAM and the memory pointers a frontend holds. | A libretro test per option; foreign states rejected; replays deterministic. | Done 2026-12-03 |
 | M14d · Cheats | GPGX's seven code formats. ROM codes patch the Mega Drive ROM in place, or each Master System ROM read while the compare byte matches. RAM codes, and Sega CD PRG-RAM and word RAM codes, are written every frame. | Decoding identical to GPGX's decoder (`scripts/check-gpgx-cheats.sh`); unit and libretro tests. | Done 2026-12-03; a real-game check per format is in M14o |
 | M14e · Frameskip | `frameskip` (disabled, auto, manual) and `frameskip_threshold` through the audio buffer status callback; minimum audio latency; `GET_AUDIO_VIDEO_ENABLE`. | Skipped frames present no pixels; the callback is dropped when frameskip is off. | Done 2026-12-03. Skipped frames are still rendered (M14k) |
-| M14f · Video options | `overscan` (none, top/bottom, left/right, full), showing the border areas GPGX shows. `blargg_ntsc_filter` (monochrome, composite, S-video, RGB) as an independent NTSC artifact filter with GPGX's output widths. `lcd_filter`. | Frame sizes for each value equal GPGX's at `51348f6`. The NTSC filter is inspected per preset and holds 60 fps on an armeabi-v7a TV (T6). | `lcd_filter` done 2026-12-03; the rest open |
-| M14g · Sound options | The YM2413 FM unit for the Mark III and Japanese Master System (`ym2413`: auto, disabled, enabled; auto follows GPGX's region and ROM rules), with the port behaviour games use to detect it. `audio_filter` (low-pass with `lowpass_range`; 3-band EQ with `audio_eq_low/mid/high`), `sound_output` mono, `psg_preamp`, `fm_preamp`, and per-channel volumes (6 FM, 4 PSG, 9 YM2413). | YM2413 register-script tests (instrument ROM, rhythm, envelopes) and an authored FM test ROM; filters and gains tested against their formulas; FM detection matches GPGX on a Japanese FM game (M14o). | Open; EQ and per-channel volumes last |
+| M14f · Video options | LCD ghosting and independent NTSC monochrome, composite, S-video and RGB filters with GPGX output widths. | Pixel, geometry and option-change tests. Physical TV throughput is T6. | Implemented. RetroPal drops the default overscan push. |
+| M14g · Sound options | YM2413 FM on Master System and Mark III, including Japanese ports, export board, instrument ROM, user patches and rhythm. | Authored test ROM, register scripts and state replay. Real-game listening is M14o. | FM implemented. RetroPal drops its default audio filter push. Other mixer options are outside the swap. |
 | M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C and the other types GPGX identifies by header or checksum), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Open; EEPROM blocks G3 |
 | M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | Open |
 | M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Open |
@@ -250,7 +250,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 
 **Current priority: M14.** Continue
 [M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps) in its order of
-work. The next slice is M14f (`overscan`, then the NTSC filter), then M14g. The
+work. Continue the RetroPal integration and qualification from the handoff. The
 accuracy slice below is the second track: take it up when M14 is blocked on
 media or on RetroPal.
 
@@ -291,6 +291,12 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-03 · Master System FM and NTSC video
+
+`cargo +stable test --offline --all-features --lib -- ntsc fm_ ym2413 core_options_are_declared` passed seven tests. The authored SMS ROM detects FM, plays a preset and replays identical audio after loading. A user patch produces 440 Hz, all five drums sound, and port aliases and PSG muting follow the selected board. The core reads v6 SMS states with a reset FM unit and writes v7. Auto recognises the 100 FM cartridge checksums. The OPLL is a sample-rate model. Commercial soundtrack comparison was **not run**.
+
+NTSC presets run before libretro pixel packing. The 320-pixel and 256-pixel modes become 640 and 602 pixels respectively, with the original display aspect. `bash scripts/check.sh` passed including five rcheevos maps, the client award and the C smoke test. `bash scripts/check-mobile.sh` passed on all three Android ABIs, iOS device/simulator and the host. Physical TV speed and visual qualification were **not run**.
+
 ### 2026-12-03 · CI audio pacing and save formats
 
 Ubuntu run 47157108656 recorded 39.73 fps during the audio test’s 500 ms sampling window. The test now waits for each device batch and checks emulated frame count against sample demand and queue capacity. `cargo +stable test --offline --all-features --lib audio_is_resampled` passed on macOS. Both baseline scripts now keep the Apple silicon Homebrew tools on PATH. M14h keeps Blastcore’s native save formats. Automatic GPGX imports are deferred because cartridges differ in SRAM mapping and EEPROM support. Commercial save cross-loading was **not run**.
@@ -319,8 +325,7 @@ T3, T5 and T6 were **not run**: `retropal_test_roms` has no Sega ROMs yet.
 Whether Android and iOS play the native 53,267 Hz and 44,744 Hz rates
 correctly is checked in T5 (M14m otherwise).
 
-**Next unblocked action:** M14f: `blastcore_overscan` with GPGX's four values
-and frame sizes, then the NTSC filter. Then M14g, starting with the YM2413.
+**Next action at this checkpoint:** see the newer M14 handoff above.
 
 ### 2026-12-03 · Blastcore rename, macOS setup and local-media provisioning
 

@@ -311,3 +311,63 @@ fn height_changes_take_effect_next_frame() {
     assert_eq!(v.view().3, 192, "latched for the current frame");
     assert_eq!(v.begin_frame(), 224);
 }
+
+#[test]
+fn fm_test_rom_plays_and_replays_on_a_japanese_master_system() {
+    let mut rom = vec![0; 0x4000];
+    let mut code = Vec::new();
+    let mut out = |port, value| code.extend([0x3e, value, 0xd3, port]); // LD A,n / OUT (n),A
+    out(0xf2, 1);
+    for (reg, value) in [(0x30, 0x30), (0x10, 0xb0), (0x20, 0x19)] {
+        out(0xf0, reg);
+        out(0xf1, value);
+    }
+    code.extend([0xdb, 0xf2, 0x32, 0, 0xc0, 0x76]); // save detection result, HALT
+    rom[..code.len()].copy_from_slice(&code);
+    let mut m = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    run(&mut m, 3);
+    assert_eq!(m.hw.ram[0], 1);
+    assert!(m.audio.iter().any(|s| *s != 0));
+    m.audio.clear();
+    let state = m.save_state();
+    run(&mut m, 2);
+    let expected = std::mem::take(&mut m.audio);
+    assert!(m.load_state(&state));
+    run(&mut m, 2);
+    assert_eq!(m.audio, expected);
+    m.set_fm(Some(false));
+    m.reset();
+    m.audio.clear();
+    run(&mut m, 3);
+    assert_eq!(m.hw.ram[0], 0);
+    assert!(m.audio.iter().all(|s| *s == 0));
+}
+
+#[test]
+fn fm_port_decode_and_psg_mute_follow_the_board() {
+    for japan in [true, false] {
+        let mut m = Sms::new_with(Model::MasterSystem, SMS, false, Some(japan)).unwrap();
+        m.set_fm(Some(true));
+        m.hw.output(0x7f, 0x90); // full-volume constant PSG channel
+        m.hw.output(0x3e, 0xac); // remove pad contribution on the export board
+        for value in 0..4 {
+            m.hw.output(if japan { 0xf2 } else { 0xc3 }, value);
+            assert_eq!(
+                m.hw.input(0xf2),
+                if japan { value } else { 0xf8 | value & 1 }
+            );
+            m.audio.clear();
+            m.clock_audio(160);
+            assert_eq!(
+                m.audio.iter().all(|s| *s == 0),
+                japan && matches!(value, 1 | 2)
+            );
+        }
+        m.hw.output(0x3e, 0xa8);
+        m.hw.buttons[0] = button::UP;
+        assert_eq!(m.hw.input(0xc4), if japan { 0xff } else { m.hw.pad_dc() });
+        if !japan {
+            assert_eq!(m.hw.input(0xc0), m.hw.pad_dc() & 0xf9);
+        }
+    }
+}

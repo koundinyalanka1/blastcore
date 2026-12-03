@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
     CHECK(format == 1 && achievements_true >= 2);
     struct av_info av;
     api.retro_get_system_av_info(&av);
-    CHECK(av.geometry.max_width == 320 && av.geometry.max_height == 240);
+    CHECK(av.geometry.max_width == 640 && av.geometry.max_height == 240);
     CHECK(av.timing.fps > 59.9 && av.timing.fps < 59.95);
     CHECK(av.timing.sample_rate > 53266 && av.timing.sample_rate < 53268);
 
