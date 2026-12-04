@@ -1,5 +1,7 @@
 //! SG-1000 (TMS9918A), Master System and Game Gear VDP: TMS9918 modes 0-3,
 //! Mode 4 with 192/224/240 lines, line and frame interrupts, Game Gear CRAM.
+//! The original Master System VDP (315-5124) is a variant of the Master
+//! System kind (`Vdp::sms1`).
 
 use crate::genesis::vdp::MAX_W;
 use crate::state::{StateReader, StateWriter};
@@ -9,6 +11,10 @@ pub enum Kind {
     Tms,
     Sms,
     Gg,
+    /// Game Gear VDP in Master System mode: Master System colours and
+    /// screen, Game Gear power-on registers, TMS9918 modes take their
+    /// colours from the second CRAM palette.
+    GgSms,
 }
 
 /// TMS9918A palette (index 0 is transparent and shows the backdrop).
@@ -25,6 +31,13 @@ const TMS_SMS: [u8; 16] = [
 #[derive(Clone)]
 pub struct Vdp {
     pub kind: Kind,
+    /// The original Master System's 315-5124 VDP (also in the Mark III).
+    /// As in GPGX: no 224 or 240-line modes; unused bits of the name
+    /// table, colour table, pattern, sprite table and sprite pattern base
+    /// registers mask addresses, as on the TMS9918; and only the first of
+    /// the line's sprites are zoomed horizontally (GPGX `render_obj_m4`:
+    /// all but the last four). Fixed by the console, not saved in states.
+    pub sms1: bool,
     pal: bool,
     pub vram: Vec<u8>,
     pub cram: [u16; 32],
@@ -61,12 +74,13 @@ impl Vdp {
         let mut regs = [0; 16];
         match kind {
             Kind::Sms => regs[..7].copy_from_slice(&[0x36, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff]),
-            Kind::Gg => regs[2..7].fill(0xff),
+            Kind::Gg | Kind::GgSms => regs[2..7].fill(0xff),
             Kind::Tms => {}
         }
         regs[10] = 0xff;
         Self {
             kind,
+            sms1: false,
             pal,
             vram: vec![0; 0x4000],
             cram: [0; 32],
@@ -96,7 +110,7 @@ impl Vdp {
     }
 
     pub fn active_lines(&self) -> u16 {
-        if self.mode4() && self.regs[0] & 2 != 0 {
+        if self.mode4() && !self.sms1 && self.regs[0] & 2 != 0 {
             if self.regs[1] & 0x10 != 0 {
                 return 224;
             }
@@ -105,6 +119,16 @@ impl Vdp {
             }
         }
         192
+    }
+
+    /// The active height latched for this frame: its VBlank line.
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// The frame flag, raised early by a status read (`Hw::late_status`).
+    pub fn set_frame_flag(&mut self) {
+        self.status |= 0x80;
     }
 
     pub fn total_lines(&self) -> u16 {
@@ -207,13 +231,14 @@ impl Vdp {
         v
     }
 
-    /// Line-start events: frame flag (unless `first_frame`, as the VDP starts
-    /// after VBlank on reset), line counter and scroll latch.
-    /// Returns whether a line interrupt was raised at this line's start.
-    pub fn start_line(&mut self, line: u16, first_frame: bool) -> bool {
+    /// Line-start events: frame flag (unless a status read at the end of
+    /// the previous line already raised it, `early`), line counter and
+    /// scroll latch. Returns whether a line interrupt was raised at this
+    /// line's start.
+    pub fn start_line(&mut self, line: u16, early: bool) -> bool {
         let active = self.height;
         // GPGX raises the frame flag at the end of the first VBlank line.
-        if line == active + 1 && !first_frame {
+        if line == active + 1 && !early {
             self.status |= 0x80;
         }
         if line == 0 {
@@ -243,8 +268,10 @@ impl Vdp {
 
     fn tms(&self, c: u8) -> u32 {
         let c = c as usize & 15;
-        if self.kind == Kind::Tms {
-            return TMS[c];
+        match self.kind {
+            Kind::Tms => return TMS[c],
+            Kind::GgSms => return self.color(16 + c),
+            _ => {}
         }
         let v = TMS_SMS[c] as u32;
         (((v & 3) * 85) << 16) | (((v >> 2 & 3) * 85) << 8) | ((v >> 4 & 3) * 85)
@@ -283,6 +310,17 @@ impl Vdp {
         } else {
             r[8] as usize
         };
+        // 315-5124: register 2 bit 0 masks name table address bit 10, and
+        // registers 3 and 4 mask the tile number for bitplanes 0-1 and 2-3.
+        let (nt_mask, tile01, tile23) = if self.sms1 {
+            (
+                !0x400 | (r[2] as usize & 1) << 10,
+                1 | (r[3] as usize) << 1,
+                0x3f | (r[4] as usize & 7) << 6,
+            )
+        } else {
+            (!0, 0x1ff, 0x1ff)
+        };
         let mut idx = [0u8; 256];
         let mut prio = [false; 256];
         for (x, (px, pr)) in idx.iter_mut().zip(prio.iter_mut()).enumerate() {
@@ -293,7 +331,7 @@ impl Vdp {
             };
             let row = if tall { (y + vs) & 255 } else { (y + vs) % 224 };
             let sx = x.wrapping_sub(hscroll) & 255;
-            let e = name + (row >> 3) * 64 + (sx >> 3) * 2;
+            let e = name + (((row >> 3) * 64) & nt_mask) + (sx >> 3) * 2;
             let entry =
                 self.vram[e & 0x3fff] as usize | (self.vram[(e + 1) & 0x3fff] as usize) << 8;
             let py = if entry & 0x400 != 0 {
@@ -306,8 +344,12 @@ impl Vdp {
             } else {
                 7 - (sx & 7)
             };
-            let a = (entry & 0x1ff) * 32 + py * 4;
-            let c = (0..4).fold(0, |c, p| c | ((self.vram[a + p] >> bit) & 1) << p);
+            let tile = entry & 0x1ff;
+            let (t01, t23) = (tile & tile01, tile & tile23);
+            let c = (0..4).fold(0, |c, p| {
+                let a = if p < 2 { t01 } else { t23 } * 32 + py * 4 + p;
+                c | ((self.vram[a] >> bit) & 1) << p
+            });
             *px = c | ((entry >> 7) & 0x10) as u8;
             *pr = entry & 0x1000 != 0 && c != 0;
         }
@@ -319,9 +361,20 @@ impl Vdp {
             .chain(&self.extra)
             .copied()
             .collect();
+        // 315-5124: register 6 bits 0-1 mask sprite pattern bits 6-7.
+        let sg_mask = if self.sms1 {
+            0x3f | (r[6] as usize & 3) << 6
+        } else {
+            0xff
+        };
         for (k, &[row, x, n]) in list.iter().enumerate() {
             let x = x as i32 - if r[0] & 8 != 0 { 8 } else { 0 };
-            let n = n as usize | ((r[6] as usize & 4) << 6);
+            let n = (n as usize & sg_mask) | ((r[6] as usize & 4) << 6);
+            let zoom = if self.sms1 && k + 4 >= hardware {
+                1
+            } else {
+                zoom
+            };
             let row = row as usize;
             let a = (n + (row >> 3)) * 32 + (row & 7) * 4;
             for px in 0..8 * zoom {
@@ -372,6 +425,8 @@ impl Vdp {
         let h = self.height as i32;
         let height = if r[1] & 2 != 0 { 16 } else { 8 };
         let sat = (r[5] as usize & 0x7e) << 7;
+        // 315-5124: register 5 bit 0 masks bit 7 of the X and pattern entries.
+        let xn = if self.sms1 && r[5] & 1 == 0 { 0 } else { 0x80 };
         let mut count = 0;
         self.extra.clear();
         for i in 0..64 {
@@ -384,11 +439,11 @@ impl Vdp {
             }
             let row = (line - y) >> (r[1] & 1);
             if (0..height).contains(&row) {
-                let mut n = self.vram[sat + 0x81 + i * 2];
+                let mut n = self.vram[sat + xn + 1 + i * 2];
                 if height == 16 {
                     n &= 0xfe;
                 }
-                let o = [row as u8, self.vram[sat + 0x80 + i * 2], n];
+                let o = [row as u8, self.vram[sat + xn + i * 2], n];
                 if count == 8 {
                     self.spr_ovr |= (0..h).contains(&line);
                     if self.sprite_limit {
@@ -414,6 +469,7 @@ impl Vdp {
         let pick = |c: u8| if c == 0 { backdrop } else { self.tms(c) };
         let nt = (r[2] as usize & 15) << 10;
         let (text, g2, multi) = (r[1] & 0x10 != 0, r[0] & 2 != 0, r[1] & 8 != 0);
+        let masked = self.kind == Kind::Tms || self.sms1;
         let row = y >> 3;
         if text {
             let (fg, bg) = (pick(r[7] >> 4), pick(r[7] & 15));
@@ -437,8 +493,16 @@ impl Vdp {
             }
             let (p, c) = if g2 {
                 let i = (row >> 3) * 256 + n;
-                let pi = i & ((r[4] as usize & 3) << 8 | 0xff);
-                let ci = i & ((r[3] as usize & 0x7f) << 3 | 7);
+                // Unused base bits mask the pattern and colour addresses on
+                // the TMS9918 and 315-5124, not on later VDPs.
+                let (pi, ci) = if masked {
+                    (
+                        i & ((r[4] as usize & 3) << 8 | 0xff),
+                        i & ((r[3] as usize & 0x7f) << 3 | 7),
+                    )
+                } else {
+                    (i, i)
+                };
                 (
                     self.vram[((r[4] as usize & 4) << 11) + pi * 8 + (y & 7)],
                     self.vram[((r[3] as usize & 0x80) << 6) + ci * 8 + (y & 7)],

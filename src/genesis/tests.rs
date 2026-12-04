@@ -393,11 +393,12 @@ fn states_without_the_sound_clock_or_output_filter_still_load() {
         g.run_frame();
     }
     let state = g.save_state();
-    // Version 13 lacks the sound clock's tail, version 12 also the filter's
-    // two channels.
+    // Version 14 lacks the Z80 MEMPTR, version 13 also the sound clock's
+    // tail, version 12 also the filter's two channels.
     for (magic, cut) in [
-        (STATE_MAGIC_0D, SOUND_STATE),
-        (STATE_MAGIC_0C, SOUND_STATE + 24),
+        (STATE_MAGIC_0E, 2),
+        (STATE_MAGIC_0D, 2 + SOUND_STATE),
+        (STATE_MAGIC_0C, 2 + SOUND_STATE + 24),
     ] {
         let mut old = state.clone();
         old.truncate(old.len() - cut);

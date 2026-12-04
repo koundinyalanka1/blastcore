@@ -128,6 +128,9 @@ pub struct Z80 {
     nmi_pending: bool,
     ei_delay: bool,
     q: u8,
+    /// MEMPTR, the internal address latch: `BIT n,(HL)` copies its high
+    /// byte's bits 5 and 3 into the flags. Set as in GPGX (MAME's core).
+    pub wz: u16,
     pub cycles: u64,
 }
 
@@ -151,6 +154,7 @@ impl Z80 {
         self.a = 0xff;
         self.f = 0xff;
         self.sp = 0xffff;
+        self.wz = 0;
     }
 
     pub fn nmi(&mut self) {
@@ -293,7 +297,8 @@ impl Z80 {
             Idx::Hl => self.hl(),
             _ => {
                 let d = self.fetch(bus) as i8;
-                self.idx_reg(x).wrapping_add(d as u16)
+                self.wz = self.idx_reg(x).wrapping_add(d as u16);
+                self.wz
             }
         }
     }
@@ -491,7 +496,7 @@ impl Z80 {
             self.iff1 = false;
             self.inc_r();
             self.push(bus, self.pc);
-            self.pc = 0x66;
+            (self.pc, self.wz) = (0x66, 0x66);
             return 11;
         }
         if self.irq && self.iff1 && !self.ei_delay {
@@ -500,7 +505,7 @@ impl Z80 {
             self.iff2 = false;
             self.inc_r();
             let vector = bus.irq_vector();
-            return match self.im {
+            let t = match self.im {
                 2 => {
                     self.push(bus, self.pc);
                     self.pc = Self::read16(bus, (self.i as u16) << 8 | vector as u16);
@@ -518,6 +523,8 @@ impl Z80 {
                     13
                 }
             };
+            self.wz = self.pc;
+            return t;
         }
         self.ei_delay = false;
         if self.halted {
@@ -578,6 +585,7 @@ impl Z80 {
                         self.b = self.b.wrapping_sub(1);
                         if self.b != 0 {
                             self.pc = self.pc.wrapping_add(d as u16);
+                            self.wz = self.pc;
                             13
                         } else {
                             8
@@ -586,12 +594,14 @@ impl Z80 {
                     3 => {
                         let d = self.fetch(bus) as i8;
                         self.pc = self.pc.wrapping_add(d as u16);
+                        self.wz = self.pc;
                         12
                     }
                     _ => {
                         let d = self.fetch(bus) as i8;
                         if self.cond(y - 4) {
                             self.pc = self.pc.wrapping_add(d as u16);
+                            self.wz = self.pc;
                             12
                         } else {
                             7
@@ -604,47 +614,49 @@ impl Z80 {
                         self.set_rp(p, x, v);
                         10
                     } else {
-                        let r = self.add16(self.idx_reg(x), self.rp(p, x));
+                        let d = self.idx_reg(x);
+                        self.wz = d.wrapping_add(1);
+                        let r = self.add16(d, self.rp(p, x));
                         self.set_idx_reg(x, r);
                         11
                     }
                 }
                 2 => match (p, q) {
-                    (0, 0) => {
-                        bus.write(self.bc(), self.a);
-                        7
-                    }
-                    (1, 0) => {
-                        bus.write(self.de(), self.a);
+                    (0 | 1, 0) => {
+                        let a = if p == 0 { self.bc() } else { self.de() };
+                        bus.write(a, self.a);
+                        self.wz = (self.a as u16) << 8 | (a.wrapping_add(1) & 0xff);
                         7
                     }
                     (2, 0) => {
                         let a = self.fetch16(bus);
                         Self::write16(bus, a, self.idx_reg(x));
+                        self.wz = a.wrapping_add(1);
                         16
                     }
                     (3, 0) => {
                         let a = self.fetch16(bus);
                         bus.write(a, self.a);
+                        self.wz = (self.a as u16) << 8 | (a.wrapping_add(1) & 0xff);
                         13
                     }
-                    (0, _) => {
-                        self.a = bus.read(self.bc());
-                        7
-                    }
-                    (1, _) => {
-                        self.a = bus.read(self.de());
+                    (0 | 1, _) => {
+                        let a = if p == 0 { self.bc() } else { self.de() };
+                        self.a = bus.read(a);
+                        self.wz = a.wrapping_add(1);
                         7
                     }
                     (2, _) => {
                         let a = self.fetch16(bus);
                         let v = Self::read16(bus, a);
                         self.set_idx_reg(x, v);
+                        self.wz = a.wrapping_add(1);
                         16
                     }
                     _ => {
                         let a = self.fetch16(bus);
                         self.a = bus.read(a);
+                        self.wz = a.wrapping_add(1);
                         13
                     }
                 },
@@ -752,6 +764,7 @@ impl Z80 {
                 0 => {
                     if self.cond(y) {
                         self.pc = self.pop(bus);
+                        self.wz = self.pc;
                         11
                     } else {
                         5
@@ -770,6 +783,7 @@ impl Z80 {
                         match p {
                             0 => {
                                 self.pc = self.pop(bus);
+                                self.wz = self.pc;
                                 10
                             }
                             1 => {
@@ -800,27 +814,33 @@ impl Z80 {
                     if self.cond(y) {
                         self.pc = a;
                     }
+                    self.wz = a;
                     10
                 }
                 3 => match y {
                     0 => {
                         self.pc = self.fetch16(bus);
+                        self.wz = self.pc;
                         10
                     }
                     2 => {
                         let n = self.fetch(bus);
                         bus.output((self.a as u16) << 8 | n as u16, self.a);
+                        self.wz = (self.a as u16) << 8 | (n.wrapping_add(1) as u16);
                         11
                     }
                     3 => {
                         let n = self.fetch(bus);
-                        self.a = bus.input((self.a as u16) << 8 | n as u16);
+                        let port = (self.a as u16) << 8 | n as u16;
+                        self.a = bus.input(port);
+                        self.wz = port.wrapping_add(1);
                         11
                     }
                     4 => {
                         let v = Self::read16(bus, self.sp);
                         Self::write16(bus, self.sp, self.idx_reg(x));
                         self.set_idx_reg(x, v);
+                        self.wz = v;
                         19
                     }
                     5 => {
@@ -844,6 +864,7 @@ impl Z80 {
                 },
                 4 => {
                     let a = self.fetch16(bus);
+                    self.wz = a;
                     if self.cond(y) {
                         self.push(bus, self.pc);
                         self.pc = a;
@@ -861,7 +882,7 @@ impl Z80 {
                         // p == 0: CALL nn (prefixes were consumed earlier).
                         let a = self.fetch16(bus);
                         self.push(bus, self.pc);
-                        self.pc = a;
+                        (self.pc, self.wz) = (a, a);
                         17
                     }
                 }
@@ -873,6 +894,7 @@ impl Z80 {
                 _ => {
                     self.push(bus, self.pc);
                     self.pc = (y as u16) * 8;
+                    self.wz = self.pc;
                     11
                 }
             },
@@ -911,7 +933,7 @@ impl Z80 {
         let r = match op >> 6 {
             0 => self.rot(y, v),
             1 => {
-                let xy = if mem { self.h } else { v };
+                let xy = if mem { (self.wz >> 8) as u8 } else { v };
                 self.bit(y, v, xy);
                 return if mem { 12 } else { 8 };
             }
@@ -942,15 +964,23 @@ impl Z80 {
                     self.set_reg(y, Idx::Hl, v);
                 }
                 self.f = (self.f & CF) | szp(v);
+                // GPGX sets MEMPTR for A only.
+                if y == 7 {
+                    self.wz = self.bc().wrapping_add(1);
+                }
                 12
             }
             (1, 1) => {
                 let v = if y == 6 { 0 } else { self.reg(y, Idx::Hl) };
                 bus.output(self.bc(), v);
+                if y == 7 {
+                    self.wz = self.bc().wrapping_add(1);
+                }
                 12
             }
             (1, 2) => {
                 let hl = self.hl();
+                self.wz = hl.wrapping_add(1);
                 let v = self.rp(p, Idx::Hl);
                 let r = if q == 0 {
                     self.sbc16(hl, v)
@@ -968,6 +998,7 @@ impl Z80 {
                     let v = Self::read16(bus, a);
                     self.set_rp(p, Idx::Hl, v);
                 }
+                self.wz = a.wrapping_add(1);
                 20
             }
             (1, 4) => {
@@ -978,6 +1009,7 @@ impl Z80 {
             }
             (1, 5) => {
                 self.pc = self.pop(bus);
+                self.wz = self.pc;
                 self.iff1 = self.iff2;
                 14
             }
@@ -1006,6 +1038,7 @@ impl Z80 {
                 4 | 5 => {
                     let hl = self.hl();
                     let m = bus.read(hl);
+                    self.wz = hl.wrapping_add(1);
                     let a = self.a;
                     let (na, nm) = if y == 4 {
                         ((a & 0xf0) | (m & 0x0f), (a << 4) | (m >> 4))
@@ -1050,6 +1083,7 @@ impl Z80 {
                     | if bc != 0 { PF } else { 0 };
                 if repeat && bc != 0 {
                     self.pc = self.pc.wrapping_sub(2);
+                    self.wz = self.pc.wrapping_add(1);
                     return 21;
                 }
                 16
@@ -1057,6 +1091,7 @@ impl Z80 {
             1 => {
                 let v = bus.read(hl);
                 let r = self.a.wrapping_sub(v);
+                self.wz = step(self.wz);
                 self.set_hl(step(hl));
                 let bc = self.bc().wrapping_sub(1);
                 self.set_bc(bc);
@@ -1071,6 +1106,7 @@ impl Z80 {
                     | if bc != 0 { PF } else { 0 };
                 if repeat && bc != 0 && r != 0 {
                     self.pc = self.pc.wrapping_sub(2);
+                    self.wz = self.pc.wrapping_add(1);
                     return 21;
                 }
                 16
@@ -1080,6 +1116,7 @@ impl Z80 {
                 let k;
                 if z == 2 {
                     v = bus.input(self.bc());
+                    self.wz = step(self.bc());
                     bus.write(hl, v);
                     let c = if dec {
                         self.c.wrapping_sub(1)
@@ -1091,6 +1128,7 @@ impl Z80 {
                 } else {
                     v = bus.read(hl);
                     self.b = self.b.wrapping_sub(1);
+                    self.wz = step(self.bc());
                     bus.output(self.bc(), v);
                     k = v as u16 + step(hl) as u8 as u16;
                 }

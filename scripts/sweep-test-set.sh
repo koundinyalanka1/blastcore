@@ -16,6 +16,9 @@ frames=${2:-10000} tag=${3:-testset}
 [ -f "$GPGX_CORE" ] || { echo "skip: no local GPGX core ($GPGX_CORE)"; exit 0; }
 cargo +stable build --locked --offline --features libretro --release --lib
 lib=target/sweep_$tag.$DYLIB
+# Replace, never overwrite: macOS kills processes that load a library
+# rewritten in place.
+rm -f "$lib"
 cp target/release/libblastcore.$DYLIB "$lib"
 for sys in md sms gg sg; do
     [ -d "$root/$sys" ] || continue

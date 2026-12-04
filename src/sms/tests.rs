@@ -76,6 +76,14 @@ fn game_gear_smoke_rom_uses_12_bit_cram_window_and_start_port() {
     assert_eq!(m.hw.input(0) & 0xc0, 0x40, "Start low, export region");
     run(&mut m, 2);
     assert_eq!(m.hw.ram[3], 0, "no Pause NMI on Game Gear");
+    // The Game Gear I/O chip decodes the pad and control ports fully.
+    let h = &mut m.hw;
+    assert_eq!(h.input(0xc2), 0xff, "only $C0/$C1/$DC/$DD read the pads");
+    assert_eq!(h.input(0xdc), h.input(0xc0));
+    h.output(0x07, 0x00);
+    assert_eq!(h.io_ctrl, 0xff, "$07 is not $3F");
+    h.output(0x3f, 0x55);
+    assert_eq!(h.io_ctrl, 0x55);
 }
 
 #[test]
@@ -180,7 +188,8 @@ fn paddle_sports_pad_and_phaser_ports() {
     h.gun_xy[0] = (h.h_counter() as i16 * 2, 42);
     assert_eq!(h.input(0xdd) & 0x40, 0, "TH low on the spot");
     h.input(0xdd);
-    assert_eq!(h.input(0x7f), (h.gun_xy[0].0 >> 1) as u8);
+    let x = (h.gun_xy[0].0 >> 1) as u8;
+    assert_eq!(h.input(0x7f), x.wrapping_add(20), "X / 2 + 20");
     h.gun_xy[0] = (-1000, -1000);
     assert_eq!(h.input(0xdd) & 0x40, 0x40);
     let s = m.save_state();
@@ -284,8 +293,18 @@ fn bios_less_power_on_matches_gpgx() {
         [0x36, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff]
     );
     assert_eq!(Vdp::new(Kind::Gg, false).regs[2], 0xff);
-    let m = Sms::new(Model::MasterSystem, &[0; 0x8000], false).unwrap();
+    let mut m = Sms::new(Model::MasterSystem, &[0; 0x8000], false).unwrap();
     assert!(m.hw.mapper == Mapper::None, "48 KiB or less has no mapper");
+    let z = &m.z80;
+    assert_eq!((z.a, z.f, z.sp, z.bc(), z.hl()), (0, 0x40, 0xdff0, 0, 0));
+    (m.z80.a, m.z80.f, m.z80.sp, m.z80.pc) = (1, 2, 0x1234, 0x100);
+    m.reset();
+    let z = &m.z80;
+    assert_eq!(
+        (z.a, z.f, z.sp, z.pc),
+        (1, 2, 0x1234, 0),
+        "reset keeps AF, SP"
+    );
 }
 
 #[test]
@@ -346,7 +365,12 @@ fn fm_test_rom_plays_and_replays_on_a_japanese_master_system() {
 #[test]
 fn fm_port_decode_and_psg_mute_follow_the_board() {
     for japan in [true, false] {
-        let mut m = Sms::new_with(Model::MasterSystem, SMS, false, Some(japan)).unwrap();
+        let force = Overrides {
+            japan: Some(japan),
+            pal: Some(false),
+            ..Overrides::default()
+        };
+        let mut m = Sms::new_with(Model::MasterSystem, SMS, force).unwrap();
         m.hp.bypass = true; // check the mix itself
         m.set_fm(Some(true));
         m.hw.psg.write(0x90); // full-volume PSG channel at period 0
@@ -404,11 +428,247 @@ fn state_of_version_7_loads_without_the_output_filter() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     run(&mut m, 3);
     let mut old = m.save_state();
-    old.truncate(old.len() - 24);
+    old.truncate(old.len() - 24 - 2); // no output filter or MEMPTR
+    // Versions 6-8 keep a first-frame flag before the frame count and FM.
+    let mut fm = StateWriter::new();
+    m.hw.fm.save(&mut fm);
+    let at = old.len() - fm.buf.len() - 6 - 8;
+    old.insert(at, 0);
     old[7] = 7;
     let mut n = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     assert!(n.load_state(&old));
     assert_eq!(n.hw.ram, m.hw.ram);
     old[7] = 9;
     assert!(!n.load_state(&old));
+}
+
+fn cart(console: Console, board: Board) -> carts::Cart {
+    carts::Cart {
+        console,
+        board,
+        region: Region::Japan,
+        fm: false,
+        glasses: false,
+        device: None,
+    }
+}
+
+fn with(file: Model, rom: &[u8], c: carts::Cart) -> Sms {
+    Sms::with_cart(file, rom, Overrides::default(), |_| Some(c)).unwrap()
+}
+
+#[test]
+fn cartridge_database_entries() {
+    let c = carts::find(0x092f_29d6).unwrap();
+    assert_eq!(
+        (c.console, c.board, c.region),
+        (Console::Sg1000, Board::Ram8K, Region::Japan),
+        "The Castle"
+    );
+    assert_eq!(
+        carts::find(0x5359_762d).unwrap().device,
+        Some(Device::Phaser)
+    );
+    let c = carts::find(0xfbe5_cfbb).unwrap();
+    assert!(
+        c.glasses && c.device == Some(Device::Phaser),
+        "Missile Defense 3-D"
+    );
+    let c = carts::find(0x578a_8a38).unwrap();
+    assert_eq!((c.board, c.console), (Board::Eeprom, Console::GameGear));
+    assert_eq!(
+        carts::find(0x5984_0fd6).unwrap().console,
+        Console::GameGearSms
+    );
+    assert_eq!(carts::find(0x7f7f_009d).unwrap().console, Console::Sg1000II);
+    assert!(carts::find(0x679e_1676).unwrap().fm, "Wonder Boy III");
+    assert!(carts::find(0).is_none());
+}
+
+#[test]
+fn sg1000_cartridge_ram_and_console_ram_sizes() {
+    // The Castle: 8 KiB at $8000-$BFFF, mirrored, after the console's RAM.
+    let mut m = with(Model::Sg1000, SG, cart(Console::Sg1000, Board::Ram8K));
+    let h = &mut m.hw;
+    assert_eq!(h.ram.len(), 0x4000);
+    h.write(0x8001, 0x5a);
+    assert_eq!((h.read(0xa001), h.ram[0x2001]), (0x5a, 0x5a));
+    h.write(0xc001, 0x11);
+    assert_eq!(
+        (h.read(0xc401), h.ram[1]),
+        (0x11, 0x11),
+        "1 KiB console RAM"
+    );
+    // Othello: 2 KiB, mirrored.
+    let mut m = with(Model::Sg1000, SG, cart(Console::Sg1000, Board::Ram2K));
+    assert_eq!(m.hw.ram.len(), 0x2800);
+    m.hw.write(0x8802, 0x33);
+    assert_eq!((m.hw.read(0xb002), m.hw.ram[0x2002]), (0x33, 0x33));
+    // RAM adapter A: 8 KiB at $2000-$3FFF on an SG-1000 II.
+    let mut m = with(Model::Sg1000, SG, cart(Console::Sg1000II, Board::Ram8KLow));
+    let h = &mut m.hw;
+    h.write(0x3003, 0x44);
+    assert_eq!((h.read(0x3003), h.ram[0x3003]), (0x44, 0x44));
+    h.write(0xc7ff, 0x22);
+    assert_eq!(
+        (h.read(0xcfff), h.ram[0x7ff]),
+        (0x22, 0x22),
+        "2 KiB console RAM"
+    );
+    // RAM adapter B: 8 KiB console RAM; the plain SG-1000 II has 2 KiB.
+    let m = with(
+        Model::Sg1000,
+        SG,
+        cart(Console::Sg1000IIRam, Board::NoMapper),
+    );
+    assert_eq!(m.hw.ram.len(), 0x2000);
+    let mut m = with(Model::Sg1000, SG, cart(Console::Sg1000II, Board::NoMapper));
+    assert_eq!(m.hw.ram.len(), 0x800);
+    run(&mut m, 30);
+    assert_eq!(m.hw.vdp.view(), (0, 0, 256, 192));
+}
+
+#[test]
+fn roms_without_a_mapper_mirror_like_gpgx() {
+    // Each byte holds its 1 KiB page number.
+    let rom: Vec<u8> = (0..0xa000u32).map(|a| (a >> 10) as u8).collect();
+    let mut m = Sms::new(Model::Sg1000, &rom[..0x2000], false).unwrap();
+    assert_eq!(m.hw.read(0x2400), 1, "8 KiB repeats through $7FFF");
+    assert_eq!(m.hw.read(0x7c00), 7);
+    assert_eq!(m.hw.read(0x8000), 0xff, "nothing past 32 KiB");
+    let mut m = Sms::new(Model::Sg1000, &rom, false).unwrap();
+    assert_eq!(m.hw.read(0x9c00), 39);
+    assert_eq!(m.hw.read(0xa000), 32, "the 8 KiB past 32 KiB repeat");
+}
+
+#[test]
+fn database_sets_peripheral_region_and_console() {
+    let mut c = cart(Console::MasterSystem, Board::Sega);
+    (c.region, c.device) = (Region::Europe, Some(Device::Phaser));
+    let m = with(Model::MasterSystem, SMS, c);
+    assert!(m.pal() && !m.hw.japan, "Europe: 50 Hz export console");
+    assert_eq!(m.hw.devices, [Device::Phaser, Device::Pad]);
+    let force = Overrides {
+        model: None,
+        japan: Some(true),
+        pal: Some(false),
+    };
+    let m = Sms::with_cart(Model::MasterSystem, SMS, force, |_| Some(c)).unwrap();
+    assert!(!m.pal() && m.hw.japan, "the frontend's region wins");
+    // A Game Gear file the database lists as a Master System game.
+    let m = with(
+        Model::GameGear,
+        SMS,
+        cart(Console::MasterSystem, Board::Sega),
+    );
+    assert_eq!(m.hw.model, Model::MasterSystem);
+    // A forced Game Gear runs other cartridges in Master System mode.
+    let force = Overrides {
+        model: Some(Model::GameGear),
+        ..Overrides::default()
+    };
+    let m = Sms::new_with(Model::MasterSystem, SMS, force).unwrap();
+    assert!(m.hw.model == Model::GameGear && m.hw.gg_sms);
+}
+
+#[test]
+fn game_gear_runs_sms_mode_cartridges_like_a_master_system() {
+    let mut m = with(
+        Model::GameGear,
+        SMS,
+        cart(Console::GameGearSms, Board::Sega),
+    );
+    assert_eq!(m.hw.ram[0], 0, "no Master System BIOS value");
+    run(&mut m, 60);
+    assert_eq!(m.hw.vdp.view(), (0, 0, 256, 192));
+    assert_eq!(pixel(&m, 64, 32), 0xff0000, "Master System CRAM");
+    assert_eq!(pixel(&m, 100, 80), 0x0000ff, "sprite");
+    assert_eq!(m.hw.input(0), 0xff, "no Game Gear registers");
+    m.hw.buttons[0] = button::START;
+    run(&mut m, 2);
+    m.hw.buttons[0] = 0;
+    run(&mut m, 1);
+    assert_eq!(m.hw.ram[3], 1, "Start is Pause");
+}
+
+#[test]
+fn glasses_games_skip_left_lens_frames() {
+    let mut c = cart(Console::MasterSystem, Board::Sega);
+    c.glasses = true;
+    let mut m = with(Model::MasterSystem, SMS, c);
+    run(&mut m, 30);
+    m.hw.vdp.frame.fill(7);
+    m.hw.ram[0x1ffb] = 1;
+    run(&mut m, 1);
+    assert!(
+        m.hw.vdp.frame.iter().all(|&p| p == 7),
+        "left lens: not drawn"
+    );
+    m.hw.ram[0x1ffb] = 0;
+    run(&mut m, 1);
+    assert_eq!(pixel(&m, 64, 32), 0xff0000);
+}
+
+#[test]
+fn original_master_system_has_the_315_5124_vdp_and_an_open_bus() {
+    // Japanese SMS1: an unused port returns the instruction's last byte.
+    let mut rom = vec![0; 0x8000];
+    rom[1] = 0xde;
+    let mut m = with(
+        Model::MasterSystem,
+        &rom,
+        cart(Console::MasterSystem, Board::Sega),
+    );
+    assert!(m.hw.vdp.sms1);
+    m.hw.read(1);
+    assert_eq!(m.hw.input(0xde), 0xde, "keyboard port: open bus");
+    assert_eq!(m.hw.input(0x3e), 0xde);
+    assert_eq!(m.hw.input(0xdc), 0xff, "pads");
+    let mut m = with(
+        Model::MasterSystem,
+        &rom,
+        cart(Console::MasterSystem2, Board::Sega),
+    );
+    assert!(!m.hw.vdp.sms1);
+    m.hw.read(1);
+    assert_eq!(m.hw.input(0xde), 0xff);
+
+    // Tile 1 is solid colour 1 in bitplane 0, tile 2 in bitplane 0 too.
+    let line = |sms1: bool, r2: u8, r3: u8, tile_row16: u8| {
+        let mut v = Vdp::new(Kind::Sms, false);
+        v.sms1 = sms1;
+        (v.regs[1], v.regs[2], v.regs[3]) = (0xc0, r2, r3);
+        v.cram[1] = 0x03;
+        for t in [1, 2] {
+            for y in 0..8 {
+                v.vram[t * 32 + y * 4] = 0xff;
+            }
+        }
+        v.vram[0x3800..0x3840]
+            .iter_mut()
+            .step_by(2)
+            .for_each(|e| *e = 1);
+        v.vram[0x3c00..0x3c40]
+            .iter_mut()
+            .step_by(2)
+            .for_each(|e| *e = tile_row16);
+        v.render_line(128);
+        v.frame[128 * MAX_W + 64]
+    };
+    let red = 0xff0000;
+    assert_eq!(line(false, 0xfe, 0xff, 0), 0, "SMS2: row 16 is at $3C00");
+    assert_eq!(
+        line(true, 0xfe, 0xff, 0),
+        red,
+        "register 2 bit 0 masks bit 10"
+    );
+    assert_eq!(line(true, 0xff, 0xff, 0), 0);
+    assert_eq!(line(false, 0xff, 0xfe, 2), red);
+    assert_eq!(line(true, 0xff, 0xfe, 2), 0, "register 3 masks the tile");
+
+    let mut v = Vdp::new(Kind::Sms, false);
+    (v.regs[0], v.regs[1]) = (0x06, 0x10);
+    assert_eq!(v.active_lines(), 224);
+    v.sms1 = true;
+    assert_eq!(v.active_lines(), 192, "no 224-line mode");
 }

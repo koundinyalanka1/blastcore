@@ -816,7 +816,9 @@ pub extern "C" fn retro_run() {
             let mut xe_axes = [(128u8, 128u8, 128u8); 2];
             let mut sms_tap = [0u16; 8];
             // SMS per port: analog X/Y, phaser off-screen, raw aim X/Y, trigger, board buttons.
-            let mut sms_in = [(128u8, 128u8, true, 0i16, 0i16, false, 0u16); 2];
+            // Paddle/pad X and Y, gun off screen, gun X and Y, and the buttons of a
+            // port the joypad does not drive (light gun, graphic board).
+            let mut sms_in = [(128u8, 128u8, true, 0i16, 0i16, 0u16); 2];
             // Frontend users in order: (multitap pad?, pad index).
             let mut users = Vec::new();
             for (p, &t) in taps.iter().enumerate() {
@@ -895,7 +897,19 @@ pub extern "C" fn retro_run() {
                         Device::Phaser => {
                             // SAFETY: registered callback, no state lock is held.
                             let q = |id| unsafe { state(u, DEVICE_LIGHTGUN, 0, id) };
-                            (i.2, i.3, i.4, i.5) = (q(15) != 0, q(13), q(14), q(2) != 0);
+                            // As in GPGX: trigger, aux A, aux B and start
+                            // replace the port's pad buttons (Start pauses).
+                            let b = [
+                                (2, button::A),
+                                (3, button::B),
+                                (4, button::C),
+                                (6, button::START),
+                            ];
+                            (i.2, i.3, i.4) = (q(15) != 0, q(13), q(14));
+                            i.5 = b
+                                .iter()
+                                .filter(|&&(id, _)| q(id) != 0)
+                                .fold(0, |a, b| a | b.1);
                         }
                         Device::GraphicBoard => {
                             // SAFETY: registered callback, no state lock is held.
@@ -904,7 +918,7 @@ pub extern "C" fn retro_run() {
                                 |id| ((q(DEVICE_POINTER, id) as i32 + 0x7fff) * 255 / 0xfffe) as u8;
                             (i.0, i.1) = (a(0), a(1));
                             // Mouse right, middle, left = Menu, Do, Pen.
-                            i.6 = [3, 6, 2]
+                            i.5 = [3, 6, 2]
                                 .iter()
                                 .enumerate()
                                 .filter(|&(_, &id)| q(DEVICE_MOUSE, id) != 0)
@@ -1015,9 +1029,9 @@ pub extern "C" fn retro_run() {
                         let (_, _, w, h) = m.hw.vdp.view();
                         let scale =
                             |v: i16, n: usize| ((v as i32 + 0x7fff) * n as i32 / 0xfffe) as i16;
-                        for (p, &(x, y, off, gx, gy, trig, board)) in sms_in.iter().enumerate() {
-                            if m.hw.devices[p] == Device::GraphicBoard {
-                                pads[p] = board;
+                        for (p, &(x, y, off, gx, gy, own)) in sms_in.iter().enumerate() {
+                            if matches!(m.hw.devices[p], Device::GraphicBoard | Device::Phaser) {
+                                pads[p] = own;
                             }
                             m.hw.analog[p] = (x, y);
                             m.hw.gun_xy[p] = if off {
@@ -1025,9 +1039,6 @@ pub extern "C" fn retro_run() {
                             } else {
                                 (scale(gx, w), scale(gy, h))
                             };
-                            if trig && m.hw.devices[p] == Device::Phaser {
-                                pads[p] |= button::A;
-                            }
                         }
                     }
                     let audio = if s.halted {

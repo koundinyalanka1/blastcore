@@ -36,7 +36,10 @@
  * number, so both cores always see the same input (see script() below):
  * CONTROLS=auto (default) picks the Mega Drive, Master System/SG-1000 or Game
  * Gear script from the ROM extension; CONTROLS=md|sms|gg forces one and
- * CONTROLS=off disables it. SEED (default 1) varies the play phase.
+ * CONTROLS=off disables it. SEED (default 1) varies the play phase. A core
+ * that reads a light gun on port 1 (Light Phaser games) gets the trigger from
+ * button 1 (B), aux A from button 2 (A), Start from Start, and an aim that
+ * sweeps the screen (aim() below).
  * INPUT="first-last:id;..." replaces the script and holds RetroPad button `id`
  * (0 B, 1 Y, 2 Select, 3 Start, 4-7 Up/Down/Left/Right, 8 A, 9 X, 10 L, 11 R)
  * for those frames.
@@ -48,7 +51,10 @@
  * cores are never audible together). Details of the first five differences of each
  * kind and a readable summary go to stderr. Exit status 1 if anything differs.
  * DUMP="n,n,..." writes DUMP_DIR/{ours,ref}_n.ppm for those frames; WAV_DIR=dir
- * writes dir/ours.wav and dir/ref.wav at each core's own rate.
+ * writes dir/ours.wav and dir/ref.wav at each core's own rate. HASH_LOG=file
+ * writes "frame ours ref" per frame, each a hash of that core's picture and
+ * work RAM: comparing the logs of a run with and without CONTROLS shows when
+ * the input first changes each game (scripts/check-controls.sh).
  */
 #include <dlfcn.h>
 #include <math.h>
@@ -96,8 +102,18 @@ static struct core cores[2];
 static struct core *cur;
 static const char *sysdir = "target";
 
+/* Core options are left at the cores' defaults (no value), except the light
+ * gun input: GPGX reads a missing value as "touchscreen", while a frontend
+ * passes the option's declared default, "lightgun". */
 static bool env(unsigned cmd, void *data) {
     switch (cmd) {
+    case 15: { /* GET_VARIABLE */
+        struct { const char *key, *value; } *v = data;
+        size_t n = strlen(v->key);
+        bool gun = n >= 10 && !strcmp(v->key + n - 10, "_gun_input");
+        v->value = gun ? "lightgun" : NULL; /* GPGX reuses one struct for every key */
+        return gun;
+    }
     case 10: cur->format = *(int *)data; return true;
     case 9: case 31: *(const char **)data = sysdir; return true;
     case 32: cur->rate = ((const struct av_info *)data)->rate; return false; /* SET_SYSTEM_AV_INFO */
@@ -263,6 +279,7 @@ enum { SYS_MD, SYS_SMS, SYS_GG, SYS_OFF };
 static int controls = SYS_OFF;
 static uint64_t seed = 1;
 static unsigned pad_now; /* RetroPad buttons held on port 1 this frame */
+static unsigned frame_now;
 
 static uint64_t mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ull;
@@ -323,8 +340,25 @@ static unsigned pad_for(unsigned n) {
     return bits;
 }
 static void poll(void) {}
+/* Light gun aim: a triangle wave over the screen in each axis (periods of 4 and
+ * 3 seconds), in libretro screen coordinates (-0x7fff to 0x7fff). */
+static int16_t aim(unsigned n, unsigned period) {
+    unsigned t = n % period * 2;
+    if (t >= period) t = 2 * period - t;
+    return (int16_t)((long)t * 0xfffe / period - 0x7fff);
+}
 static int16_t input(unsigned port, unsigned device, unsigned index, unsigned id) {
     (void)index;
+    if (!port && (device & 0xff) == 4) { /* RETRO_DEVICE_LIGHTGUN */
+        switch (id) {
+        case 2: return pad_now >> PB & 1;     /* trigger: button 1 */
+        case 3: return pad_now >> PA & 1;     /* aux A: button 2 */
+        case 6: return pad_now >> PSTART & 1; /* start */
+        case 13: return aim(frame_now, 240);  /* screen x */
+        case 14: return aim(frame_now, 180);  /* screen y */
+        default: return 0;                    /* on screen */
+        }
+    }
     if (port || (device & 0xff) != 1) return 0; /* RETRO_DEVICE_JOYPAD and its subclasses */
     if (id == 256) return (int16_t)pad_now;    /* RETRO_DEVICE_ID_JOYPAD_MASK */
     return id < 16 && (pad_now >> id & 1);
@@ -371,6 +405,12 @@ static void open_core(struct core *c, const char *path) {
     c->init();
 }
 
+static uint64_t fnv1a(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = p;
+    while (n--) { h ^= *b++; h *= 1099511628211ULL; }
+    return h;
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) { fprintf(stderr, "usage: %s ours.so ref.so rom frames\n", argv[0]); return 2; }
     FILE *f = fopen(argv[3], "rb");
@@ -410,11 +450,13 @@ int main(int argc, char **argv) {
     }
 
     unsigned v_bad = 0, v_first = 0, a_bad = 0, a_first = 0, r_bad = 0, r_first = 0;
+    FILE *hlog = getenv("HASH_LOG") ? fopen(getenv("HASH_LOG"), "w") : NULL;
     struct aframe *af = calloc(frames + 1, sizeof *af);
     float *gains = calloc(2 * (size_t)frames + 2, sizeof *gains);
     if (!af || !gains) return 2;
     for (unsigned n = 1; n <= frames; ++n) {
         pad_now = pad_for(n);
+        frame_now = n;
         for (int i = 0; i < 2; ++i) { cur = &cores[i]; memset(cur->px, 0, sizeof cur->px); cur->run(); }
         struct core *a = &cores[0], *b = &cores[1];
         if (wanted(n)) { dump(a, "ours", n); dump(b, "ref", n); }
@@ -456,7 +498,16 @@ int main(int argc, char **argv) {
                         n, i, ra[i], rb[i], count, last);
             }
         }
+        if (hlog) {
+            uint64_t h[2];
+            for (int i = 0; i < 2; ++i) {
+                struct core *c = &cores[i];
+                h[i] = fnv1a(fnv1a(14695981039346656037ULL, c->px, sizeof c->px), c->mem(2), c->mem(2) ? c->memsize(2) : 0);
+            }
+            fprintf(hlog, "%u %016llx %016llx\n", n, (unsigned long long)h[0], (unsigned long long)h[1]);
+        }
     }
+    if (hlog) fclose(hlog);
     for (int i = 0; i < 2; ++i) if (cores[i].wav) { wav_header(&cores[i]); fclose(cores[i].wav); }
 
     /* Audio: the median level difference where both are audible is the gain;

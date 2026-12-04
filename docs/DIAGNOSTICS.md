@@ -97,6 +97,25 @@ the same way in both cores:
 | 240–2399 | menus | a 6-frame press every 60 frames, cycling through the buttons that start a game or confirm a menu entry: Mega Drive Start, Start, C, Start, B, A; Master System and SG-1000 1, 1, 2, 1, 2, 1; Game Gear Start, Start, 1, Start, 2, 1 |
 | 2400 on | play | 48-frame segments, each holding a random direction (mostly right) while button 1/B or 2/C pulses at a random rate, with the third button (Mega Drive A, else button 1) at times. On the Mega Drive, X/Y/Z are pressed in about one segment in eight. Every 1,800 frames, Start or Pause is pressed twice, 60 frames apart: in play this pauses and resumes; on a title or game-over screen it starts a new game. |
 
+A core that reads a light gun on port 1 (the Light Phaser games the
+cartridge database names) gets the trigger from button 1 (B), aux A from
+button 2 (A) and Start from Start. Its aim sweeps the screen as a triangle
+wave, with periods of 240 frames in X and 180 in Y (`aim()`).
+
+Core options stay at the cores' defaults (no value), except GPGX's light gun
+input, which gets `lightgun`: GPGX reads a missing value as `touchscreen`.
+GPGX's `check_variables` reuses one `retro_variable` for every key, so the
+frontend must set `value = NULL` for every key it does not answer. Otherwise
+the gun value leaks into other options, and The Castle hangs in `z80_run`.
+
+**Do the controls reach the game?** `scripts/check-controls.sh <rom | folder>...`
+runs each ROM with and without the script (`CONTROLS=off`) and compares the
+per-frame hashes (`HASH_LOG`) to find the first frame the input changed each
+core. Results go to `target/controls_<tag>.tsv`; `SAMPLE=n` spreads n picks
+over each folder. Verdicts: `same` (both cores react on the same frame),
+`differ`, `ours-only`, `ref-only`, and `none` (the input never reached the
+game: lengthen `FRAMES`).
+
 Environment:
 
 | Variable | Meaning |
@@ -108,6 +127,11 @@ Environment:
 | `WAV_DIR=dir` | Writes `dir/ours.wav` and `dir/ref.wav`, each at its core's own rate. |
 | `AUDIO_LOG=file` | Writes `frame channel our_level ref_level shape` for every frame, with our level corrected by the gain. Use it to calibrate the thresholds. |
 | `AUDIO_FLOOR`, `AUDIO_DB`, `AUDIO_SHAPE` | Audio thresholds (defaults -60, 3, 0.25). |
+| `HASH_LOG=file` | Writes `frame ours ref`: a hash of each core's picture and work RAM per frame. |
+
+On macOS, never overwrite a core library that a process has loaded, or
+loaded before: the next process to load the rewritten file is killed (exit
+137, no output). Delete the file, then copy it (the sweep scripts do).
 
 ## Sweeps (`scripts/sweep-gpgx.sh`)
 
@@ -223,6 +247,11 @@ opened with the C library directly: the libretro build redirects `fprintf` to
 its virtual file layer, and `fprintf(stderr, ...)` crashes there. Restore the
 file afterwards (`git -C local-media/gpgx checkout core/`) and never commit
 instrumented GPGX code.
+
+The trace format can also carry F and SP (`PC clock A irqN iffN F SP`):
+add them to `trace::z80` and its call in `run_frame` for the session and to
+the GPGX hook, then restore both. Comparing F found the power-on F = $40 and
+the MEMPTR flags of `BIT n,(HL)` (M8u).
 
 Find the first divergence:
 

@@ -233,6 +233,7 @@ RetroPal stops pushing the ones it sets.
 | M8r · 10,000-frame video, audio and gameplay comparison | `tests/core_diff.c` adds audio and scripted controls to its comparison. Audio is compared as level and spectrum per 64 ms window, with the overall gain reported once as `gain_db`. The scripted controls cover the Mega Drive, Master System/SG-1000 and Game Gear: boot, menu presses, then play, with Pause/Start every 1,800 frames. Its output is one tab-separated line with the first differing frame of each kind. `scripts/sweep-gpgx.sh` takes folders, handles names with spaces and prints totals per folder; `BASE=<tag>` lists ROMs that diverge earlier. The new `scripts/sweep-test-set.sh` sweeps the local test set of user-supplied ROMs, and `check-homebrew.sh` now runs 10,000 frames. Over 10,000 frames on homebrew, 49 of 62 Mega Drive and 14 of 65 Master System ROMs keep identical video, and 51 and 26 identical RAM. Blastcore's mix is 11 dB quieter (Mega Drive) or 6 dB louder (Master System) than GPGX's and carries a DC offset. Details in the 2026-12-04 entry. | `bash scripts/check-homebrew.sh`; `bash scripts/sweep-test-set.sh <root> 10000 <tag>` |
 | M8s · Audio levels, output filter and PSG timing | Probe ROMs measured GPGX's output. `src/chips/psg.rs`, `src/chips/ym2612.rs`, the new `src/chips/dc_block.rs`, `src/genesis/mod.rs` and `src/sms/mod.rs` now produce the same mix: a PSG channel at full volume is 4,200 peak to peak on every system, a YM2612 output unit is 32 with the discrete chip's ladder offsets, and both systems high-pass their output with an 11.6 ms time constant. PSG periods 0 and 1 toggle on every tick. Master System sound writes take effect at the instruction's access time, on GPGX's tick grid. Save states move to Mega Drive version 13 and Master System version 8, and the previous versions still load. Over 10,000 frames of homebrew, 43 of 65 Master System and 24 of 62 Mega Drive ROMs now match GPGX's audio (18 and 0 before M8s), and the gain is 0.1 dB. Details in the 2026-12-04 audio entry. | `cargo test --offline --lib -- psg dc_block ym_dac audio_mix state_`; `BASE=hb_mix bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_psg` |
 | M8t · Sound chips at the access time; SG-1000 PSG | `src/genesis/mod.rs`: the YM2612 and the PSG now run to each CPU access of either chip (writes, YM2612 status reads, the Z80 reset), as GPGX's `fm_update` and `psg_update` do. Before, they ran once per line after both CPUs. Each output sample is mixed once both chips have passed it. `src/chips/psg.rs`: the SG-1000 gets GPGX's discrete SN76489AN: period 0 acts as $400, and the noise register has 15 bits, tapped at bits 1 and 2. Every PSG latches channel 1's attenuation at power-on, starts with its outputs low and its first tick at time 0, and syncs the noise counter to tone 2 when the noise follows it. Mega Drive save states move to version 14. Over 10,000 frames of homebrew, 31 of 62 Mega Drive and 45 of 65 Master System ROMs match GPGX's audio (24 and 43 with M8s). Four of five SG-1000 games sampled match it on every one of 3,000 frames. | `cargo test --offline --lib -- psg sound_chips states_without`; `BASE=hb_psg bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_snd2` |
+| M8u · 8-bit cartridge database, SMS1 console, late status reads, Z80 MEMPTR | `src/sms/carts.rs` holds GPGX's 8-bit cartridge database (302 entries by CRC-32, treated as compatibility data). It sets the console, mapper, region/PAL, FM, 3-D glasses and peripheral (Light Phaser, paddle, Sports Pad, Graphic Board, Master Tap); a frontend's forced console or controller still wins. Added: SG-1000 II (2 KiB) and the 2/8 KiB SG-1000 RAM boards in GPGX's RAM layout; mapper-less ROM mirroring; the Game Gear running SMS cartridges (`Kind::GgSms`: SMS palette and screen, Start is Pause, no GG ports); the 93C46 EEPROM of the GG sports games (`src/sms/eeprom.rs`); GPGX's 3-D glasses skip of left-lens frames; cartridge RAM powering up as $FF; full GG pad-port decode. Light Phaser: H counter from GPGX's table at the access time, port $7F latched from power-on, offsets 16/20 per game, first hit latches. The original Master System (171 database entries) gets the 315-5124 VDP (`Vdp::sms1`): no 224/240-line modes, unused base-register bits mask name table, tile, sprite table and sprite pattern addresses, and only the line's first sprites zoom horizontally (GPGX: all but the last four). Its unused ports read the open bus (the instruction's last byte). A VDP status read at the end of a line sees the next line (GPGX `vdp_z80_ctrl_r`): on the VBlank line it raises the frame flag, and the read clears it, so no frame interrupt follows; in the display the next line is drawn early. The first frame now raises the frame flag: the M9a exception predates the M8c power-on timing. Z80: power-on F = $40 and SP = $DFF0, and a reset keeps AF and SP. MEMPTR (WZ) follows GPGX, so `BIT n,(HL)` takes X/Y from it (also on the Mega Drive Z80). States: Master System version 9 (EEPROM, MEMPTR; no first-frame byte), Mega Drive version 15 (MEMPTR); older versions load. Tooling: core_diff answers GPGX's gun option with `lightgun` (a NULL value means touchscreen, and GPGX reuses one struct for every key), aims a light gun scripted on port 1, and writes per-frame hashes (`HASH_LOG`). New `scripts/check-controls.sh`. Sweep scripts now delete the library copy before copying it, because macOS kills processes that load a library rewritten in place. Results: 29 database ROMs (phaser, paddle, glasses, EEPROM, GG-SMS, SG RAM boards) over 3,000 frames against GPGX: 9 identical in video, audio and RAM (Castle of Illusion GG-SMS twice, Majors Pro Baseball, World Series Baseball, Prince of Persia, Super Tetris (K), Gangster Town, Rambo III, Wonder Boy III), and RAM-identical also The Castle, Q*bert, WSB '95, Operation Wolf, Space Gun, Woody Pop, Zaxxon 3-D. Before, most diverged from frames 1–20 or never read the gun. Homebrew over 10,000 frames (tag `hb_db`, built before MEMPTR): Master System identical 8 → 10, audio 45 → 46, RAM 26 → 30; 8-bit differing frames video 122,479 → 122,362, audio 48,183 → 42,581, RAM 175,243 → 170,490; Mega Drive unchanged. Controls check on a 160-ROM test-set sample (before the gun fixes): 155 react on the same frame in both cores. Blades of Vengeance (MD) never reacts in 3,000 frames; The Castle reacts at 2400 vs 240; the phaser games and WSB '95 differed until the fixes above. Limits: Missile Defense 3-D diverges at frame 41 on `LD A,R` (R $6C vs $49), so some instruction class increments R differently. Not fixed: Fantastic Dizzy RAM 194, Shooting Gallery 307, Wanted 1166, Assault City, Rescue Mission, Megumi Rescue, the 3-D games' audio, Q*bert's two sprite pixels (TMS sprite timing), The Castle video 238 and cix's audio, which now diverges at frame 1374 instead of 6384. Also open: Korean and other mappers (`Board::Other` still uses the header heuristic), Mark III port decode and register init, the documented hardware SMS1 zoom (first four sprites, to verify), the YM2413 off with the WB3/Mônica Japan override, and SG-1000 II forced from options still getting 1 KiB. **Not run:** the homebrew sweep with MEMPTR, `check-controls.sh` after the fixes, `check-mobile.sh` (no export or ABI change), `check-flutter.sh`, `check-retroarch.sh`. | `cargo test --offline --lib -- sms eeprom z80 states_without`; `bash scripts/check.sh` (passed: 112 + 149 library tests); `BASE=hb_snd2 bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_db`; `core_diff` over the 29 database ROMs at 3,000 frames |
 
 References: [Mega Drive oscillators and CPU divider](https://github.com/rhargreaves/mega-drive-midi-interface/wiki/Sound-chip-timings-with-PAL-vs.-NTSC); 68000 [MOVE](http://amiga.nvg.org/amiga/MC680x0_Sections/timmove.HTML), [branch](http://amiga.nvg.org/amiga/MC680x0_Sections/timspec.HTML), [system instruction](http://amiga.nvg.org/amiga/MC680x0_Sections/timmisc.HTML) and [exception timings](http://amiga.nvg.org/amiga/MC680x0_Sections/timexcept.HTML); [Motorola user's manual, §6, interrupt priority](https://www.alldatasheet.es/html-pdf/547563/FREESCALE/MC68000/48210/98/MC68000.html). Trace entries describe logical transfers, not pin-level prefetch, wait states or interrupt-acknowledge pins. Debugger bus reads and reset-vector reads are not traced.
 
@@ -281,7 +282,8 @@ the macOS host (GPGX `51348f6`, retrobrews `md-games` with 62 ROMs and
 `sms-games` with 65). The test set of user-supplied ROMs holds 2,293 Mega
 Drive, 531 Game Gear, 262 Master System and 68 SG-1000 ROMs (see
 DIAGNOSTICS.md). Its first 10,000-frame sweep has **not run yet**. The user
-runs it, and with the audio work done (M8s–M8t) it is due now:
+runs it, and with the audio work (M8s–M8t) and the 8-bit cartridge database
+(M8u) done it is due now:
 `bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset1`.
 Then record the per-folder totals here, and take the earliest divergences
 from its TSVs as the next slices. After every core change, rerun it, or
@@ -289,7 +291,7 @@ the homebrew sweep, with `BASE=<previous tag>`.
 
 Homebrew over 10,000 frames with scripted controls (`bash
 scripts/check-homebrew.sh`; the M8r baseline is tag `homebrew`, the current
-state tag `hb_snd2`):
+state tag `hb_db`):
 
 | System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM | Gain (ours − GPGX) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -299,9 +301,19 @@ state tag `hb_snd2`):
 | Master System, M8s | 65 | 7 | 14 | 43 | 26 | +0.1 dB |
 | Mega Drive, M8t | 62 | 24 | 49 | 31 | 51 | +0.1 dB |
 | Master System, M8t | 65 | 8 | 14 | 45 | 26 | +0.1 dB |
+| Mega Drive, M8u | 62 | 24 | 49 | 31 | 51 | +0.1 dB |
+| Master System, M8u | 65 | 10 | 14 | 46 | 30 | +0.1 dB |
 
 Work in this order:
 
+0. **After the test-set sweep**, starting from M8u's open items:
+   - Missile Defense 3-D: trace to `LD A,R` at frame 41 (`SMS_ZTRACE` with
+     F and SP, see DIAGNOSTICS.md) and find the instruction whose R increment
+     differs from GPGX.
+   - Rerun `scripts/check-controls.sh` on the test-set sample (`SAMPLE=160`)
+     and the homebrew sweep with `BASE=hb_db` to measure MEMPTR.
+   - The remaining database ROMs listed under M8u, cix's audio at 1374, and
+     the SMS1 zoom rule against hardware documentation.
 1. **Audio thresholds.** Recalibrate `AUDIO_DB` and `AUDIO_SHAPE` with
    `AUDIO_LOG`. The attack of a note can exceed the shape threshold on its own
    (Project MD frame 608 at 0.254), and so can a quiet passage whose energy
@@ -318,8 +330,9 @@ Work in this order:
      Mega Cheril Perils 426, Papi Commando Remix 1119, Fix-It Felix Jr.
      5313. With the old input, Shattering Jaws differed at frame 326: line 97
      (H32), x 112–159, showed the lower colour one line early.
-3. **Master System RAM from frame 1.** 2048 (grz), Derpy's Mail, Gau Dream,
-   io, Baca Chase and Gemitas differ before any input. Trace them with
+3. **Master System RAM from frame 1.** 2048 (grz), Gau Dream, io and
+   Gemitas differ before any input (Derpy's Mail and Baca Chase match since
+   M8u). Trace them with
    `SMS_ZTRACE` and the GPGX hook.
 4. Known items:
    - `cpu::m68000::base_cycles` derives per-opcode cycles for VDP status

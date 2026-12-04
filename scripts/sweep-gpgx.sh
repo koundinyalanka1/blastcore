@@ -27,6 +27,7 @@ fi
 lib=${4:-target/sweep_$tag.$DYLIB}
 if [ -z "${4:-}" ]; then
     [ -f target/release/libblastcore.$DYLIB ] || { echo "build the release core first (scripts/check-gpgx-diff.sh)"; exit 1; }
+    rm -f "$lib" # macOS kills processes that load a library rewritten in place
     cp target/release/libblastcore.$DYLIB "$lib"
 fi
 tbin=$(type -P timeout || type -P gtimeout) || { echo "Missing prerequisite: timeout" >&2; exit 2; }

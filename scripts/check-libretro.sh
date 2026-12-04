@@ -21,6 +21,7 @@ cargo +stable build --locked --offline --features libretro \
     --target "$host" --release --lib
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/libretro_smoke.c \
     -ldl -o "$out/libretro_smoke"
+rm -f "$out/blastcore_libretro.$DYLIB" # macOS kills processes that load a library rewritten in place
 cp "$CARGO_TARGET_DIR/$host/release/libblastcore.$DYLIB" "$out/blastcore_libretro.$DYLIB"
 cp packaging/blastcore_libretro.info "$out/blastcore_libretro.info"
 # Timeout makes a callback-query deadlock a failing check, not a hung build.

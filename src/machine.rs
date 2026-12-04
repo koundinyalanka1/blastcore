@@ -8,7 +8,7 @@ use crate::genesis::{
     vdp::MAX_W,
 };
 use crate::scd::cd::Disc;
-use crate::sms::{Device, Model, Sms};
+use crate::sms::{self, Device, Model, Sms};
 use std::path::Path;
 
 /// libretro memory ids, also used by the player.
@@ -106,8 +106,12 @@ impl Machine {
                 return Some(Self::Md(Box::new(g)));
             }
         };
-        let model = setup.model.unwrap_or(model);
-        Sms::new_with(model, rom, setup.pal.unwrap_or(false), setup.japan)
+        let force = sms::Overrides {
+            model: setup.model,
+            japan: setup.japan,
+            pal: setup.pal,
+        };
+        Sms::new_with(model, rom, force)
             .ok()
             .map(|m| Self::Ms(Box::new(m)))
     }

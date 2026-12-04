@@ -22,9 +22,10 @@ const YM_DIV: u32 = 7 * 144;
 /// Master clocks per YM2612 internal clock.
 const YM_CLK: u32 = 7 * 6;
 const PSG_DIV: u32 = 15 * 16;
-const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x0e";
-/// Earlier versions: 13 without the sound clock, 12 also without the output
-/// filter.
+const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x0f";
+/// Earlier versions: 14 without the Z80 MEMPTR, 13 also without the sound
+/// clock, 12 also without the output filter.
+const STATE_MAGIC_0E: &[u8; 8] = b"SMGEN\x00\x00\x0e";
 const STATE_MAGIC_0D: &[u8; 8] = b"SMGEN\x00\x00\x0d";
 const STATE_MAGIC_0C: &[u8; 8] = b"SMGEN\x00\x00\x0c";
 
@@ -1054,12 +1055,14 @@ impl Genesis {
         }
         self.hp.save(&mut w);
         self.hw.snd.save(&mut w);
+        w.u16(self.z80.wz);
         w.buf
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> bool {
         let version = match &data[..data.len().min(8)] {
-            m if m == STATE_MAGIC => 14,
+            m if m == STATE_MAGIC => 15,
+            m if m == STATE_MAGIC_0E => 14,
             m if m == STATE_MAGIC_0D => 13,
             m if m == STATE_MAGIC_0C => 12,
             _ => return false,
@@ -1115,6 +1118,7 @@ impl Genesis {
                 return false;
             }
         }
+        z80.wz = if version >= 15 { r.u16() } else { 0 };
         if r.bad || !r.at_end() || page > 7 {
             return false;
         }
