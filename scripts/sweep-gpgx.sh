@@ -1,18 +1,99 @@
 #!/usr/bin/env bash
 # Differential sweep against a locally built Genesis Plus GX libretro core.
-# usage: scripts/sweep-gpgx.sh '<rom glob>' <frames> <tag> [our-core-library]
-# Writes target/sweep_<tag>.txt (one line per ROM) and prints totals.
-# Optional: needs the local GPGX core ($GPGX_CORE, see scripts/env.sh) and
-# target/core_diff (built by scripts/check-gpgx-diff.sh); never used by the baseline.
+# usage: scripts/sweep-gpgx.sh <rom folder | 'glob'> <frames> <tag> [our-core-library]
+# A folder is searched recursively for .bin .md .gen .smd .sms .gg .sg .sc
+# files. Every ROM runs in tests/core_diff.c with the scripted controls (see
+# docs/DIAGNOSTICS.md), which compares video, audio and work RAM on every frame.
+# Results go to target/sweep_<tag>.tsv, one tab-separated line per ROM:
+#   rom frames video video_first audio audio_first ram ram_first gain_db
+# (TIMEOUT or CRASH in the second column when core_diff failed). Totals per
+# folder are printed.
+# Environment: JOBS (parallel runs, default: CPU count), TIMEOUT (seconds per
+# ROM, default 1800), BASE=<tag> also lists the ROMs that diverge earlier than
+# in target/sweep_<tag>.tsv, LAST=1 keeps each ROM's last frame as PPMs under
+# target/sweep_<tag>/. CONTROLS, SEED, INPUT and AUDIO_* pass through to core_diff.
+# Optional: needs the local GPGX core ($GPGX_CORE, see scripts/env.sh) and a
+# release build of the core; never used by the baseline.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
-glob=$1 frames=$2 tag=$3
+src=${1%/} frames=$2 tag=$3
 ref=$GPGX_CORE
-[ -f "$ref" ] && [ -x target/core_diff ] || { echo "skip: no local GPGX core or core_diff"; exit 0; }
+[ -f "$ref" ] || { echo "skip: no local GPGX core ($ref)"; exit 0; }
+if [ ! -x target/core_diff ] || [ tests/core_diff.c -nt target/core_diff ]; then
+    cc -std=gnu11 -O2 -Wall -Wextra -o target/core_diff tests/core_diff.c -ldl -lm
+fi
 lib=${4:-target/sweep_$tag.$DYLIB}
-[ -n "${4:-}" ] || cp target/release/libblastcore.$DYLIB "$lib"
-export INPUT="${INPUT:-300-305:3;500-505:3;700-705:8;900-905:3;1100-1105:8;1200-1260:7}"
-# shellcheck disable=SC2086
-ls $glob | xargs -P 8 -I{} sh -c "timeout 300 target/core_diff $lib $ref {} $frames 2>/dev/null | tail -1 || echo '{}: CRASH'" > "target/sweep_$tag.txt"
-awk '{n++; d+=$4; r+=$7; if ($4 == 0) z++} END {print n" roms, diff frames "d", diff ram "r", identical "z}' "target/sweep_$tag.txt"
+if [ -z "${4:-}" ]; then
+    [ -f target/release/libblastcore.$DYLIB ] || { echo "build the release core first (scripts/check-gpgx-diff.sh)"; exit 1; }
+    cp target/release/libblastcore.$DYLIB "$lib"
+fi
+tbin=$(type -P timeout || type -P gtimeout) || { echo "Missing prerequisite: timeout" >&2; exit 2; }
+out=target/sweep_$tag.tsv list=target/sweep_$tag.list
+if [ -d "$src" ]; then
+    find "$src" -type f \( -iname '*.bin' -o -iname '*.md' -o -iname '*.gen' -o -iname '*.smd' \
+        -o -iname '*.sms' -o -iname '*.gg' -o -iname '*.sg' -o -iname '*.sc' \) -print0
+else
+    # shellcheck disable=SC2086
+    for f in $src; do if [ -f "$f" ]; then printf '%s\0' "$f"; fi; done
+fi | sort -z > "$list"
+export SWEEP_LIB=$lib SWEEP_REF=$ref SWEEP_FRAMES=$frames SWEEP_TIMEOUT=${TIMEOUT:-1800} \
+    SWEEP_TBIN=$tbin SWEEP_LAST=${LAST:-} SWEEP_DIR=target/sweep_$tag
+[ -z "${LAST:-}" ] || mkdir -p "$SWEEP_DIR"
+: > "$out"
+xargs -0 -n 1 -P "${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}" bash -c '
+    rom=$1
+    if [ -n "$SWEEP_LAST" ]; then
+        d=$SWEEP_DIR/$(basename "$rom"); mkdir -p "$d"
+        export DUMP=$SWEEP_FRAMES DUMP_DIR=$d
+    fi
+    line=$("$SWEEP_TBIN" "$SWEEP_TIMEOUT" target/core_diff "$SWEEP_LIB" "$SWEEP_REF" "$rom" "$SWEEP_FRAMES" 2>/dev/null) \
+        && code=0 || code=$?
+    case $code in
+    0 | 1) printf "%s\n" "$line" ;;
+    124) printf "%s\tTIMEOUT\n" "$rom" ;;
+    *) printf "%s\tCRASH\t%s\n" "$rom" "$code" ;;
+    esac
+' _ < "$list" >> "$out"
+rm -f "$list"
+
+# Totals per folder: ROMs, ROMs fully identical in video, audio and RAM (and
+# in each alone), failed runs, and the mean gain (ours minus GPGX, dB).
+awk -F'\t' -v root="$src" '
+function group(p,   d) {
+    d = p; sub(/\/[^\/]*$/, "", d)
+    if (index(d, root) == 1) d = substr(d, length(root) + 1)
+    sub(/^\//, "", d)
+    return d == "" ? "." : d
+}
+{
+    g = group($1); n[g]++
+    if ($2 !~ /^[0-9]+$/) { fail[g]++; next }
+    v = $3 == 0; a = $5 == 0; r = $7 == 0
+    vid[g] += v; aud[g] += a; ram[g] += r; all[g] += v && a && r
+    if ($9 != "-") { gain[g] += $9; gn[g]++ }
+}
+END {
+    printf "%-28s %6s %9s %7s %7s %7s %6s %8s\n", "folder", "roms", "identical", "video", "audio", "ram", "failed", "gain dB"
+    for (g in n) {
+        printf("%-28s %6d %9d %7d %7d %7d %6d %8s\n", g, n[g], all[g], vid[g], aud[g], ram[g], fail[g],
+            gn[g] ? sprintf("%.1f", gain[g] / gn[g]) : "-") | "sort"
+        N += n[g]; A += all[g]; V += vid[g]; U += aud[g]; R += ram[g]; F += fail[g]; G += gain[g]; GN += gn[g]
+    }
+    close("sort")
+    printf "%-28s %6d %9d %7d %7d %7d %6d %8s\n", "total", N, A, V, U, R, F, GN ? sprintf("%.1f", G / GN) : "-"
+}' "$out"
+echo "results: $out (identical = every frame matched; video, audio, ram = ROMs matching in that alone)"
+
+if [ -n "${BASE:-}" ] && [ -f "target/sweep_$BASE.tsv" ]; then
+    echo "Earlier divergences than in $BASE (rom, kind, frame before -> now; 0 = never):"
+    awk -F'\t' 'NR == FNR { base[$1] = $0; next }
+    ($1 in base) {
+        split(base[$1], b, "\t")
+        if (b[2] ~ /^[0-9]+$/ && $2 !~ /^[0-9]+$/) { print $1 "\t" $2; next }
+        if (b[2] !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) next
+        for (k = 4; k <= 8; k += 2)
+            if ($k > 0 && (b[k] == 0 || $k < b[k]))
+                print $1 "\t" (k == 4 ? "video" : k == 6 ? "audio" : "ram") "\t" b[k] " -> " $k
+    }' "target/sweep_$BASE.tsv" "$out"
+fi

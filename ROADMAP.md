@@ -230,6 +230,7 @@ RetroPal stops pushing the ones it sets.
 | M14d · Cheats | `src/cheats.rs`: GPGX's seven code formats, decoded exactly as GPGX decodes them; ROM patches in place (Mega Drive) or per read with a compare byte (Master System); RAM writes before every frame. | `cargo test --offline --features libretro --lib cheat`; `bash scripts/check-gpgx-cheats.sh` |
 | M14e · Frameskip and LCD filter | Frameskip through the audio buffer status callback, the minimum audio latency, `GET_AUDIO_VIDEO_ENABLE`, and GPGX's LCD ghosting. | `cargo test --offline --features libretro --lib -- frameskip lcd_ghosting` |
 | M8q · Homebrew rendering parity | `tests/core_diff.c` now compares 4-bit colour levels. MegaMindTris and Project MD differed only because Blastcore's Mega Drive white is `$FF` where GPGX's is `$EE`. `src/genesis/cart.rs` reads the header region field as GPGX does, so Pong RAM runs at 60 Hz. With 2-cell vertical scroll, a VSRAM write early in an active line redraws the line (Mega Cheril Perils). An active line is drawn after its 68000-memory DMA chunk (Wacky Willy, Pingouin Bleu). Details in the 2026-12-04 entry. | `cargo test --offline --lib -- header_region vsram_write_early memory_dma_chunk`; `bash scripts/sweep-gpgx.sh "local-media/roms/md/*" 600 <tag>` |
+| M8r · 10,000-frame video, audio and gameplay comparison | `tests/core_diff.c` adds audio and scripted controls to its comparison. Audio is compared as level and spectrum per 64 ms window, with the overall gain reported once as `gain_db`. The scripted controls cover the Mega Drive, Master System/SG-1000 and Game Gear: boot, menu presses, then play, with Pause/Start every 1,800 frames. Its output is one tab-separated line with the first differing frame of each kind. `scripts/sweep-gpgx.sh` takes folders, handles names with spaces and prints totals per folder; `BASE=<tag>` lists ROMs that diverge earlier. The new `scripts/sweep-test-set.sh` sweeps the local test set of user-supplied ROMs, and `check-homebrew.sh` now runs 10,000 frames. Over 10,000 frames on homebrew, 49 of 62 Mega Drive and 14 of 65 Master System ROMs keep identical video, and 51 and 26 identical RAM. Blastcore's mix is 11 dB quieter (Mega Drive) or 6 dB louder (Master System) than GPGX's and carries a DC offset. Details in the 2026-12-04 entry. | `bash scripts/check-homebrew.sh`; `bash scripts/sweep-test-set.sh <root> 10000 <tag>` |
 
 References: [Mega Drive oscillators and CPU divider](https://github.com/rhargreaves/mega-drive-midi-interface/wiki/Sound-chip-timings-with-PAL-vs.-NTSC); 68000 [MOVE](http://amiga.nvg.org/amiga/MC680x0_Sections/timmove.HTML), [branch](http://amiga.nvg.org/amiga/MC680x0_Sections/timspec.HTML), [system instruction](http://amiga.nvg.org/amiga/MC680x0_Sections/timmisc.HTML) and [exception timings](http://amiga.nvg.org/amiga/MC680x0_Sections/timexcept.HTML); [Motorola user's manual, §6, interrupt priority](https://www.alldatasheet.es/html-pdf/547563/FREESCALE/MC68000/48210/98/MC68000.html). Trace entries describe logical transfers, not pin-level prefetch, wait states or interrupt-acknowledge pins. Debugger bus reads and reset-vector reads are not traced.
 
@@ -239,7 +240,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | --- | --- | --- |
 | Complete | M0–M2 | 68000 core: 260,664/261,894 SingleStepTests cases (`SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored`). Remaining gaps: STOP, address-error frames, trace exceptions. |
 | Complete | M3–M6 | Genesis VDP, Z80, PSG, YM2612, controllers, cartridge mappers/SRAM. |
-| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). |
+| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). Video, audio and RAM are compared over 10,000 frames of scripted play (M8r). |
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
@@ -254,41 +255,79 @@ work. Continue the RetroPal integration and qualification from the handoff. The
 accuracy slice below is the second track: take it up when M14 is blocked on
 media or on RetroPal.
 
+**Accuracy plan (user decision, 2026-12-04): match GPGX first, then the
+hardware.**
+
+1. *GPGX parity.* Blastcore should behave like GPGX `51348f6` (RetroPal's pin)
+   in video, audio and gameplay (work RAM) over 10,000 frames of scripted play
+   on the whole local test set ([docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#local-test-set-user-supplied-roms)).
+   Fix the earliest divergences first. GPGX remains a behavioural reference,
+   not a source of code.
+2. *Beyond GPGX.* Once a system is at parity, Blastcore may deviate from GPGX
+   only where the real console is shown to behave differently. The evidence
+   must be a hardware test ROM result, a documented hardware measurement or a
+   recording from a console. Each deliberate difference gets a unit test and
+   a row in a "Deliberate differences from GPGX" table in
+   `docs/DIAGNOSTICS.md`, created with the first one, so sweeps can tell it
+   from a regression. Decide with the user, case by case, whether RetroPal
+   users need an option to keep GPGX's behaviour. Known candidates: the 68000
+   trace bit (Scorpion Illuminati), 68000 address-error frames, and GPGX's
+   ROM-database overrides.
+
 **Continuation point (next accuracy slice).** The local media are set up on
 the macOS host (GPGX `51348f6`, retrobrews `md-games` with 62 ROMs and
-`sms-games` with 65; see the 2026-12-04 local media entry). Before changing the
-core, run `bash scripts/check-gpgx-diff.sh`, then
-`cp target/libretro-check/core_diff target/core_diff` and both 600-frame sweeps
-with a new tag. Compare the totals with the figures below.
+`sms-games` with 65). The test set of user-supplied ROMs holds 2,293 Mega
+Drive, 531 Game Gear, 262 Master System and 68 SG-1000 ROMs (see
+DIAGNOSTICS.md). Its first 10,000-frame sweep has **not run yet**: the user
+has not yet approved it. Start with it:
+`bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset1`,
+then record the per-folder totals here. After every core change, rerun it, or
+the homebrew sweep, with `BASE=<previous tag>`.
 
-Measured with
-`bash scripts/sweep-gpgx.sh '<roms>' 600 <tag>` (scripted input, see
-[docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)) against the local GPGX build, with
-`core_diff` comparing 4-bit colour levels (M8q): the Mega Drive differs on 596
-frames and 955 RAM snapshots across 62 homebrew ROMs, 60 identical. All its RAM
-differences come from Scorpion Illuminati and Genesis Poker, both expected (see
-M8n). The Master System differs on 1,469 frames and 7,903 RAM snapshots across
-65, 54 identical (M9e). Gemitas is the largest remaining Master System drift;
-trace it with `SMS_ZTRACE` and the GPGX hook. Work in this order:
+Homebrew baseline over 10,000 frames (`bash scripts/check-homebrew.sh`, tag
+`homebrew`, scripted controls):
 
-1. Remaining Mega Drive differences. In the 600-frame sweep only Shattering
-   Jaws differs, on frame 326: line 97 (H32), x 112–159, shows the lower
-   colour one line early. It is probably a sprite or table change in the middle
-   of the frame. `bash scripts/check-homebrew.sh` (1,500 frames) adds Mega Flappy
-   Sis (RAM from frame 700, the first A press), T-Gun II (pixels from frame 906)
-   and Mega Cheril Perils (pixels from frame 1100). Dump the first differing
-   frame (`DUMP=n DUMP_DIR=...`) and compare rows. Compare VDP state at that
-   frame through GPGX's exported `reg`, `cram` and `vram` (`vram` is
-   byte-swapped on little-endian hosts) and Blastcore's `genesis::vdp::Vdp`
-   fields.
-2. `cpu::m68000::base_cycles` derives per-opcode cycles for VDP status timing by
-   running each opcode on a synthetic bus. It differs from GPGX's base table only
-   for data-dependent opcodes (Bcc, DBcc, shifts, MULx/DIVx, line A/F), none of
-   which read the status port in the traced games; validate it if a trace points there.
-3. Master System drift: Gemitas first, then the other ROMs whose RAM still
-   differs in `target/sweep_<tag>.txt`.
-4. Scorpion Illuminati uses the 68000 trace bit, which the GPGX reference does not
-   emulate; treat its diff as expected unless trace exceptions are added.
+| System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM | Gain (ours − GPGX) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mega Drive | 62 | 0 | 49 | 0 | 51 | −11.3 dB |
+| Master System | 65 | 3 | 14 | 18 | 26 | +5.9 dB |
+
+Work in this order:
+
+1. **Audio mix (every game).** Blastcore's Mega Drive output is about 11 dB
+   quieter than GPGX's. In Sonic the Hedgehog it peaks at 9,748 against 25,174,
+   and the FM/PSG balance differs by a few dB between passages. The Master
+   System and Game Gear are about 6 dB louder. The Mega Drive smoke ROM's
+   PSG tone alone is 6.2 dB quieter, so the FM and the PSG are off by
+   different amounts. Blastcore's PSG output is
+   unipolar and unfiltered: Sonic has a DC offset of +336 and Alex Kidd +2,640,
+   and every volume change shifts the level. GPGX's output is high-passed, as
+   the consoles' AC-coupled outputs are. Measure GPGX's level for each chip
+   with authored ROMs (an FM tone, then each PSG channel at each volume) rather
+   than reading its code. Then match the mix and add a DC blocker, and
+   recalibrate `AUDIO_DB` and `AUDIO_SHAPE` with `AUDIO_LOG`.
+2. **Input-driven divergences**, found by the new controls:
+   - Columns (Game Gear) RAM from frame 622, after the menu press at 600.
+   - Alex Kidd in Miracle World: video at frame 2401, the first Pause.
+   - Mega Drive homebrew whose RAM diverges after input: Mega Flappy Sis 660,
+     Rad Rhino 858, Pingouin Bleu 1181, Dragon's Castle 1294, Bombon Basic
+     City 2704, Vilq Adventure 4861, Return to Genesis 5415.
+   - Video-only differences: Shattering Jaws 266 (one frame), T-Gun II 366,
+     Mega Cheril Perils 426, Papi Commando Remix 1119, Fix-It Felix Jr.
+     5313. With the old input, Shattering Jaws differed at frame 326: line 97
+     (H32), x 112–159, showed the lower colour one line early.
+3. **Master System RAM from frame 1.** 2048 (grz), Derpy's Mail, Gau Dream,
+   io, Baca Chase and Gemitas differ before any input. Trace them with
+   `SMS_ZTRACE` and the GPGX hook.
+4. Known items:
+   - `cpu::m68000::base_cycles` derives per-opcode cycles for VDP status
+     timing by running each opcode on a synthetic bus. It differs from
+     GPGX's base table only for data-dependent opcodes (Bcc, DBcc, shifts,
+     MULx/DIVx, line A/F); none of these read the status port in the traced
+     games. Validate it if a trace points there.
+   - Genesis Poker's RAM difference is expected (M8n).
+   - Scorpion Illuminati uses the 68000 trace bit, which GPGX does not
+     emulate; it is a phase 2 candidate.
 
 Rebuild the Android library and APK after any C ABI change (see AGENTS.md checks).
 
@@ -296,6 +335,21 @@ Rebuild the Android library and APK after any C ABI change (see AGENTS.md checks
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-04 · Local test set and 10,000-frame comparison
+
+Scope: the local test set of user-supplied commercial ROMs and the comparison
+tooling (M8r); the core is unchanged. Host: macOS on Apple silicon. No C ABI,
+build, export, core option or save-state format changed.
+
+| Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| Test set in `~/Downloads/retropal_test_roms`, built from the user's GoodGen, GoodGG, Cylum (Master System) and SG-1000 sets: Mega Drive 1,956 + 221 translations + 23 hacks + 93 public-domain; Game Gear 437 + 51 + 11 + 32; Master System 262; SG-1000 68; 32X 47 kept apart. Bad, overdumped, trainer, hacked and fixed dumps, cracked dumps that are not verified, and identical contents were left out. One inner zip of the Mega Drive set (Cliffhanger, Russian) was corrupt. | Extraction checked each member's CRC-32; files were created, never overwritten | Every game the M14 handoff requested is present, except the Japanese Phantasy Star and Ys for the Master System (the USA versions are present). Nothing was downloaded. |
+| `tests/core_diff.c`: audio comparison. Each core's last 64 ms per channel is high-passed at 20 Hz and measured as a level and a spectrum. The spectrum is the share of energy in 42 triangular bands from 50 Hz to 16 kHz. The median gain is reported once and removed before each frame is judged. Thresholds: 3 dB, 25% of the energy, floor −60 dBFS. Also: `WAV_DIR`, `AUDIO_LOG` and the DC offsets. | WAV dumps and long-window spectra of Sonic the Hedgehog, Alex Kidd and Columns | The streams align within 2 ms. Without the high-pass, Blastcore's DC wander made up 26% of Alex Kidd's energy, below 10 Hz. With it, the median spectrum distance is 5% for Alex Kidd and 16% for Sonic; Sonic's FM/PSG balance differs. The thresholds are provisional until the mix matches. |
+| `tests/core_diff.c`: scripted controls for the Mega Drive, Master System/SG-1000 and Game Gear. The script is a pure function of the frame number (`SEED` varies it), and `INPUT` still overrides it. The output is a tab-separated line with the first differing frame of each kind. | The old and new `core_diff` with the old 600-frame `INPUT` on six homebrew ROMs | Video and RAM counts are identical between the tools. The Master System RAM differences from frame 1 predate this change. The old sweep's "identical" counted video only. |
+| `scripts/sweep-gpgx.sh`: folders (recursive) or globs, names with spaces, TSV output, totals per folder, `BASE`, `JOBS`, `TIMEOUT`, `LAST`. New `scripts/sweep-test-set.sh`. `check-homebrew.sh` uses the sweep at 10,000 frames. | `bash scripts/check-homebrew.sh` | 127 ROMs in 2 min 58 s on 12 cores, no failure. Results are in the table at the continuation point. Mega Drive 10,000 frames take about 17 s per ROM and Master System about 7 s. The montage needs Pillow, which this host's `/usr/bin/python3` lacks. |
+| Baseline and smoke ROMs | `bash scripts/check.sh`; `bash scripts/check-gpgx-diff.sh`; `core_diff` on the Master System, Game Gear and SG-1000 smoke ROMs (300 frames, copied with their extensions) | The baseline passed: default 92 library + 1 CLI tests (2 ignored), all features 129 + 1 (3 ignored), 16 libretro tests, the C smoke test, five rcheevos maps and the RA client. Every smoke ROM matches GPGX in video, audio and RAM, except SG-1000 frame 2 (known). Gain: Mega Drive −6.2 dB (a PSG tone only), Master System family +5.9 dB. |
+| Test-set sweep | `bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset1` | **Not run**: waiting for the user's go-ahead. Also not run: `check-mobile.sh`, `check-flutter.sh` and `check-retroarch.sh` (no core, build or ABI change). |
 
 ### 2026-12-04 · Local media on macOS and homebrew rendering parity
 

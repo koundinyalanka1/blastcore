@@ -18,47 +18,165 @@ the examples below use `.so`.
 - Harness: `bash scripts/check-gpgx-diff.sh [rom frames]...` builds the release
   core and `target/libretro-check/core_diff` (`tests/core_diff.c`), then runs it.
 
-## Frame and RAM comparison (`tests/core_diff.c`)
+## Video, audio and gameplay comparison (`tests/core_diff.c`)
 
-`core_diff <ours.so> <gpgx.so> <rom> <frames>` runs both cores in lockstep and
-reports per ROM: frames whose video differs and frames whose work RAM differs.
-Per-frame details (the first differing pixel or RAM byte) go to stderr.
+`core_diff <ours.so> <gpgx.so> <rom> <frames>` runs both cores in lockstep with
+the same controller input. After every frame it compares three things:
 
-Pixels are compared as 4-bit intensity levels per channel, the precision of
-every VDP colour. GPGX repeats a 4-bit level in each output channel, so its
-Mega Drive white is level 14 (about `$EE`). Blastcore spreads the Mega Drive's
-15 levels over 0–255, so its white is `$FF`. The tool converts both cores back
-to levels: Blastcore's output by the ROM extension (`.sms`, `.gg`, `.sg` and
-`.sc` use the Master System VDP). Shadow and highlight levels are therefore
-compared exactly. Dumps write each level times 17.
+- **Video:** every pixel, as described below.
+- **Audio:** each core's sound over the last 64 ms.
+- **Gameplay:** the work RAM that each core exposes. This is 64 KiB on the
+  Mega Drive and 8 KiB on the Master System family; RetroAchievements reads
+  the same memory.
+
+It prints one tab-separated line on stdout:
+
+```text
+rom  frames  video  video_first  audio  audio_first  ram  ram_first  gain_db
+```
+
+`video`, `audio` and `ram` count the frames that differ in each.
+`*_first` is the first frame that differs, or 0 if none does. `gain_db` is
+the overall volume difference (see below). Details of the first five
+differences of each kind, the DC offsets and a readable summary go to stderr.
+The exit status is 1 when anything differs.
+
+**Video.** Pixels are compared as 4-bit intensity levels per channel, the
+precision of every VDP colour. GPGX repeats a 4-bit level in each output
+channel, so its Mega Drive white is level 14 (about `$EE`). Blastcore spreads
+the Mega Drive's 15 levels over 0–255, so its white is `$FF`. The tool
+converts both cores back to levels; it decides how to read Blastcore's output
+from the ROM extension (`.sms`, `.gg`, `.sg` and `.sc` use the Master System
+VDP). Shadow and highlight levels are therefore compared exactly. Dumps write
+each level times 17.
+
+**Audio.** GPGX always outputs 44,100 Hz. Blastcore outputs at each system's
+native rate: 53,267 Hz on the Mega Drive and 44,744 Hz on the Master System.
+Samples therefore cannot be compared one by one. Instead, after every frame
+the tool measures the last 64 ms of each stereo channel in both cores:
+
+1. Both streams go through a 20 Hz high-pass filter, because real consoles
+   are AC-coupled. The mean DC offset of each core is printed on stderr
+   instead.
+2. It measures the level in dBFS.
+3. It measures the spectrum, as the share of energy in overlapping
+   triangular bands from 50 Hz to 16 kHz. The bands are 40 Hz apart up to
+   about 330 Hz, then a sixth of an octave (about two semitones) apart.
+
+A constant volume difference is reported once, as `gain_db`: the median level
+difference (ours minus GPGX) over frames where both cores are audible. Our
+levels are corrected by that gain before frames are judged. A frame then
+differs when, in either channel:
+
+- one core is audible (above `AUDIO_FLOOR`, -60 dBFS) and the levels differ
+  by more than `AUDIO_DB` (3 dB), or
+- both are audible and more than `AUDIO_SHAPE` (25%) of the energy sits in
+  different bands (total variation distance).
+
+This catches wrong notes, missing channels or samples, wrong envelopes,
+balance errors between chips and timing errors. It ignores resampling,
+filtering above 16 kHz and a constant volume difference. The thresholds are
+provisional: they were set on Sonic the Hedgehog, Alex Kidd in Miracle World
+and Columns while the mixer still differed (see the 2026-12-04 log entry).
+Recalibrate them with `AUDIO_LOG` once the mixer matches.
+
+**Controls.** Port 1 is a pad driven by a script that depends only on the
+frame number, so both cores always see the same input. RetroPad buttons map
+the same way in both cores:
+
+| System | RetroPad Y / B / A | L / X / R | Start |
+| --- | --- | --- | --- |
+| Mega Drive | A / B / C | X / Y / Z (6-button) | Start |
+| Master System, SG-1000 | – / 1 / 2 | – | console Pause (NMI) |
+| Game Gear | – / 1 / 2 | – | Start |
+
+| Frames | Phase | Input |
+| --- | --- | --- |
+| 1–239 | boot | none: logos, intros and attract mode run |
+| 240–2399 | menus | a 6-frame press every 60 frames, cycling through the buttons that start a game or confirm a menu entry: Mega Drive Start, Start, C, Start, B, A; Master System and SG-1000 1, 1, 2, 1, 2, 1; Game Gear Start, Start, 1, Start, 2, 1 |
+| 2400 on | play | 48-frame segments, each holding a random direction (mostly right) while button 1/B or 2/C pulses at a random rate, with the third button (Mega Drive A, else button 1) at times. On the Mega Drive, X/Y/Z are pressed in about one segment in eight. Every 1,800 frames, Start or Pause is pressed twice, 60 frames apart: in play this pauses and resumes; on a title or game-over screen it starts a new game. |
 
 Environment:
 
 | Variable | Meaning |
 | --- | --- |
-| `INPUT="first-last:id;..."` | Holds RetroPad button `id` on port 0 for frames `first..last`. |
+| `CONTROLS=auto\|md\|sms\|gg\|off` | Controller script. The default, `auto`, picks it from the ROM extension. |
+| `SEED=n` | Varies the play phase (default 1). |
+| `INPUT="first-last:id;..."` | Replaces the script: holds RetroPad button `id` (0 B, 1 Y, 2 Select, 3 Start, 4–7 Up/Down/Left/Right, 8 A, 9 X, 10 L, 11 R) for frames `first..last`. The earlier 600-frame sweeps used `300-305:3;500-505:3;700-705:8;900-905:3;1100-1105:8;1200-1260:7`. |
 | `DUMP="n,n,..."`, `DUMP_DIR=dir` | Writes `dir/ours_n.ppm` and `dir/ref_n.ppm` for those frames. |
+| `WAV_DIR=dir` | Writes `dir/ours.wav` and `dir/ref.wav`, each at its core's own rate. |
+| `AUDIO_LOG=file` | Writes `frame channel our_level ref_level shape` for every frame, with our level corrected by the gain. Use it to calibrate the thresholds. |
+| `AUDIO_FLOOR`, `AUDIO_DB`, `AUDIO_SHAPE` | Audio thresholds (defaults -60, 3, 0.25). |
 
 ## Sweeps (`scripts/sweep-gpgx.sh`)
 
 ```sh
-cp target/libretro-check/core_diff target/core_diff
-bash scripts/sweep-gpgx.sh "local-media/roms/sms/*" 600 mytag
-bash scripts/sweep-gpgx.sh "local-media/roms/md/*" 600 mytag
+bash scripts/check-gpgx-diff.sh           # builds the release core and core_diff
+bash scripts/sweep-gpgx.sh local-media/roms/md 10000 mytag
+BASE=mytag bash scripts/sweep-gpgx.sh local-media/roms/md 10000 newtag
 ```
 
-Runs `core_diff` on every ROM (8 in parallel) with the roadmap's scripted input,
-writes one line per ROM to `target/sweep_<tag>.txt` and prints totals
-(`roms, diff frames, diff ram, identical`). Compare two tags per ROM to find
-regressions:
+The first argument is a folder, which is searched recursively for `.bin`,
+`.md`, `.gen`, `.smd`, `.sms`, `.gg`, `.sg` and `.sc` files, or a quoted glob.
+File names may contain spaces. The script copies the release core to
+`target/sweep_<tag>.dylib` (or `.so`), so a rebuild cannot change a running
+sweep. It also rebuilds `target/core_diff` when the source is newer. It then
+runs every ROM on all CPUs and writes `core_diff`'s line per ROM to
+`target/sweep_<tag>.tsv`. The second column holds `TIMEOUT` or `CRASH` when a
+run failed. Finally, it prints totals per folder: the number of ROMs that
+match on every frame in video, audio and RAM together, and in each alone, the
+failed runs and the mean gain.
+
+| Variable | Meaning |
+| --- | --- |
+| `BASE=<tag>` | Also lists the ROMs that now diverge earlier than in `target/sweep_<tag>.tsv`, for each of video, audio and RAM, and new failures. Use it after every core change. |
+| `JOBS=n` | Parallel runs (default: the CPU count). |
+| `TIMEOUT=s` | Seconds per ROM (default 1800). |
+| `LAST=1` | Keeps each ROM's last frame as PPMs under `target/sweep_<tag>/`. |
+| `CONTROLS`, `SEED`, `INPUT`, `AUDIO_*` | Passed to `core_diff`. |
+
+At 10,000 frames (2 min 47 s of play), a Mega Drive game takes about 17 s and
+a Master System game about 7 s on an Apple M-series CPU. The 127 homebrew
+ROMs take 3 minutes on 12 cores. The first differing frame is the most useful
+number: after a divergence, the counts mostly measure how long the game kept
+running apart.
+
+`bash scripts/check-homebrew.sh` runs this sweep over `local-media/roms`
+(10,000 frames, tag `homebrew`). It also writes each ROM's last frame and a
+side-by-side montage to `target/sweep_homebrew/montage.png` (needs Pillow).
+
+## Local test set (user-supplied ROMs)
+
+Commercial games cannot be redistributed, so the test set lives outside the
+repository: on the development host it is `~/Downloads/retropal_test_roms`.
+It was built on 2026-12-04 from the user's own GoodTools and No-Intro sets.
+Dumps tagged bad `[b]`, overdump `[o]`, trainer `[t]` or hacked `[h…]` were
+left out. So were Mega Drive fixed dumps `[f]` and cracked dumps `[c]` that
+are not also verified `[!]`, and ROMs with identical contents; the verified
+dump was kept first.
+
+| Folder | ROMs | Source and notes |
+| --- | --- | --- |
+| `md/` | 1,956 | GoodGen. Verified, alternate, pirate, bad-checksum, region-changed and untagged dumps, as `.bin` (one `.smd`). |
+| `md/Translations/` | 221 | Fan translations `[T…]` and the set's Russian folder. |
+| `md/Hacks/`, `md/Homebrew/` | 23, 93 | ROMs named as hacks, and public-domain `(PD)` software. |
+| `sms/` | 262 | Cylum's Master System collection (02-16-2021), with its own `Hacks/`, `Homebrew & Unlicensed/`, `Translations/` and `Unreleased/` folders. |
+| `gg/` | 437 | GoodGG. The 20 `[S]` cartridges run in Master System mode and are named `.sms`. |
+| `gg/Translations/`, `gg/Hacks/`, `gg/Homebrew/` | 51, 11, 32 | As for the Mega Drive. |
+| `sg/` | 68 | SG-1000 collection. |
+| `32x/` | 47 | 32X games (by header or by 32X boot code), kept apart: neither core emulates the 32X. |
+
+Sweep the whole set (everything except `32x/`) at 10,000 frames:
 
 ```sh
-join <(awk '{print $1,$4,$7}' target/sweep_a.txt | sort) \
-     <(awk '{print $1,$4,$7}' target/sweep_b.txt | sort) | awk '$4>$2 || $5>$3'
+bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 <tag>
+BASE=<old tag> bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 <new tag>
 ```
 
-`bash scripts/check-homebrew.sh` is the longer 1,500-frame run that also writes
-a side-by-side montage to `target/homebrew/montage.png`.
+This builds the release core and writes `target/sweep_<tag>_{md,sms,gg,sg}.tsv`.
+A full pass should take one to two hours on 12 cores; it is mostly Mega
+Drive. Never commit ROMs, results that embed ROM data, or frame dumps of
+commercial games.
 
 ## Cheat decoding (`scripts/check-gpgx-cheats.sh`)
 
@@ -108,8 +226,12 @@ surrounding instructions from both traces.
 
 ## Typical workflow
 
-1. Sweep, then pick the ROM whose first differing RAM frame is earliest.
-2. Dump that frame (`DUMP`) or trace it (`SMS_ZTRACE` plus the GPGX hook).
-3. Fix the first divergence, add a unit test in `src/<system>/tests.rs`, rerun
-   the sweep and the per-ROM regression `join`, then record the numbers in
-   `ROADMAP.md`.
+1. Sweep, then pick the ROM whose first differing frame is earliest, in RAM
+   first, then video, then audio. A RAM divergence soon after an input change
+   points to input or timing; a video-only difference points to the VDP; an
+   audio-only one points to the sound chips or the mixer.
+2. Dump that frame (`DUMP`), write the audio (`WAV_DIR`), or trace it
+   (`SMS_ZTRACE` plus the GPGX hook).
+3. Fix the first divergence and add a unit test in `src/<system>/tests.rs`.
+   Rerun the sweep with `BASE=<previous tag>` to catch regressions, then
+   record the numbers in `ROADMAP.md`.

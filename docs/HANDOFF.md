@@ -17,7 +17,7 @@ Blastcore’s `retropal-integration` branch also carries the CI fixes. The local
 
 RetroPal built a debug APK with all three Android ABIs and verified both iOS framework packages. The Flutter, Python, CTest and iPhone simulator loader/contract checks passed. The next qualification step is to test battery saves, FM audio, NTSC video, cheats and frame pacing with the user's cartridges. EEPROM, SVP and lock-on are tracked separately in M14h and M14i. Physical devices and publisher sign-off remain release gates.
 
-Requested ROMs belong in `~/Downloads/retropal_test_roms`. The Sega titles below were unavailable for this run.
+Requested ROMs belong in `~/Downloads/retropal_test_roms`. Since 2026-12-04 that test set holds every Sega title requested below, except the Japanese Phantasy Star and Ys for the Master System (their USA versions are present). Its layout and the 10,000-frame sweep are in `docs/DIAGNOSTICS.md` ("Local test set").
 
   - Mega Drive: Sonic 1, Sonic 2, Phantasy Star IV, Wonder Boy in Monster World, SF2' Special Champion Edition, Virtua Racing, Super SF2, Sonic & Knuckles plus Sonic 3, Micro Machines 2.
   - Master System: Sonic, Phantasy Star (J), Ys (J), Micro Machines.

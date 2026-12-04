@@ -11,7 +11,7 @@ if [[ ! -f $ref ]]; then
 fi
 cargo +stable build --locked --offline --features libretro --release --lib
 mkdir -p target/libretro-check
-cc -std=gnu11 -O2 -Wall -Wextra -o target/libretro-check/core_diff tests/core_diff.c -ldl
+cc -std=gnu11 -O2 -Wall -Wextra -o target/libretro-check/core_diff tests/core_diff.c -ldl -lm
 if [[ $# -eq 0 ]]; then set -- tests/roms/genesis_smoke.bin 300; fi
 status=0
 while [[ $# -ge 2 ]]; do
