@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Optional Flutter plugin check: builds host (Linux or macOS) copies of the
+# player and RetroAchievements glue, then runs `flutter analyze` and the
+# plugin's Dart tests (player over FFI, RA against a local mock HTTP server).
+# App builds happen in the host app that integrates the plugin (RetroPal).
+# --android builds the Rust library for every ABI into jniLibs, links the JNI
+#   glue for arm64 as the plugin's CMakeLists does, and checks that it exports
+#   every Kotlin `external fun` (needs the Android NDK and Rust Android targets).
+# --ios (macOS only) builds ios/Frameworks/Blastcore.xcframework (needs Xcode
+#   and the Rust iOS targets).
+set -euo pipefail
+. scripts/env.sh
+flutter=${FLUTTER:-$(command -v flutter || echo "$HOME/flutter/bin/flutter")}
+if [[ ! -x $flutter ]]; then
+    echo "SKIP: flutter not found"
+    exit 0
+fi
+plugin="$PWD/flutter/blastcore"
+rc=$plugin/third_party/rcheevos
+out="$PWD/target/flutter-check"
+export CARGO_TARGET_DIR="$out/build"
+cargo +stable build --locked --offline --features player --release --lib
+lib="$CARGO_TARGET_DIR/release"
+cc -std=gnu11 -O2 -w -fPIC -shared -pthread -DRC_CLIENT_SUPPORTS_HASH -I"$plugin/src" -I"$rc/include" -I"$rc/src" \
+    "$plugin/src/sega_ra.c" "$rc"/src/*/*.c -L"$lib" -lblastcore -Wl,-rpath,"$lib" -o "$lib/libsega_host.$DYLIB"
+cmp include/sega_player.h "$plugin/src/sega_player.h"
+python3 "$plugin/tool/keep_symbols.py" --check
+unset CARGO_TARGET_DIR
+cd "$plugin"
+"$flutter" pub get >/dev/null
+"$flutter" analyze --no-fatal-infos
+BLASTCORE_LIB_DIR="$lib" "$flutter" test
+
+android_check() {
+    bash tool/build_android.sh
+    local ndk bin host_so=$out/android/libsega_host.so
+    ndk=${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME:-$HOME/android-sdk}"/ndk/* | sort -V | tail -1)}
+    bin=$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)
+    mkdir -p "$out/android"
+    "$bin/aarch64-linux-android26-clang" -std=c11 -O2 -w -fPIC -shared -DRC_CLIENT_SUPPORTS_HASH \
+        -Isrc -I"$rc/include" -I"$rc/src" src/sega_ra.c src/sega_android.c "$rc"/src/*/*.c \
+        -Landroid/src/main/jniLibs/arm64-v8a -lblastcore -landroid -llog -laaudio \
+        -Wl,-z,max-page-size=16384 -o "$host_so"
+    local prefix=Java_com_yourmateapps_sega_blastcore_BlastcorePlugin_
+    diff <(grep -rho 'external fun [A-Za-z0-9_]*' android/src/main/kotlin | awk '{print $3}' | sort) \
+        <("$bin/llvm-nm" -D --defined-only "$host_so" | awk '{print $3}' | sed -n "s/^$prefix//p" | sort)
+    echo "PASS: Android libraries built; the JNI glue exports every Kotlin external fun"
+}
+
+for arg in "$@"; do
+    case $arg in
+        --android) android_check ;;
+        --ios) bash tool/build_ios.sh ;;
+        *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+done

@@ -1,0 +1,25 @@
+name: baseline
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: timeout(1) on macOS
+        if: runner.os == 'macOS'
+        run: command -v timeout || command -v gtimeout || brew install coreutils
+      - name: rcheevos sources for the offline RetroAchievements check
+        run: bash scripts/setup-local-media.sh rcheevos lrcommon
+      - name: Baseline
+        run: bash scripts/check.sh

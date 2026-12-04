@@ -1,0 +1,241 @@
+use super::io::button;
+use super::*;
+
+const SMOKE: &[u8] = include_bytes!("../../tests/roms/genesis_smoke.bin");
+const PICO: &[u8] = include_bytes!("../../tests/roms/pico_smoke.bin");
+
+fn ram_word(g: &Genesis, a: usize) -> u16 {
+    (g.hw.ram[a + 1] as u16) << 8 | g.hw.ram[a] as u16
+}
+
+#[test]
+fn genesis_smoke_rom_renders_counts_vblanks_and_runs_z80() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    assert!(!g.pal());
+    for _ in 0..10 {
+        g.run_frame();
+    }
+    let vblanks = ram_word(&g, 0);
+    assert!((8..=10).contains(&vblanks), "vblanks {vblanks}");
+    assert_eq!((g.hw.vdp.width, g.hw.vdp.height), (320, 224));
+    let px = |x: usize, y: usize| g.hw.vdp.frame[y * vdp::MAX_W + x];
+    assert_eq!(px(0, 0), 0xffff_0000, "tile 1 = red");
+    assert_eq!(px(8, 0), 0xff00_ff00, "tile 2 (DMA) = green");
+    assert_eq!(px(16, 64), 0xff00_00ff, "sprite = blue");
+    assert_eq!(px(100, 100), 0xff00_0000, "background");
+    assert_eq!(g.hw.zram[0x1000], 0x5a);
+    assert_ne!(g.hw.zram[0x1001], 0, "Z80 loop is running");
+    assert!(g.audio.iter().any(|&s| s != 0), "PSG tone audible");
+    let per_frame = g.audio.len() / 2 / 10;
+    assert!(
+        (885..=895).contains(&per_frame),
+        "{per_frame} samples/frame"
+    );
+}
+
+#[test]
+fn genesis_pad_reaches_game_ram() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    g.run_frame();
+    g.hw.io.buttons[0] = button::START | button::RIGHT;
+    g.run_frame();
+    g.run_frame();
+    let th1 = g.hw.ram[0x3 ^ 1];
+    let th0 = g.hw.ram[0x2 ^ 1];
+    assert_eq!(th1 & 0x3f, 0x37, "RIGHT pressed with TH=1");
+    assert_eq!(th0 & 0x3f, 0x13, "START with TH=0");
+}
+
+#[test]
+fn genesis_state_round_trip_is_deterministic() {
+    let mut a = Genesis::new(SMOKE, None).unwrap();
+    for _ in 0..3 {
+        a.run_frame();
+    }
+    let snap = a.save_state();
+    let mut b = Genesis::new(SMOKE, None).unwrap();
+    let (ram, sram) = (b.hw.ram.as_ptr(), b.hw.cart.sram.as_ptr());
+    assert!(b.load_state(&snap));
+    assert_eq!((ram, sram), (b.hw.ram.as_ptr(), b.hw.cart.sram.as_ptr()));
+    assert!(!b.load_state(&snap[..snap.len() - 1]));
+    a.audio.clear();
+    b.audio.clear();
+    for _ in 0..3 {
+        a.run_frame();
+        b.run_frame();
+    }
+    assert_eq!(a.hw.vdp.frame, b.hw.vdp.frame);
+    assert_eq!(a.audio, b.audio);
+    assert_eq!(a.hw.ram, b.hw.ram);
+    assert_eq!(a.save_state(), b.save_state());
+}
+
+#[test]
+fn pico_registers_pen_buttons_pages_and_state() {
+    let mut g = Genesis::new(PICO, None).unwrap();
+    assert!(g.hw.pico.is_some());
+    assert!(Genesis::new(SMOKE, None).unwrap().hw.pico.is_none());
+    let byte = |g: &Genesis, a: usize| g.hw.ram[a ^ 1];
+    for _ in 0..30 {
+        g.run_frame();
+    }
+    assert!((28..=30).contains(&ram_word(&g, 0)), "{}", ram_word(&g, 0));
+    assert_eq!(byte(&g, 2), 0x40, "USA NTSC version");
+    assert_eq!(byte(&g, 3), 0xff, "no buttons");
+    assert_eq!((ram_word(&g, 4), ram_word(&g, 6)), (0x3c, 0x1fc));
+    assert_eq!((byte(&g, 8), byte(&g, 9)), (0, 0x80));
+    assert_eq!(g.hw.vdp.frame[0] & 0xffff, 0, "red backdrop");
+    assert_ne!(g.hw.vdp.frame[0], 0);
+
+    g.hw.io.buttons[0] = button::B | button::START | button::Z;
+    if let Some(p) = &mut g.hw.pico {
+        (p.pen_x, p.pen_y) = (0x100, 0x280);
+    }
+    g.run_frame();
+    g.run_frame();
+    assert_eq!(byte(&g, 3), !0x90u8, "red button and pen");
+    assert_eq!((ram_word(&g, 4), ram_word(&g, 6)), (0x100, 0x280));
+    assert_eq!(byte(&g, 8), 1, "page turns once per press");
+    let state = g.save_state();
+    g.hw.io.buttons[0] = button::X;
+    g.run_frame();
+    assert_eq!(g.hw.pico.unwrap().page, 0);
+    assert!(g.load_state(&state));
+    assert_eq!(g.hw.pico.unwrap().page, 1);
+}
+
+#[test]
+fn menacer_spot_latches_hv_counter_and_raises_level_2() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    g.hw.io.set_gun(Gun::Menacer);
+    g.hw.io.write(5, 0x80);
+    g.hw.io.gun_xy[0] = (100, 50);
+    let v = &mut g.hw.vdp;
+    (v.regs[0], v.regs[1], v.regs[11], v.regs[12]) = (0x16, 0x64, 0x08, 0x81);
+    v.hv_latch = 0;
+    g.gun_line(49);
+    assert_eq!((g.hw.vdp.hv_latch, g.hw.vdp.ipl()), (0, 0));
+    g.gun_line(50);
+    // x = 100 * 289 / 320 = 90; H40 index 90 / 2 + 64 = 109.
+    assert_eq!(g.hw.vdp.hv_latch, 0x10000 | 50 << 8 | 109);
+    assert_eq!((g.hw.vdp.hv_counter(0), g.hw.vdp.ipl()), (0x326d, 2));
+    g.hw.vdp.ack(2);
+    g.gun_line(51);
+    assert_eq!(
+        (g.hw.vdp.hv_latch & 0xffff, g.hw.vdp.ipl()),
+        (0x326d, 0),
+        "latch held"
+    );
+    g.hw.vdp.write_ctrl(0x8014, 0);
+    assert_eq!(g.hw.vdp.hv_latch, 0, "clearing R0 bit 1 releases the latch");
+    g.gun_line(50);
+    assert_eq!(g.hw.vdp.hv_latch >> 16, 2, "forced latch without R0 bit 1");
+    g.gun_line(51);
+    assert_eq!(g.hw.vdp.hv_latch, 0, "forced latch frees on other lines");
+    let s = g.save_state();
+    let mut h = Genesis::new(SMOKE, None).unwrap();
+    assert!(h.load_state(&s));
+}
+
+#[test]
+fn vdp_irq_ack_and_reset_follow_gpgx() {
+    let mut v = vdp::Vdp::new(false);
+    assert_eq!(
+        v.regs[10], 0xff,
+        "no line interrupt before the game sets R10"
+    );
+    (v.regs[0], v.regs[1]) = (0x10, 0x20);
+    (v.vint_pending, v.hint_pending) = (true, true);
+    v.ack(4);
+    assert_eq!((v.vint_pending, v.hint_pending, v.ipl()), (false, true, 4));
+    v.ack(4);
+    assert_eq!(v.ipl(), 0);
+}
+
+#[test]
+fn v_counter_wraps_per_mode() {
+    let mut v = vdp::Vdp::new(false);
+    v.hv_latch = 0;
+    v.line = 229;
+    v.regs[1] = 0x04;
+    assert_eq!(v.hv_counter(0) >> 8, 0xe5, "mode 5 counts on to $EA");
+    v.regs[1] = 0;
+    assert_eq!(v.hv_counter(0) >> 8, 0xdf, "mode 4 wraps after $DA");
+}
+
+#[test]
+fn cram_write_early_in_line_redraws_it() {
+    let mut v = vdp::Vdp::new(false);
+    v.regs[1] = 0x44;
+    v.start_line(224, true);
+    v.start_line(261, false);
+    v.start_line(5, false);
+    let row = |v: &vdp::Vdp| v.frame[5 * vdp::MAX_W];
+    let before = row(&v);
+    v.write_ctrl(0xc000, 0);
+    v.write_ctrl(0x0000, 0);
+    v.write_data(0x0e0e, 2000, true);
+    assert_eq!(row(&v), before, "late in the line the change waits");
+    v.write_ctrl(0xc000, 0);
+    v.write_ctrl(0x0000, 0);
+    v.write_data(0x00e0, 100, true);
+    assert_ne!(row(&v), before, "within HBlank GPGX redraws the line");
+}
+
+/// A display-on H40 VDP with an 8x8 sprite at x = 0 on lines 10-17.
+fn sprite_vdp() -> vdp::Vdp {
+    let mut v = vdp::Vdp::new(false);
+    v.regs[1] = 0x44;
+    v.regs[5] = 0x7c;
+    v.regs[12] = 0x81;
+    v.regs[15] = 2;
+    let words = |v: &mut vdp::Vdp, cmd: [u16; 2], data: &[u16]| {
+        v.write_ctrl(cmd[0], 0);
+        v.write_ctrl(cmd[1], 0);
+        for &d in data {
+            v.write_data(d, 0, false);
+        }
+    };
+    words(&mut v, [0x7800, 3], &[128 + 10, 0, 1, 128]);
+    words(&mut v, [0x4020, 0], &[0x1111; 16]);
+    words(&mut v, [0xc002, 0], &[0x0eee]);
+    v
+}
+
+#[test]
+fn sprite_y_comes_from_the_internal_table_copy() {
+    let mut v = sprite_vdp();
+    // Y lives in the internal copy, so a change the copy did not see is ignored.
+    v.vram[0xf801] = 0;
+    v.start_line(224, true);
+    v.start_line(261, false);
+    for l in 0..20 {
+        v.start_line(l, false);
+    }
+    let px = |l: usize| v.frame[l * vdp::MAX_W];
+    assert_eq!(px(9), px(18));
+    assert_ne!(px(10), px(9), "sprite on lines 10-17");
+    assert_eq!(px(10), px(17));
+}
+
+#[test]
+fn display_switch_redraws_within_hblank_and_blanks_after() {
+    let mut v = sprite_vdp();
+    v.start_line(224, true);
+    v.start_line(261, false);
+    for l in 0..=10 {
+        v.start_line(l, false);
+    }
+    // Off at pixel 100: the sprite at x = 0 was already drawn.
+    v.write_ctrl(0x8104, 860 + 84 * 8);
+    v.start_line(11, false);
+    // On within HBlank: the line is drawn again.
+    v.write_ctrl(0x8144, 500);
+    v.start_line(12, false);
+    // Off within HBlank: the line is blanked.
+    v.write_ctrl(0x8104, 500);
+    let px = |l: usize| v.frame[l * vdp::MAX_W];
+    assert_ne!(px(10), px(9));
+    assert_eq!(px(11), px(10));
+    assert_eq!(px(12), px(9));
+}

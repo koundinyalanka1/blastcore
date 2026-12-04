@@ -1,0 +1,29 @@
+[package]
+name = "blastcore"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Independent emulator of the Sega Mega Drive/Genesis, Sega CD, Pico, Master System, Game Gear and SG-1000"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "blastcore"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+libretro = []
+# Threaded player with a C API for app frontends (Flutter via dart:ffi).
+player = []
+# Opt-in instruction trace for differential debugging (see docs/DIAGNOSTICS.md).
+trace = []
+
+# The FFI boundary catches Rust panics; do not build this adapter with abort.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+
+[dependencies]

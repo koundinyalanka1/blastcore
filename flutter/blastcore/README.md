@@ -1,0 +1,43 @@
+# blastcore
+
+Flutter plugin (Android, Android TV, iOS) for the repository's emulator:
+Mega Drive/Genesis, Sega CD, Pico, Master System, Game Gear and SG-1000.
+
+- **Threads:** emulation, frame presentation and audio each run natively on their own thread.
+- **Video:** frames go to a Flutter `Texture`, which the GPU composites and scales. Android uses a SurfaceProducer `ANativeWindow`; iOS uses IOSurface-backed `CVPixelBuffer`s rendered by Metal. `SegaPlayer.copyFrame` is the CPU fallback.
+- **Audio:** AAudio low-latency stream (Android) or AVAudioEngine (iOS). Emulation follows the audio clock.
+- **Multiplayer:** up to 8 local players with `setPortDevice` (Team Player, EA 4-Way Play, Master Tap). `bindControllers()` gives each gamepad or TV remote its own player on the native input path.
+- **Online netplay:** rollback netplay for 2-4 devices (up to 8 players with multitaps) over UDP (`hostNetplay`/`joinNetplay`), or through your own relay server (`relayNetplay` + `receive`). Remote input is predicted and frames are re-run when it arrives; devices compare state hashes every 60 frames (`netplay.desyncs`). Hardcore RetroAchievements is switched off while connected.
+- **RetroAchievements:** official rcheevos `rc_client`. Dart performs the HTTP requests (`RetroAchievements`), and achievements are evaluated on the emulation thread every frame.
+
+```dart
+final player = SegaPlayer.open(path, systemDir: biosDir, saveDir: savesDir)!;
+player.start();
+await player.startAudio();
+await player.bindControllers();
+// In the widget tree:
+SegaView(player: player);
+
+final ra = RetroAchievements(userAgent: 'MyApp/1.0');
+final user = await ra.loginWithPassword(name, password); // store user.token
+await ra.loadGame(player, path);
+ra.events.listen(showToast);
+
+// Netplay: the host waits for the guest, then both start from the host's state.
+final port = host.hostNetplay(devices: 2, delay: 2);   // UDP 7845 by default
+guest.joinNetplay('192.168.1.20:$port');
+await guest.bindControllers(firstUser: guest.netplay.firstUser);
+```
+
+## Building native code
+
+- **Android:** Gradle runs `tool/build_android.sh` (cargo + NDK r27) when `jniLibs` is missing, then CMake builds the rcheevos glue.
+- **iOS (macOS only):** run `tool/build_ios.sh` before `pod install` to produce `ios/Frameworks/Blastcore.xcframework`.
+
+## Tests
+
+`bash scripts/check-flutter.sh` (from the repository root) builds host (Linux or macOS) copies of the native libraries and runs `flutter analyze` plus the Dart tests. The tests cover the player over FFI, multiplayer routing, and RetroAchievements against a local mock HTTP server. `--android` also builds the Rust library for every Android ABI and checks that the JNI glue exports every Kotlin `external fun`; `--ios` (macOS) builds the xcframework. App builds and on-device runs happen in the host app (RetroPal), which depends on this plugin.
+
+## License
+
+Apache License 2.0 (see `LICENSE`). The vendored rcheevos sources in `third_party/rcheevos` are MIT-licensed; see `third_party/rcheevos/LICENSE`.

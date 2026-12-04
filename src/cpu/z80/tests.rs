@@ -1,0 +1,170 @@
+use super::*;
+
+struct Ram {
+    mem: Vec<u8>,
+    out: Vec<(u16, u8)>,
+}
+
+impl Ram {
+    fn new(prog: &[u8], at: usize) -> Self {
+        let mut mem = vec![0; 0x10000];
+        mem[at..at + prog.len()].copy_from_slice(prog);
+        Self {
+            mem,
+            out: Vec::new(),
+        }
+    }
+}
+
+impl Z80Bus for Ram {
+    fn read(&mut self, a: u16) -> u8 {
+        self.mem[a as usize]
+    }
+    fn write(&mut self, a: u16, v: u8) {
+        self.mem[a as usize] = v;
+    }
+    fn input(&mut self, port: u16) -> u8 {
+        port as u8
+    }
+    fn output(&mut self, port: u16, v: u8) {
+        self.out.push((port, v));
+    }
+}
+
+fn run_until_halt(cpu: &mut Z80, bus: &mut Ram, limit: usize) -> u64 {
+    for _ in 0..limit {
+        if cpu.halted {
+            return cpu.cycles;
+        }
+        cpu.step(bus);
+    }
+    panic!("no HALT within {limit} steps, pc={:04x}", cpu.pc);
+}
+
+#[test]
+fn z80_ldir_copies_and_times_block() {
+    // LD HL,$0100; LD DE,$0200; LD BC,4; LDIR; HALT
+    let mut bus = Ram::new(&[0x21, 0, 1, 0x11, 0, 2, 0x01, 4, 0, 0xed, 0xb0, 0x76], 0);
+    bus.mem[0x100..0x104].copy_from_slice(b"Z80!");
+    let mut cpu = Z80::new();
+    let t = run_until_halt(&mut cpu, &mut bus, 100);
+    assert_eq!(&bus.mem[0x200..0x204], b"Z80!");
+    assert_eq!((cpu.bc(), cpu.hl(), cpu.de()), (0, 0x104, 0x204));
+    assert_eq!(cpu.f & PF, 0);
+    assert_eq!(t, 10 * 3 + 21 * 3 + 16 + 4);
+}
+
+#[test]
+fn z80_daa_and_index_halves() {
+    // LD A,$15; ADD A,$27; DAA; LD IX,$1234; LD IXL,A (DD 6F); HALT
+    let prog = [
+        0x3e, 0x15, 0xc6, 0x27, 0x27, 0xdd, 0x21, 0x34, 0x12, 0xdd, 0x6f, 0x76,
+    ];
+    let mut bus = Ram::new(&prog, 0);
+    let mut cpu = Z80::new();
+    run_until_halt(&mut cpu, &mut bus, 100);
+    assert_eq!(cpu.a, 0x42);
+    assert_eq!(cpu.ix, 0x1242);
+    assert_eq!(cpu.hl(), 0);
+}
+
+#[test]
+fn z80_im1_interrupt_waits_one_instruction_after_ei() {
+    // IM 1; EI; NOP; HALT ... at $38: LD A,$5A; OUT ($10),A; HALT
+    let mut bus = Ram::new(&[0xed, 0x56, 0xfb, 0x00, 0x76], 0);
+    bus.mem[0x38..0x3d].copy_from_slice(&[0x3e, 0x5a, 0xd3, 0x10, 0x76]);
+    let mut cpu = Z80::new();
+    cpu.sp = 0x8000;
+    cpu.irq = true;
+    cpu.step(&mut bus);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 3, "EI defers acceptance by one instruction");
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 4);
+    assert_eq!(cpu.step(&mut bus), 13);
+    assert_eq!(cpu.pc, 0x38);
+    cpu.irq = false;
+    run_until_halt(&mut cpu, &mut bus, 100);
+    assert_eq!(bus.out, vec![(0x5a10, 0x5a)]);
+    assert_eq!(Z80::read16(&mut bus, 0x7ffe), 4);
+}
+
+#[test]
+fn z80_state_round_trip() {
+    let mut cpu = Z80::new();
+    cpu.set_hl(0xbeef);
+    cpu.ix = 0x1111;
+    cpu.alt = [1, 2, 3, 4, 5, 6, 7, 8];
+    cpu.im = 2;
+    let mut w = StateWriter::new();
+    cpu.save(&mut w);
+    let mut back = Z80::new();
+    let mut r = StateReader::new(&w.buf);
+    back.load(&mut r);
+    assert!(!r.bad && r.at_end());
+    assert_eq!(format!("{back:?}"), format!("{cpu:?}"));
+}
+
+/// Runs a CP/M exerciser (zexdoc/zexall) with a minimal BDOS.
+fn run_cpm(path: &str) -> String {
+    let com = std::fs::read(path).expect("read .com");
+    let mut bus = Ram::new(&com, 0x100);
+    bus.mem[0] = 0x76;
+    bus.mem[5] = 0xc9;
+    bus.mem[6] = 0x00;
+    bus.mem[7] = 0xf0;
+    let mut cpu = Z80::new();
+    cpu.pc = 0x100;
+    cpu.sp = 0xf000;
+    let mut text = String::new();
+    loop {
+        match cpu.pc {
+            0 => break,
+            5 => match cpu.c {
+                2 => {
+                    text.push(cpu.e as char);
+                    print!("{}", cpu.e as char);
+                }
+                9 => {
+                    let mut a = cpu.de();
+                    while bus.mem[a as usize] != b'$' {
+                        text.push(bus.mem[a as usize] as char);
+                        print!("{}", bus.mem[a as usize] as char);
+                        a = a.wrapping_add(1);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        cpu.step(&mut bus);
+    }
+    text
+}
+
+#[test]
+#[ignore = "needs ZEX pointing at zexdoc.com or zexall.com"]
+fn z80_zex() {
+    let path = std::env::var("ZEX").expect("ZEX");
+    let text = run_cpm(&path);
+    assert!(!text.contains("ERROR"), "exerciser reported errors");
+    assert!(text.contains("Tests complete"));
+}
+
+#[test]
+fn base_cycles_exclude_taken_extras() {
+    for (code, t) in [
+        ([0xcb, 0x7e, 0, 0], 12),
+        ([0xed, 0xb0, 0, 0], 16),
+        ([0x10, 0, 0, 0], 8),
+        ([0x20, 0, 0, 0], 7),
+        ([0xdd, 0x7e, 0, 0], 19),
+        ([0xfd, 0xcb, 0, 0x7e], 20),
+        ([0x32, 0, 0x40, 0], 13),
+        ([0xfd, 0x67, 0, 0], 9),
+        ([0xdd, 0x26, 0, 0], 12),
+        ([0xdd, 0x66, 0, 0], 19),
+    ] {
+        assert_eq!(super::base_cycles(code), t, "{code:02x?}");
+    }
+}

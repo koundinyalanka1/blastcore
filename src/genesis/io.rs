@@ -1,0 +1,726 @@
+//! Genesis I/O chip: version register, 3/6-button pads, Mega Mouse, Team Player,
+//! 4-Way Play, Sega Activator, XE-1AP and port-B light guns (Menacer, Justifiers).
+
+use crate::state::{StateReader, StateWriter};
+
+/// Pad buttons, set = pressed.
+pub mod button {
+    pub const UP: u16 = 1;
+    pub const DOWN: u16 = 2;
+    pub const LEFT: u16 = 4;
+    pub const RIGHT: u16 = 8;
+    pub const B: u16 = 0x10;
+    pub const C: u16 = 0x20;
+    pub const A: u16 = 0x40;
+    pub const START: u16 = 0x80;
+    pub const Z: u16 = 0x100;
+    pub const Y: u16 = 0x200;
+    pub const X: u16 = 0x400;
+    pub const MODE: u16 = 0x800;
+}
+
+/// Mega Mouse TH/TR handshake state (GPGX `mouse.c`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Mouse {
+    state: u8,
+    counter: u8,
+    wait: u8,
+}
+
+impl Mouse {
+    const RESET: Self = Self {
+        state: 0x60,
+        counter: 0,
+        wait: 0,
+    };
+}
+
+/// Multitap on a port. 4-Way Play spans both ports (pads on A, select lines on B).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tap {
+    #[default]
+    None,
+    TeamPlayer,
+    WayPlay,
+}
+
+/// Light gun on port B (GPGX `lightgun.c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gun {
+    #[default]
+    None,
+    Menacer,
+    Justifiers,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Io {
+    data: [u8; 3],
+    ctrl: [u8; 3],
+    /// Serial registers $0F-$1F (TxData, RxData, S-Ctrl for each port).
+    serial: [u8; 9],
+    count: [u8; 2],
+    /// Lines since the last TH rise; the 6-button counter resets after 26.
+    timeout: [u8; 2],
+    /// Frame-relative master clock of the current access.
+    pub now: u32,
+    /// TH as seen by each pad and the time a 0->1 change via the pull-up
+    /// lands (GPGX `Latency`: 172 clocks after TH becomes an input).
+    th: [bool; 2],
+    latency: [u32; 2],
+    pub buttons: [u16; 2],
+    pub six_button: [bool; 2],
+    /// Pad type for the automatic setting: six buttons only when the
+    /// cartridge header lists `6` among its I/O devices, as in GPGX.
+    pub six_default: bool,
+    /// Port has a Mega Mouse; `mouse_xy` is this frame's motion (Y up).
+    pub mouse: [bool; 2],
+    pub mouse_xy: [(i16, i16); 2],
+    mice: [Mouse; 2],
+    pub tap: [Tap; 2],
+    /// Multitap pads (6-button): Team Player port A = 0-3, port B = 4-7; 4-Way Play = 0-3.
+    pub tap_pads: [u16; 8],
+    /// Team Player TH/TR state and read counter per port (GPGX `teamplayer.c`).
+    team: [(u8, u8); 2],
+    /// 4-Way Play TH/TR/TL latch from port B and per-pad 6-button counters.
+    latch: u8,
+    way_count: [u8; 4],
+    /// Sega Activator per port: `buttons` holds the 16 IR sensors; (TH/D0 state, step).
+    pub activator: [bool; 2],
+    act: [(u8, u8); 2],
+    /// Dempa XE-1AP per port: `buttons` uses GPGX `INPUT_XE_*` bits; axes are
+    /// (stick X, stick Y, throttle); (TH state, cycle, latency).
+    pub xe: [bool; 2],
+    pub xe_axes: [(u8, u8, u8); 2],
+    xe_state: [(u8, u8, u8); 2],
+    pub gun: Gun,
+    /// Gun aim in screen pixels (off-screen = -1000) and A/B/C/Start buttons, per gun.
+    pub gun_xy: [(i16, i16); 2],
+    pub gun_buttons: [u16; 2],
+    /// Justifier TH/TR latch; TR (bit 5) selects the gun.
+    gun_state: u8,
+    pub export: bool,
+    pub pal: bool,
+}
+
+/// Power-on serial registers: TxData $FF/$FF/$FB, the rest 0 (GPGX `io_reset`).
+const SERIAL_RESET: [u8; 9] = [0xff, 0, 0, 0xff, 0, 0, 0xfb, 0, 0];
+
+impl Io {
+    pub fn new(export: bool, pal: bool) -> Self {
+        Self {
+            data: [0; 3],
+            serial: SERIAL_RESET,
+            th: [true; 2],
+            six_button: [true; 2],
+            mice: [Mouse::RESET; 2],
+            gun_state: 0x40,
+            export,
+            pal,
+            ..Self::default()
+        }
+    }
+
+    pub fn frame(&mut self) {
+        self.way_count = [0; 4];
+    }
+
+    pub fn end_frame(&mut self, mclk: u32) {
+        for l in &mut self.latency {
+            *l = l.saturating_sub(mclk);
+        }
+    }
+
+    fn plain_pad(&self, p: usize) -> bool {
+        self.tap[p] == Tap::None
+            && !(p == 1 && self.gun != Gun::None)
+            && !self.activator[p]
+            && !self.xe[p]
+            && !self.mouse[p]
+    }
+
+    /// TH driven high as an output while the pad still sees it low; after
+    /// four rises the pad stays in 3-button mode.
+    fn pad_rise(&self, p: usize) -> bool {
+        self.ctrl[p] & 0x40 != 0 && self.data[p] & 0x40 != 0 && !self.th[p] && self.count[p] < 4
+    }
+
+    fn th_update(&mut self, p: usize) {
+        if self.ctrl[p] & 0x40 != 0 {
+            self.latency[p] = 0;
+            self.th[p] = self.data[p] & 0x40 != 0;
+        } else {
+            if !self.th[p] {
+                self.latency[p] = self.now + 172;
+            }
+            self.th[p] = true;
+        }
+    }
+
+    /// Once per line, like GPGX `gamepad_refresh`: the 6-button counter
+    /// times out about 1.6 ms after the last TH rise.
+    pub fn line(&mut self) {
+        for (n, t) in self.count.iter_mut().zip(&mut self.timeout) {
+            *t += 1;
+            if *t > 26 {
+                (*n, *t) = (0, 0);
+            }
+        }
+    }
+
+    pub fn set_tap(&mut self, p: usize, tap: Tap) {
+        if tap == Tap::WayPlay || self.tap[p] == Tap::WayPlay {
+            let other = if tap == Tap::WayPlay { tap } else { Tap::None };
+            self.tap[p ^ 1] = other;
+        }
+        self.tap[p] = tap;
+        self.team = [(0x60, 0); 2];
+        self.latch = 0;
+        self.way_count = [0; 4];
+    }
+
+    pub fn set_activator(&mut self, p: usize, on: bool) {
+        self.activator[p] = on;
+        self.act[p] = (0x40, 0);
+    }
+
+    /// GPGX `activator.c`: D0 edges step through ID and four sensor nibbles; D1 echoes D0.
+    fn activator_read(&self, p: usize) -> u8 {
+        let data = !self.buttons[p];
+        let (state, n) = self.act[p];
+        let nibble = match n {
+            0 => 0x04,
+            1 => (data << 2) & 0x3c,
+            2 => (data >> 2) & 0x3c,
+            3 => (data >> 6) & 0x3c,
+            _ => (data >> 10) & 0x3c,
+        };
+        (state & 1) << 1 | nibble as u8
+    }
+
+    fn activator_write(&mut self, p: usize) {
+        let (s, n) = &mut self.act[p];
+        let d = (*s & !self.ctrl[p]) | (self.data[p] & self.ctrl[p]);
+        if (*s ^ d) & 0x40 != 0 {
+            *n = 0;
+        } else if (*s ^ d) & 1 != 0 && *n < 4 {
+            *n += 1;
+        }
+        *s = d;
+    }
+
+    pub fn set_xe(&mut self, p: usize, on: bool) {
+        self.xe[p] = on;
+        self.xe_axes[p] = (128, 128, 128);
+        self.xe_state[p] = (0x40, 11, 0);
+    }
+
+    /// GPGX `xe_1ap.c`: TH falling restarts 12 nibble cycles; TL = cycle parity, TR = busy.
+    fn xe_read(&mut self, p: usize) -> u8 {
+        let pad = self.buttons[p];
+        let n = !pad;
+        let (x, y, t) = self.xe_axes[p];
+        let (_, c, lat) = &mut self.xe_state[p];
+        let mut d = match *c {
+            0 => (n >> 10) as u8 & 15,
+            1 => (n >> 4) as u8 & 15 & !((pad >> 6) as u8 & 0x0c),
+            2 => x >> 4,
+            3 => y >> 4,
+            5 => t >> 4,
+            6 => x & 15,
+            7 => y & 15,
+            9 => t & 15,
+            4 | 8 => 0,
+            11 => (n >> 6) as u8 & 15,
+            _ => 15,
+        } | (*c & 1) << 4;
+        if *lat > 0 {
+            if *lat > 1 {
+                d |= 0x20;
+            }
+            *lat -= 1;
+        } else if *c <= 10 {
+            *c += 1;
+            *lat = 3;
+        }
+        d
+    }
+
+    fn xe_write(&mut self, p: usize) {
+        let (s, c, lat) = &mut self.xe_state[p];
+        let d = (*s & !self.ctrl[p]) | (self.data[p] & self.ctrl[p]);
+        if d & 0x40 == 0 && *s & 0x40 != 0 {
+            (*c, *lat) = (0, 3);
+        }
+        *s = d;
+    }
+
+    pub fn set_gun(&mut self, gun: Gun) {
+        self.gun = gun;
+        self.gun_state = 0x40;
+    }
+
+    /// Gun whose spot can trigger the HV latch: the Justifier selected by TR, else the Menacer.
+    pub fn gun_index(&self) -> usize {
+        match self.gun {
+            Gun::Justifiers => (self.gun_state >> 5) as usize & 1,
+            _ => 0,
+        }
+    }
+
+    /// Port B control bit 7 enables TH-driven light-gun interrupts.
+    pub fn gun_hl(&self) -> bool {
+        self.ctrl[1] & 0x80 != 0
+    }
+
+    fn gun_read(&self) -> u8 {
+        match self.gun {
+            // D0-D3 = B, A (trigger), C, Start, active high; TH reads 1.
+            Gun::Menacer => {
+                let d = (self.gun_buttons[0] >> 4) as u8;
+                (d & 9) | ((d >> 1) & 2) | ((d << 1) & 4) | 0x40
+            }
+            Gun::Justifiers if self.gun_state & 0x40 != 0 => 0x30,
+            // D0 = trigger (A), D1 = Start, active low.
+            _ => ((!self.gun_buttons[self.gun_index()] >> 6) & 3) as u8 | 0x70,
+        }
+    }
+
+    fn pad(&self, p: usize) -> u8 {
+        let (b, six, n) = (self.buttons[p], self.six_button[p], self.count[p]);
+        self.pad_lines(p, b, six, n)
+    }
+
+    /// Team Player sequence: handshake, four pad IDs (6B), then RLDU/SACB/MXYZ per pad.
+    fn team_read(&self, p: usize) -> u8 {
+        let (state, n) = self.team[p];
+        let tl = (state & 0x20) >> 1;
+        tl | match n {
+            0 => 0x03,
+            1 => 0x0f,
+            2 | 3 => 0,
+            4..=7 => 1,
+            _ if n < 20 => {
+                let k = n as usize - 8;
+                0x0f & !(self.tap_pads[p * 4 + k / 3] >> (k % 3 * 4)) as u8
+            }
+            _ => 0x0f,
+        }
+    }
+
+    fn team_write(&mut self, p: usize, v: u8, mask: u8) {
+        let (old, n) = &mut self.team[p];
+        let state = (*old & !mask) | (v & mask);
+        if state & 0x40 != 0 {
+            *n = 0;
+        } else if (*old ^ state) & 0x60 != 0 {
+            *n = n.saturating_add(1);
+        }
+        *old = state;
+    }
+
+    fn pad_lines(&self, p: usize, b: u16, six: bool, n: u8) -> u8 {
+        let line = if self.ctrl[p] & 0x40 != 0 {
+            self.data[p] & 0x40 != 0
+        } else {
+            true
+        };
+        let th = line && self.now >= self.latency[p & 1];
+        let bit = |m: u16, s: u8| if b & m != 0 { 1u8 << s } else { 0 };
+        let pressed = if th {
+            let low = if six && n == 3 {
+                bit(button::Z, 0) | bit(button::Y, 1) | bit(button::X, 2) | bit(button::MODE, 3)
+            } else {
+                bit(button::UP, 0)
+                    | bit(button::DOWN, 1)
+                    | bit(button::LEFT, 2)
+                    | bit(button::RIGHT, 3)
+            };
+            low | bit(button::B, 4) | bit(button::C, 5)
+        } else {
+            let low = if six && n == 2 {
+                0x0f
+            } else if six && n == 3 {
+                0
+            } else {
+                bit(button::UP, 0) | bit(button::DOWN, 1) | 0x0c
+            };
+            low | bit(button::A, 4) | bit(button::START, 5)
+        };
+        (!pressed & 0x3f) | if line { 0x40 } else { 0 }
+    }
+
+    pub fn set_mouse(&mut self, p: usize, on: bool) {
+        self.mouse[p] = on;
+        self.mice[p] = Mouse::RESET;
+    }
+
+    /// Mouse nibble sequence: id, sign bits, buttons, X and Y bytes; bit 4 is TL.
+    fn mouse_read(&mut self, p: usize) -> u8 {
+        let (x, y) = (self.mouse_xy[p].0 as i32, self.mouse_xy[p].1 as i32);
+        let m = &mut self.mice[p];
+        let data = match m.counter {
+            1 => 0x0b,
+            2 | 3 => 0x0f,
+            4 => u8::from(x < 0) | u8::from(y < 0) << 1,
+            5 => ((self.buttons[p] >> 4) & 15) as u8,
+            6 => ((x >> 4) & 15) as u8,
+            7 => (x & 15) as u8,
+            8 => ((y >> 4) & 15) as u8,
+            9 => (y & 15) as u8,
+            _ => 0,
+        };
+        let tl = if m.wait > 0 {
+            m.wait -= 1;
+            !m.state & 0x20
+        } else {
+            m.state & 0x20
+        };
+        data | tl >> 1
+    }
+
+    fn mouse_write(&mut self, p: usize, v: u8, mask: u8) {
+        let m = &mut self.mice[p];
+        let data = (m.state & !mask) | (v & mask);
+        if (m.state ^ data) & 0x20 != 0 {
+            if (1..9).contains(&m.counter) {
+                m.counter += 1;
+            }
+            m.wait = 2;
+        }
+        if (m.state ^ data) & 0x40 != 0 {
+            m.counter = (m.state >> 6) & 1;
+        }
+        m.state = data;
+    }
+
+    pub fn version(&self) -> u8 {
+        (self.export as u8) << 7 | (self.pal as u8) << 6 | 0x20
+    }
+
+    /// Register index = (address >> 1) & 15.
+    pub fn read(&mut self, reg: u32) -> u8 {
+        match reg {
+            0 => self.version(),
+            1..=3 => {
+                let p = reg as usize - 1;
+                let c = self.ctrl[p];
+                let input = match p {
+                    0 if self.tap[0] == Tap::WayPlay && self.latch & 4 != 0 => 0x7c,
+                    0 if self.tap[0] == Tap::WayPlay => {
+                        let i = self.latch as usize & 3;
+                        self.pad_lines(0, self.tap_pads[i], true, self.way_count[i])
+                    }
+                    1 if self.tap[1] == Tap::WayPlay => 0x7f,
+                    1 if self.gun != Gun::None => self.gun_read(),
+                    0 | 1 if self.tap[p] == Tap::TeamPlayer => self.team_read(p),
+                    0 | 1 if self.activator[p] => self.activator_read(p),
+                    0 | 1 if self.xe[p] => self.xe_read(p),
+                    0 | 1 if self.mouse[p] => self.mouse_read(p),
+                    0 | 1 => self.pad(p),
+                    _ => 0x7f,
+                };
+                (self.data[p] & (c | 0x80)) | (input & !c & 0x7f)
+            }
+            4..=6 => self.ctrl[reg as usize - 4],
+            7..=15 => self.serial[reg as usize - 7],
+            _ => 0,
+        }
+    }
+
+    pub fn write(&mut self, reg: u32, v: u8) {
+        match reg {
+            1..=3 => {
+                let p = reg as usize - 1;
+                let old_th = self.data[p] & 0x40;
+                self.data[p] = v;
+                let rise = self.ctrl[p] & 0x40 != 0 && old_th == 0 && v & 0x40 != 0;
+                match p {
+                    1 if self.gun == Gun::Justifiers => self.gun_state = v & self.ctrl[1],
+                    0 | 1 if self.tap[p] != Tap::None => self.tap_write(p),
+                    0 | 1 if self.activator[p] => self.activator_write(p),
+                    0 | 1 if self.xe[p] => self.xe_write(p),
+                    0 | 1 if self.mouse[p] => self.mouse_write(p, v, self.ctrl[p]),
+                    // After four rises the pad stays in 3-button mode.
+                    0 | 1 if self.pad_rise(p) => {
+                        self.count[p] += 1;
+                        self.timeout[p] = 0;
+                    }
+                    _ => {}
+                }
+                if p < 2 {
+                    self.th_update(p);
+                }
+                if p == 0 && rise && self.tap[0] == Tap::WayPlay {
+                    let i = self.latch as usize & 3;
+                    self.way_count[i] = (self.way_count[i] + 1) & 3;
+                }
+            }
+            7 | 10 | 13 => self.serial[reg as usize - 7] = v,
+            9 | 12 | 15 => self.serial[reg as usize - 7] = v & 0xf8,
+            4..=6 => {
+                let p = reg as usize - 4;
+                // GPGX only notifies the port device when the direction changes.
+                if p < 2 && v == self.ctrl[p] {
+                    return;
+                }
+                self.ctrl[p] = v;
+                if p < 2 && self.plain_pad(p) && self.pad_rise(p) {
+                    self.count[p] += 1;
+                    self.timeout[p] = 0;
+                }
+                if p < 2 {
+                    self.th_update(p);
+                }
+                if p == 1 && self.gun == Gun::Justifiers {
+                    self.gun_state = self.data[1] & v;
+                } else if p < 2 && self.tap[p] != Tap::None {
+                    self.tap_write(p);
+                } else if p < 2 && self.activator[p] {
+                    self.activator_write(p);
+                } else if p < 2 && self.xe[p] {
+                    self.xe_write(p);
+                } else if p < 2 && self.mouse[p] {
+                    self.mouse_write(p, self.data[p], v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tap_write(&mut self, p: usize) {
+        let (v, mask) = (self.data[p], self.ctrl[p]);
+        match self.tap[p] {
+            Tap::TeamPlayer => self.team_write(p, v, mask),
+            // Undriven lines float high; UP and DOWN both low latch TH/TR/TL.
+            Tap::WayPlay if p == 1 && (v | !mask) & 3 == 0 => self.latch = (v >> 4) & 7,
+            _ => {}
+        }
+    }
+
+    pub fn save(&self, w: &mut StateWriter) {
+        w.bytes(&self.data);
+        w.bytes(&self.ctrl);
+        w.bytes(&self.count);
+        w.bytes(&self.timeout);
+        for m in self.mice {
+            w.bytes(&[m.state, m.counter, m.wait]);
+        }
+        for (state, n) in self.team {
+            w.bytes(&[state, n]);
+        }
+        w.bytes(&[self.latch]);
+        w.bytes(&self.way_count);
+        w.bytes(&[self.gun_state]);
+        let [(s0, n0), (s1, n1)] = self.act;
+        w.bytes(&[s0, n0, s1, n1]);
+        for (s, c, l) in self.xe_state {
+            w.bytes(&[s, c, l]);
+        }
+        for p in 0..2 {
+            w.bool(self.th[p]);
+            w.u32(self.latency[p]);
+        }
+        w.bytes(&self.serial);
+    }
+
+    pub fn load(&mut self, r: &mut StateReader) {
+        r.bytes_into(&mut self.data);
+        r.bytes_into(&mut self.ctrl);
+        r.bytes_into(&mut self.count);
+        r.bytes_into(&mut self.timeout);
+        for m in &mut self.mice {
+            let mut b = [0; 3];
+            r.bytes_into(&mut b);
+            [m.state, m.counter, m.wait] = b;
+            m.counter = m.counter.min(9);
+        }
+        for t in &mut self.team {
+            let mut b = [0; 2];
+            r.bytes_into(&mut b);
+            *t = (b[0], b[1]);
+        }
+        let mut b = [0; 1];
+        r.bytes_into(&mut b);
+        self.latch = b[0] & 7;
+        r.bytes_into(&mut self.way_count);
+        self.way_count = self.way_count.map(|n| n & 3);
+        r.bytes_into(&mut b);
+        self.gun_state = b[0];
+        let mut a = [0; 4];
+        r.bytes_into(&mut a);
+        self.act = [(a[0], a[1].min(4)), (a[2], a[3].min(4))];
+        for x in &mut self.xe_state {
+            let mut b = [0; 3];
+            r.bytes_into(&mut b);
+            *x = (b[0], b[1].min(11), b[2].min(3));
+        }
+        for p in 0..2 {
+            self.th[p] = r.bool();
+            self.latency[p] = r.u32();
+        }
+        r.bytes_into(&mut self.serial);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn team_player_reports_ids_then_each_pad_in_nibbles() {
+        let mut io = Io::new(true, false);
+        io.set_tap(0, Tap::TeamPlayer);
+        io.tap_pads[0] = button::UP | button::A | button::X;
+        io.write(4, 0x60);
+        io.write(1, 0x60);
+        assert_eq!(io.read(1) & 0x1f, 0x13, "idle: TL = TR, 0011");
+        let mut tr = 0x20;
+        io.write(1, tr);
+        let mut seq = vec![];
+        for _ in 0..11 {
+            let v = io.read(1);
+            assert_eq!(v & 0x10, (tr & 0x20) >> 1, "TL follows TR");
+            seq.push(v & 15);
+            tr ^= 0x20;
+            io.write(1, tr);
+        }
+        assert_eq!(seq, [15, 0, 0, 1, 1, 1, 1, 0x0e, 0x0b, 0x0b, 0x0f]);
+    }
+
+    #[test]
+    fn serial_registers_reset_and_mask_like_gpgx() {
+        let mut io = Io::new(true, false);
+        let regs: Vec<u8> = (7..=15).map(|r| io.read(r)).collect();
+        assert_eq!(regs, [0xff, 0, 0, 0xff, 0, 0, 0xfb, 0, 0]);
+        io.write(7, 0x5a);
+        io.write(8, 0x12);
+        io.write(9, 0xff);
+        assert_eq!((io.read(7), io.read(8), io.read(9)), (0x5a, 0, 0xf8));
+    }
+
+    #[test]
+    fn xe_1ap_cycles_with_latency() {
+        let mut io = Io::new(true, false);
+        io.set_xe(0, true);
+        io.buttons[0] = 0x2200;
+        io.xe_axes[0] = (0x12, 0x34, 0x56);
+        io.write(4, 0x40);
+        io.write(1, 0x40);
+        io.write(1, 0x00);
+        let seq: Vec<u8> = (0..9).map(|_| io.read(1) & 0x3f).collect();
+        assert_eq!(seq, [0x27, 0x27, 0x07, 0x07, 0x37, 0x37, 0x17, 0x17, 0x21]);
+    }
+
+    #[test]
+    fn activator_steps_sensor_nibbles_on_d0_edges() {
+        let mut io = Io::new(true, false);
+        io.set_activator(1, true);
+        io.buttons[1] = 0x0201;
+        io.write(2, 0x40);
+        io.write(5, 0x41);
+        let mut seq = vec![];
+        for v in [0x40, 0x41, 0x40, 0x41, 0x40, 0x41] {
+            io.write(2, v);
+            seq.push(io.read(2) & 0x3e);
+        }
+        assert_eq!(seq, [0x04, 0x3a, 0x3c, 0x36, 0x3c, 0x3e]);
+        io.write(2, 0x01);
+        assert_eq!(io.read(2) & 0x3e, 0x06, "TH edge restarts with the ID");
+    }
+
+    #[test]
+    fn menacer_and_justifier_button_lines() {
+        let mut io = Io::new(true, false);
+        io.set_gun(Gun::Menacer);
+        io.gun_buttons[0] = button::A | button::START;
+        assert_eq!(io.read(2) & 0x7f, 0x4a, "trigger D1, Start D3, TH high");
+        io.set_gun(Gun::Justifiers);
+        assert_eq!(io.read(2) & 0x7f, 0x30, "detection while TH is high");
+        io.gun_buttons = [0, button::A];
+        io.write(5, 0x60);
+        io.write(2, 0x20);
+        assert_eq!(
+            (io.gun_index(), io.read(2) & 0x1f),
+            (1, 0x12),
+            "gun 2 trigger low"
+        );
+        io.write(2, 0x00);
+        assert_eq!((io.gun_index(), io.read(2) & 0x1f), (0, 0x13));
+    }
+
+    #[test]
+    fn four_way_play_selects_pad_through_port_b() {
+        let mut io = Io::new(true, false);
+        io.set_tap(1, Tap::WayPlay);
+        assert_eq!(io.tap, [Tap::WayPlay; 2]);
+        io.tap_pads[2] = button::START;
+        io.write(4, 0x40);
+        io.write(5, 0x7f);
+        io.write(2, 0x7c);
+        io.write(1, 0x40);
+        assert_eq!(io.read(1) & 0x3f, 0x3c, "detection id");
+        assert_eq!(io.read(2) & 0x7f, 0x7c);
+        io.write(2, 0x2c);
+        io.write(1, 0x00);
+        assert_eq!(
+            io.read(1) & 0x3f,
+            0x13,
+            "pad 3: Start low, TH-low LEFT/RIGHT read 0"
+        );
+        io.set_tap(0, Tap::None);
+        assert_eq!(io.tap, [Tap::None; 2]);
+    }
+
+    #[test]
+    fn mega_mouse_handshake_returns_id_buttons_and_motion() {
+        let mut io = super::Io::new(true, false);
+        io.set_mouse(0, true);
+        io.mouse_xy[0] = (5, -3);
+        io.buttons[0] = super::button::B;
+        io.write(4, 0x60);
+        io.write(1, 0x60);
+        let mut nibbles = vec![];
+        let mut tr = 0x20;
+        io.write(1, tr); // TH low starts a read
+        for i in 0..9 {
+            let first = io.read(1);
+            if i > 0 {
+                assert_eq!(first & 0x10, (!tr & 0x20) >> 1, "TL busy right after TR");
+            }
+            io.read(1);
+            let v = io.read(1);
+            assert_eq!(v & 0x10, (tr & 0x20) >> 1, "TL acknowledges TR");
+            nibbles.push(v & 15);
+            tr ^= 0x20;
+            io.write(1, tr);
+        }
+        assert_eq!(
+            nibbles,
+            [0x0b, 0x0f, 0x0f, 0x02, 0x01, 0x00, 0x05, 0x0f, 0x0d]
+        );
+        io.write(1, 0x60);
+        io.write(1, 0x20);
+        assert_eq!(io.read(1) & 15, 0x0b, "TH high resets the sequence");
+    }
+
+    use super::*;
+
+    #[test]
+    fn six_button_protocol() {
+        let mut io = Io::new(true, false);
+        io.write(1, 0x40);
+        io.write(4, 0x40);
+        io.buttons[0] = button::X | button::START | button::UP;
+        let mut reads = Vec::new();
+        for _ in 0..4 {
+            io.write(1, 0x40);
+            reads.push(io.read(1));
+            io.write(1, 0x00);
+            reads.push(io.read(1));
+        }
+        assert_eq!(reads[0] & 0x3f, 0x3e, "TH=1: UP pressed");
+        assert_eq!(reads[1] & 0x3f, 0x12, "TH=0: START+UP");
+        assert_eq!(reads[5] & 0x0f, 0, "third TH=0 identifies 6 buttons");
+        assert_eq!(reads[6] & 0x0f, 0x0b, "fourth TH=1 returns X");
+        assert_eq!(io.read(0), 0xa0);
+    }
+}

@@ -1,0 +1,306 @@
+use super::*;
+use crate::genesis::io::button;
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("smp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn rom(d: &Path, src: &str, ext: &str) -> PathBuf {
+    let p = d.join(format!("game.{ext}"));
+    std::fs::copy(format!("tests/roms/{src}"), &p).unwrap();
+    p
+}
+
+fn run_threaded(p: &mut Player, frames: u64) {
+    p.stop_at(Some(frames));
+    p.start();
+    assert!(p.wait_frames(frames, Duration::from_secs(30)));
+}
+
+#[test]
+fn threaded_run_matches_direct_machine() {
+    for (src, ext) in [
+        ("genesis_smoke.bin", "md"),
+        ("sms_smoke.bin", "sms"),
+        ("gg_smoke.bin", "gg"),
+    ] {
+        let d = dir(ext);
+        let path = rom(&d, src, ext);
+        let mut p = Player::open(&path, &d, None).unwrap();
+        p.set_fast_forward(true);
+        p.set_buttons(0, button::START | button::A);
+        run_threaded(&mut p, 120);
+        let mut m = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
+        for _ in 0..120 {
+            m.run([button::START | button::A, 0], (0, 0, false));
+        }
+        assert_eq!(p.save_state(), m.save_state(), "{ext} state");
+        let (w, h) = p.video_size();
+        let mut rgba = vec![0; w * h * 4];
+        assert_eq!(p.copy_frame(&mut rgba, w * 4, FORMAT_RGBA8888), 120);
+        let (src, mw, mh) = m.video();
+        assert_eq!((w, h), (mw, mh));
+        for y in 0..h {
+            for x in 0..w {
+                let q = src[y * MAX_W + x];
+                let o = (y * w + x) * 4;
+                assert_eq!(
+                    rgba[o..o + 4],
+                    [(q >> 16) as u8, (q >> 8) as u8, q as u8, 255]
+                );
+            }
+        }
+        let mut b = [0u8; 16];
+        assert_eq!(p.read_memory(0, &mut b), 16);
+        let mut e = [0u8; 16];
+        m.ra_read(0, &mut e);
+        assert_eq!(b, e);
+    }
+}
+
+#[test]
+fn state_round_trip_replays_identically() {
+    let d = dir("state");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut p = Player::open(&path, &d, None).unwrap();
+    p.set_fast_forward(true);
+    run_threaded(&mut p, 30);
+    let state = p.save_state();
+    p.stop_at(Some(90));
+    assert!(p.wait_frames(90, Duration::from_secs(30)));
+    let after = p.save_state();
+    assert!(p.load_state(&state));
+    let mut m = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
+    assert!(m.load_state(&state));
+    for _ in 0..60 {
+        m.run([0; 2], (0, 0, false));
+    }
+    assert_eq!(after, m.save_state());
+}
+
+unsafe extern "C" fn count_frames(user: *mut c_void, frame: u64) {
+    // SAFETY: the test passes a live `(Player*, Vec)` pair.
+    let (p, seen) = unsafe { &mut *(user as *mut (*const Player, Vec<(u64, u8)>)) };
+    let mut b = [0u8; 2];
+    // SAFETY: the player outlives the callback.
+    unsafe { &**p }.read_memory(0, &mut b);
+    seen.push((frame, b[0]));
+}
+
+#[test]
+fn frame_callback_reads_memory_on_emulation_thread() {
+    let d = dir("hook");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut p = Player::open(&path, &d, None).unwrap();
+    assert_eq!(p.console_id(), 1);
+    p.set_fast_forward(true);
+    let mut ctx: (*const Player, Vec<(u64, u8)>) = (&p, Vec::new());
+    p.set_frame_callback(Some((
+        count_frames,
+        (&mut ctx as *mut (*const Player, Vec<(u64, u8)>)).cast(),
+    )));
+    run_threaded(&mut p, 60);
+    p.set_frame_callback(None);
+    let frames: Vec<u64> = ctx.1.iter().map(|f| f.0).collect();
+    assert_eq!(frames, (1..=60).collect::<Vec<_>>());
+    // The smoke ROM counts VBlanks at RA $0000 (GPGX byte order: low byte first).
+    assert!(ctx.1[59].1 > ctx.1[29].1);
+}
+
+#[test]
+fn audio_is_resampled_to_device_rate_and_paces_emulation() {
+    let d = dir("audio");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut p = Player::open(&path, &d, None).unwrap();
+    p.set_audio_rate(48_000);
+    let mut buf = vec![0i16; 960 * 2];
+    p.read_audio(&mut buf);
+    p.start();
+    // Model a device that requests 20 ms at a time. Wait for each batch
+    // to exist so a busy test runner cannot turn the check into an underrun.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut audible = false;
+    for _ in 0..25 {
+        loop {
+            let a = lock(&p.shared.audio);
+            if a.queue.len() >= (a.in_rate * 0.021) as usize {
+                break;
+            }
+            drop(a);
+            assert!(Instant::now() < deadline, "audio producer stalled");
+            p.read_audio(&mut []); // keep device pacing active while waiting
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(p.read_audio(&mut buf), 960);
+        audible |= buf.iter().any(|&s| s != 0);
+    }
+    // Half a second of output consumes 30 video frames. The producer can
+    // also have up to its 64 ms queue target plus one frame in flight.
+    let frames = p.frame_count();
+    assert!((29..=35).contains(&frames), "produced {frames} frames");
+    assert!(audible);
+}
+
+#[test]
+fn sram_persists_across_sessions() {
+    let d = dir("sram");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    {
+        let p = Player::open(&path, &d, Some(&d)).unwrap();
+        p.with_machine(|m| m.memory(SAVE_RAM).unwrap()[..4].copy_from_slice(b"SAVE"));
+    }
+    let p = Player::open(&path, &d, Some(&d)).unwrap();
+    assert!(d.join("game.srm").exists());
+    let mut b = [0u8; 4];
+    assert_eq!(p.read_memory(0x1_0000, &mut b), 4);
+    assert_eq!(&b, b"SAVE");
+}
+
+#[test]
+fn ra_address_spaces_follow_rcheevos() {
+    let d = dir("ra");
+    for (src, ext, id, end) in [
+        ("sms_smoke.bin", "sms", 11, 0x2000),
+        ("gg_smoke.bin", "gg", 15, 0x2000),
+        ("sg_smoke.bin", "sg", 33, 0x400),
+    ] {
+        let p = Player::open(&rom(&d, src, ext), &d, None).unwrap();
+        assert_eq!(p.console_id(), id);
+        let mut b = [0u8; 8];
+        assert_eq!(
+            p.read_memory(end - 4, &mut b),
+            if ext == "sg" { 4 } else { 8 }
+        );
+    }
+}
+
+#[test]
+fn c_api_rejects_null_and_runs_frames() {
+    // SAFETY: null arguments are part of the contract.
+    unsafe {
+        assert!(smp_open(std::ptr::null(), std::ptr::null(), std::ptr::null()).is_null());
+        smp_start(std::ptr::null_mut());
+        assert_eq!(smp_frame_count(std::ptr::null_mut()), 0);
+    }
+    let d = dir("capi");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let sys = std::ffi::CString::new(d.to_str().unwrap()).unwrap();
+    let st = std::ffi::CString::new(d.join("s.state").to_str().unwrap()).unwrap();
+    // SAFETY: valid strings and a live player until smp_close.
+    unsafe {
+        let p = smp_open(c.as_ptr(), sys.as_ptr(), std::ptr::null());
+        assert!(!p.is_null());
+        smp_set_fast_forward(p, true);
+        (*p).stop_at(Some(10));
+        smp_start(p);
+        assert!((*p).wait_frames(10, Duration::from_secs(10)));
+        let (mut w, mut h) = (0, 0);
+        smp_video_size(p, &mut w, &mut h);
+        assert_eq!((w, h), (320, 224));
+        let mut px = vec![0u8; (w * h * 2) as usize];
+        assert_eq!(
+            smp_copy_frame(p, px.as_mut_ptr(), px.len(), w as usize * 2, FORMAT_RGB565),
+            10
+        );
+        assert!(smp_save_state(p, st.as_ptr()));
+        assert!(smp_load_state(p, st.as_ptr()));
+        assert!(smp_load(p) > 0.0);
+        smp_close(p);
+    }
+}
+
+#[test]
+fn multitaps_route_players_in_libretro_order() {
+    let d = dir("multi");
+    let md = Player::open(&rom(&d, "genesis_smoke.bin", "md"), &d, None).unwrap();
+    assert_eq!(md.user_count(), 2);
+    assert!(md.set_port_device(0, DEVICE_TEAM_PLAYER));
+    assert!(md.set_port_device(1, DEVICE_TEAM_PLAYER));
+    assert_eq!(md.user_count(), 8);
+    for u in 0..8 {
+        md.set_buttons(u, 1 << u);
+    }
+    let mut users = [0u16; USERS];
+    for (u, v) in users.iter_mut().enumerate() {
+        *v = md.shared.pads[u].load(Relaxed) as u16;
+    }
+    md.with_machine(|m| {
+        m.route_users(&users);
+        let Machine::Md(g) = m else { panic!() };
+        assert_eq!(g.hw.io.tap_pads, [1, 2, 4, 8, 16, 32, 64, 128]);
+    });
+    assert!(md.set_port_device(0, DEVICE_WAYPLAY));
+    assert_eq!(md.user_count(), 4);
+    assert!(!md.set_port_device(0, DEVICE_MASTER_TAP));
+
+    let sms = Player::open(&rom(&d, "sms_smoke.bin", "sms"), &d, None).unwrap();
+    assert!(!sms.set_port_device(0, DEVICE_TEAM_PLAYER));
+    assert!(sms.set_port_device(1, DEVICE_MASTER_TAP));
+    assert_eq!(sms.user_count(), 5);
+    sms.with_machine(|m| {
+        let pads = m.route_users(&[1, 2, 4, 8, 16, 0, 0, 0]);
+        assert_eq!(pads, [1, 0]);
+        let Machine::Ms(s) = m else { panic!() };
+        assert_eq!(s.hw.tap_pads, [0, 0, 0, 0, 2, 4, 8, 16]);
+    });
+}
+
+#[test]
+fn two_players_drive_both_ports() {
+    let d = dir("two");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut p = Player::open(&path, &d, None).unwrap();
+    p.set_fast_forward(true);
+    p.set_buttons(0, button::A);
+    p.set_buttons(1, button::START);
+    run_threaded(&mut p, 20);
+    let mut m = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
+    for _ in 0..20 {
+        m.run([button::A, button::START], (0, 0, false));
+    }
+    assert_eq!(p.save_state(), m.save_state());
+}
+
+#[test]
+fn udp_netplay_matches_offline_run() {
+    let d = dir("net");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut host = Player::open(&path, &d, None).unwrap();
+    let mut guest = Player::open(&path, &d, None).unwrap();
+    let port = host.net_host(0, 2, 0, 1).unwrap();
+    assert!(guest.net_join(&format!("127.0.0.1:{port}"), 0));
+    host.set_buttons(0, button::START);
+    guest.set_buttons(1, button::A);
+    guest.set_buttons(0, button::C); // not this device's player: ignored
+    for p in [&mut host, &mut guest] {
+        p.stop_at(Some(120));
+        p.start();
+    }
+    for p in [&host, &guest] {
+        assert!(
+            p.wait_frames(120, Duration::from_secs(30)),
+            "{:?}",
+            p.net_status()
+        );
+    }
+    let (h, g) = (host.net_status(), guest.net_status());
+    assert_eq!((h.state, g.state), (3, 3));
+    assert_eq!((h.users, g.users, g.peer), (1, 2, 1));
+    let mut m = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
+    for f in 0..120 {
+        let mut users = [0; USERS];
+        if f >= 1 {
+            users[..2].copy_from_slice(&[button::START, button::A]);
+        }
+        let pads = m.route_users(&users);
+        m.run(pads, (0, 0, false));
+    }
+    assert_eq!(host.save_state(), m.save_state());
+    assert_eq!(guest.save_state(), m.save_state());
+    guest.net_stop();
+    assert_eq!(guest.net_status().state, 0);
+}

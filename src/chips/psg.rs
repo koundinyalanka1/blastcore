@@ -1,0 +1,190 @@
+//! Texas Instruments SN76489 as integrated in Sega VDPs (16-bit noise LFSR).
+
+use crate::state::{StateReader, StateWriter};
+
+/// 2 dB attenuation steps, full scale per channel ~8191.
+const VOLUME: [i16; 16] = [
+    8191, 6507, 5168, 4105, 3261, 2590, 2057, 1634, 1298, 1031, 819, 650, 517, 410, 326, 0,
+];
+
+#[derive(Clone, Debug)]
+pub struct Psg {
+    tone: [u16; 3],
+    noise: u8,
+    vol: [u8; 4],
+    latch: u8,
+    counter: [u16; 4],
+    out: [bool; 4],
+    lfsr: u16,
+    /// Game Gear stereo register: bit n = right channel n, bit n+4 = left.
+    pub stereo: u8,
+}
+
+impl Default for Psg {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Psg {
+    pub fn new() -> Self {
+        Self {
+            tone: [0; 3],
+            noise: 0,
+            vol: [15; 4],
+            latch: 0,
+            counter: [0; 4],
+            out: [true; 4],
+            lfsr: 0x8000,
+            stereo: 0xff,
+        }
+    }
+
+    pub fn write(&mut self, v: u8) {
+        if v & 0x80 != 0 {
+            self.latch = (v >> 4) & 7;
+            let ch = (self.latch >> 1) as usize;
+            if self.latch & 1 != 0 {
+                self.vol[ch] = v & 15;
+            } else if ch == 3 {
+                self.noise = v & 7;
+                self.lfsr = 0x8000;
+            } else {
+                self.tone[ch] = (self.tone[ch] & 0x3f0) | (v & 15) as u16;
+            }
+        } else {
+            let ch = (self.latch >> 1) as usize;
+            if self.latch & 1 != 0 {
+                self.vol[ch] = v & 15;
+            } else if ch == 3 {
+                self.noise = v & 7;
+                self.lfsr = 0x8000;
+            } else {
+                self.tone[ch] = (self.tone[ch] & 15) | ((v & 0x3f) as u16) << 4;
+            }
+        }
+    }
+
+    /// Advance one internal tick (input clock / 16).
+    pub fn tick(&mut self) {
+        for ch in 0..3 {
+            if self.counter[ch] > 0 {
+                self.counter[ch] -= 1;
+            }
+            if self.counter[ch] == 0 {
+                self.counter[ch] = self.tone[ch].max(1);
+                // Periods 0 and 1 hold the output high (used for PCM playback).
+                self.out[ch] = if self.tone[ch] <= 1 {
+                    true
+                } else {
+                    !self.out[ch]
+                };
+            }
+        }
+        if self.counter[3] > 0 {
+            self.counter[3] -= 1;
+        }
+        if self.counter[3] == 0 {
+            self.counter[3] = match self.noise & 3 {
+                0 => 0x10,
+                1 => 0x20,
+                2 => 0x40,
+                _ => self.tone[2].max(1),
+            };
+            self.out[3] = !self.out[3];
+            if self.out[3] {
+                let fb = if self.noise & 4 != 0 {
+                    (self.lfsr ^ (self.lfsr >> 3)) & 1
+                } else {
+                    self.lfsr & 1
+                };
+                self.lfsr = (self.lfsr >> 1) | (fb << 15);
+            }
+        }
+    }
+
+    /// Current (left, right) output.
+    pub fn output(&self) -> (i32, i32) {
+        let mut l = 0i32;
+        let mut r = 0i32;
+        for ch in 0..4 {
+            let on = if ch == 3 {
+                self.lfsr & 1 != 0
+            } else {
+                self.out[ch]
+            };
+            if on {
+                let v = VOLUME[self.vol[ch] as usize] as i32;
+                if self.stereo & (0x10 << ch) != 0 {
+                    l += v;
+                }
+                if self.stereo & (1 << ch) != 0 {
+                    r += v;
+                }
+            }
+        }
+        (l, r)
+    }
+
+    pub fn save(&self, w: &mut StateWriter) {
+        w.u16s(&self.tone);
+        w.u8(self.noise);
+        w.bytes(&self.vol);
+        w.u8(self.latch);
+        w.u16s(&self.counter);
+        for o in self.out {
+            w.bool(o);
+        }
+        w.u16(self.lfsr);
+        w.u8(self.stereo);
+    }
+
+    pub fn load(&mut self, r: &mut StateReader) {
+        r.u16s_into(&mut self.tone);
+        self.noise = r.u8();
+        r.bytes_into(&mut self.vol);
+        self.latch = r.u8();
+        r.u16s_into(&mut self.counter);
+        for o in self.out.iter_mut() {
+            *o = r.bool();
+        }
+        self.lfsr = r.u16();
+        self.stereo = r.u8();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psg_tone_period_and_volume() {
+        let mut p = Psg::new();
+        p.write(0x80 | 0x05); // ch0 tone low = 5
+        p.write(0x00); // high = 0
+        p.write(0x90); // ch0 volume 0 dB
+        let mut edges = 0;
+        let mut last = p.output().0;
+        for _ in 0..100 {
+            p.tick();
+            let now = p.output().0;
+            if now != last {
+                edges += 1;
+            }
+            last = now;
+        }
+        assert_eq!(edges, 20, "a period of 5 toggles every 5 ticks");
+        assert!(p.output().0 == 0 || p.output().0 == 8191);
+    }
+
+    #[test]
+    fn psg_white_noise_uses_two_taps() {
+        let mut p = Psg::new();
+        p.write(0xe4); // white noise, rate N/512
+        let start = p.lfsr;
+        for _ in 0..0x20 {
+            p.tick();
+        }
+        assert_ne!(p.lfsr, start);
+    }
+}

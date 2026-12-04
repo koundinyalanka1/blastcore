@@ -1,0 +1,38 @@
+# Builds the Blastcore libretro core with Cargo from the variables libretro
+# build systems pass, so a make-driven core builder (RetroPal's
+# scripts/libretro_cores.json, RetroArch-style recipes) can treat it like any
+# other core. Every variable is optional:
+#
+#   platform     unix | osx | android | ios-arm64 (informational; the target
+#                comes from CC or RUST_TARGET)
+#   CC           C compiler/linker driver; its -print-target-triple selects the
+#                Rust target (NDK clang -> *-linux-android*, an iOS wrapper
+#                with -target arm64-apple-ios15.0[-simulator] -> aarch64-apple-ios[-sim])
+#   RUST_TARGET  explicit Rust target triple (overrides CC detection)
+#   IOSSDK       iphoneos | iphonesimulator when CC does not say
+#   LDFLAGS      linker flags (for example 16 KiB pages and a build ID)
+#   SHARED       shared-library link flags (install name, exports, sections)
+#   TARGET       output file (default: blastcore_libretro[_android|_ios].<ext>)
+#   GIT_VERSION  suffix for library_version
+#
+# Needs a Rust toolchain with the target installed (`rustup target add ...`).
+# See docs/RETROPAL.md.
+
+export BLASTCORE_CC := $(if $(filter default,$(origin CC)),,$(CC))
+export BLASTCORE_PLATFORM := $(platform)
+export BLASTCORE_RUST_TARGET := $(RUST_TARGET)
+export BLASTCORE_IOSSDK := $(IOSSDK)
+export BLASTCORE_LDFLAGS := $(LDFLAGS)
+export BLASTCORE_SHARED := $(SHARED)
+export BLASTCORE_TARGET := $(TARGET)
+export BLASTCORE_GIT_VERSION := $(GIT_VERSION)
+
+BUILD := bash "$(CURDIR)/scripts/build-libretro.sh"
+
+.PHONY: all clean
+
+all:
+	@$(BUILD) build
+
+clean:
+	@$(BUILD) clean
