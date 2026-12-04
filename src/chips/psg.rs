@@ -2,6 +2,16 @@
 
 use crate::state::{StateReader, StateWriter};
 
+/// Peak-to-peak level of one channel at full volume in the Mega Drive and
+/// Master System mixes: GPGX's level with its default PSG preamp, measured
+/// from a tone on both systems (ROADMAP, 2026-12-04 audio entry).
+pub const MIX_LEVEL: i32 = 4200;
+
+/// Scale `Psg::output` (8191 per channel at full volume) to the mix level.
+pub fn to_mix(v: i32) -> i32 {
+    v * MIX_LEVEL / VOLUME[0] as i32
+}
+
 /// 2 dB attenuation steps, full scale per channel ~8191.
 const VOLUME: [i16; 16] = [
     8191, 6507, 5168, 4105, 3261, 2590, 2057, 1634, 1298, 1031, 819, 650, 517, 410, 326, 0,
@@ -72,13 +82,13 @@ impl Psg {
                 self.counter[ch] -= 1;
             }
             if self.counter[ch] == 0 {
+                // Periods 0 and 1 toggle on every tick, ultrasonic, so the
+                // channel averages half its level: sample playback through
+                // the volume register sounds at that level on hardware and in
+                // GPGX, and a channel leaving period 0 starts with the phase
+                // the tick count gives it (measured, ROADMAP 2026-12-04).
                 self.counter[ch] = self.tone[ch].max(1);
-                // Periods 0 and 1 hold the output high (used for PCM playback).
-                self.out[ch] = if self.tone[ch] <= 1 {
-                    true
-                } else {
-                    !self.out[ch]
-                };
+                self.out[ch] = !self.out[ch];
             }
         }
         if self.counter[3] > 0 {
@@ -175,6 +185,56 @@ mod tests {
         }
         assert_eq!(edges, 20, "a period of 5 toggles every 5 ticks");
         assert!(p.output().0 == 0 || p.output().0 == 8191);
+    }
+
+    #[test]
+    fn psg_periods_0_and_1_toggle_every_tick() {
+        for period in [0x00, 0x01] {
+            let mut p = Psg::new();
+            p.write(0x80 | period);
+            p.write(0x00);
+            p.write(0x90);
+            let mut sum = 0;
+            for _ in 0..1000 {
+                p.tick();
+                sum += p.output().0;
+            }
+            assert_eq!(sum, 500 * 8191, "period {period} averages half the level");
+        }
+    }
+
+    #[test]
+    fn psg_channel_leaving_period_0_keeps_the_tick_parity() {
+        // Two channels set to the same period d ticks apart, both leaving
+        // period 0: an odd d puts them in antiphase (GPGX, measured).
+        for d in 2..10 {
+            let mut p = Psg::new();
+            p.write(0x90);
+            p.write(0xb0);
+            for _ in 0..7 {
+                p.tick();
+            }
+            p.write(0xa0);
+            p.write(0x0c); // ch1 = $0C0
+            for _ in 0..d {
+                p.tick();
+            }
+            p.write(0x80);
+            p.write(0x0c); // ch0 = $0C0
+            let mut both = 0;
+            for _ in 0..2000 {
+                p.tick();
+                let (l, _) = p.output();
+                if l == 2 * 8191 || l == 0 {
+                    both += 1;
+                }
+            }
+            if d % 2 == 0 {
+                assert!(both > 1900, "d={d}: in phase ({both})");
+            } else {
+                assert!(both < 100, "d={d}: antiphase ({both})");
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 mod tests;
 pub mod vdp;
 
-use crate::chips::{psg::Psg, ym2413::Ym2413};
+use crate::chips::{dc_block::DcBlock, psg, psg::Psg, ym2413::Ym2413};
 use crate::cpu::z80::{Z80, Z80Bus};
 use crate::genesis::{NTSC_MCLK, PAL_MCLK, io::button};
 use crate::state::{StateReader, StateWriter};
@@ -39,7 +39,8 @@ pub(crate) fn power_on_mclk(total_lines: u16, pal: bool) -> u32 {
     let lines = total_lines as u32 - 192 + 159 - if pal { 27 } else { 0 };
     (lines * 3420 + 1004) / 7 * 7
 }
-const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x07";
+/// Version 6 had no FM, version 7 no output filter.
+const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x08";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
@@ -53,6 +54,15 @@ enum Mapper {
     None,
     Sega,
     Codemasters,
+}
+
+/// A write to the sound chips, held until the audio has run to its time.
+#[derive(Clone, Copy, Debug)]
+enum AudioWrite {
+    Psg(u8),
+    Stereo(u8),
+    Fm(u8),
+    Control(u8),
 }
 
 #[derive(Clone)]
@@ -94,6 +104,9 @@ pub struct Hw {
     line_cycle: u32,
     /// Line cycle at which the current instruction's port accesses happen.
     access: u32,
+    /// The current instruction's write to the PSG, the Game Gear stereo
+    /// register or the YM2413 (an instruction makes at most one).
+    audio_write: Option<AudioWrite>,
     /// Frontend cheats on cartridge ROM reads: Z80 address, replacement and
     /// the byte the ROM must hold for the patch to apply. Not saved in states.
     pub(crate) rom_patches: Vec<(u16, u8, Option<u8>)>,
@@ -282,6 +295,23 @@ impl Hw {
             data as u8
         }
     }
+
+    /// Apply a held sound write.
+    fn write_sound(&mut self, w: AudioWrite) {
+        match w {
+            AudioWrite::Psg(v) => self.psg.write(v),
+            AudioWrite::Stereo(v) => self.psg.stereo = v,
+            AudioWrite::Fm(v) => self.fm.write(v),
+            AudioWrite::Control(v) => self.audio_control = v,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_audio_write(&mut self) {
+        if let Some(w) = self.audio_write.take() {
+            self.write_sound(w);
+        }
+    }
 }
 
 impl Z80Bus for Hw {
@@ -384,7 +414,7 @@ impl Z80Bus for Hw {
         let port = port as u8;
         if self.model == Model::GameGear && port < 7 {
             if port == 6 {
-                self.psg.stereo = v;
+                self.audio_write = Some(AudioWrite::Stereo(v));
             }
             return;
         }
@@ -398,8 +428,8 @@ impl Z80Bus for Hw {
         {
             match port & 3 {
                 0 => self.fm.address = v,
-                1 => self.fm.write(v),
-                _ => self.audio_control = v,
+                1 => self.audio_write = Some(AudioWrite::Fm(v)),
+                _ => self.audio_write = Some(AudioWrite::Control(v)),
             }
             return;
         }
@@ -433,7 +463,7 @@ impl Z80Bus for Hw {
                 }
             }
             0x40 | 0x41 => {
-                self.psg.write(v);
+                self.audio_write = Some(AudioWrite::Psg(v));
                 // SG-1000: the SN76489AN READY pin holds Z80 WAIT for 32 clocks.
                 if self.model == Model::Sg1000 {
                     self.line_cycle += 32;
@@ -456,6 +486,8 @@ pub struct Sms {
     mix: (i32, i32, u32),
     pause: bool,
     fresh: bool,
+    /// The AC-coupled output stage.
+    pub hp: DcBlock,
     pub audio: Vec<i16>,
     pub frames: u64,
 }
@@ -553,6 +585,7 @@ impl Sms {
                 line: 0,
                 line_cycle: 0,
                 access: 0,
+                audio_write: None,
                 rom_patches: Vec::new(),
             },
             pal,
@@ -561,6 +594,7 @@ impl Sms {
             mix: (0, 0, 0),
             pause: false,
             fresh: true,
+            hp: DcBlock::new(0),
             audio: Vec::new(),
             frames: 0,
         };
@@ -603,6 +637,9 @@ impl Sms {
         h.fm_sample = 0;
         self.debt = power_on_mclk(h.vdp.total_lines(), self.pal) / 15;
         self.fresh = true;
+        let bypass = self.hp.bypass;
+        self.hp = DcBlock::new(self.sample_rate() as u32);
+        self.hp.bypass = bypass;
     }
 
     pub fn set_fm(&mut self, enabled: Option<bool>) {
@@ -657,8 +694,11 @@ impl Sms {
             }
             self.hw.line_cycle = self.debt;
             if self.debt >= LINE_CYCLES {
-                // Still held in reset after power-on.
-                self.clock_audio(LINE_CYCLES);
+                // Still held in reset after power-on; the sound chips run,
+                // through the hold's last partial line too, so the PSG ticks
+                // on GPGX's grid.
+                let rest = self.debt - LINE_CYCLES;
+                self.clock_audio(LINE_CYCLES + if rest < LINE_CYCLES { rest } else { 0 });
             }
             // GPGX: a line interrupt raised exactly on the line boundary is
             // latched only after the next instruction.
@@ -678,9 +718,23 @@ impl Sms {
                     crate::trace::z80(z.pc, mclk, z.a, z.irq, z.iff1);
                 }
                 self.hw.access = self.hw.line_cycle + self.access_offset();
+                let start = self.hw.line_cycle;
                 let c = self.z80.step(&mut self.hw);
+                // The SG-1000 PSG's wait states follow the write.
+                let wait = self.hw.line_cycle - start;
                 self.hw.line_cycle += c;
-                self.clock_audio(c);
+                match self.hw.audio_write.take() {
+                    Some(w) => {
+                        // GPGX writes at the access time, after the sound
+                        // ticks strictly before it (measured, ROADMAP
+                        // 2026-12-04).
+                        let at = (self.hw.access - start).clamp(1, c) - 1;
+                        self.clock_audio(at);
+                        self.hw.write_sound(w);
+                        self.clock_audio(c - at + wait);
+                    }
+                    None => self.clock_audio(c + wait),
+                }
             }
             self.debt = self.hw.line_cycle - LINE_CYCLES;
         }
@@ -726,11 +780,14 @@ impl Sms {
             }
             self.mix = (self.mix.0 + l, self.mix.1 + r, self.mix.2 + 1);
             if self.mix.2 == SAMPLE_CYCLES / 16 {
+                // GPGX's level, measured: 4,200 per PSG channel at full volume;
+                // the YM2413 keeps its level relative to the PSG.
                 let n = self.mix.2 as i32;
-                self.audio
-                    .push((self.mix.0 / n).clamp(-32768, 32767) as i16);
-                self.audio
-                    .push((self.mix.1 / n).clamp(-32768, 32767) as i16);
+                let (l, r) = self
+                    .hp
+                    .output(psg::to_mix(self.mix.0 / n), psg::to_mix(self.mix.1 / n));
+                self.audio.push(l);
+                self.audio.push(r);
                 self.mix = (0, 0, 0);
             }
         }
@@ -766,15 +823,20 @@ impl Sms {
         w.u8(h.fm_cycles);
         w.i32(h.fm_sample);
         h.fm.save(&mut w);
+        self.hp.save(&mut w);
         w.buf
     }
 
     /// Restore a state; RAM allocations keep their addresses for frontends.
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        let legacy = data.starts_with(b"SMSMS\x00\x00\x06");
-        if !legacy && !data.starts_with(STATE_MAGIC) {
+        let version = match data.get(..8) {
+            Some(m) if m[..7] == STATE_MAGIC[..7] => m[7],
+            _ => return false,
+        };
+        if !(6..=8).contains(&version) {
             return false;
         }
+        let legacy = version == 6;
         let mut r = StateReader::new(&data[8..]);
         let mut next = self.clone();
         next.z80.load(&mut r);
@@ -816,6 +878,10 @@ impl Sms {
             h.fm_sample = r.i32();
             h.fm.load(&mut r);
             r.bad |= h.fm_cycles >= 72 || h.fm_sample.unsigned_abs() > 160000;
+        }
+        next.hp.clear();
+        if version >= 8 {
+            next.hp.load(&mut r);
         }
         if r.bad
             || !r.at_end()

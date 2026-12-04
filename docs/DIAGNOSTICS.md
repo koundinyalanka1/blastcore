@@ -77,8 +77,9 @@ This catches wrong notes, missing channels or samples, wrong envelopes,
 balance errors between chips and timing errors. It ignores resampling,
 filtering above 16 kHz and a constant volume difference. The thresholds are
 provisional: they were set on Sonic the Hedgehog, Alex Kidd in Miracle World
-and Columns while the mixer still differed (see the 2026-12-04 log entry).
-Recalibrate them with `AUDIO_LOG` once the mixer matches.
+and Columns while the mixer still differed (see the 2026-12-04 log entries).
+The mixer now matches (M8s), so recalibrate them with `AUDIO_LOG`. The attack
+of a note can exceed the shape threshold on its own.
 
 **Controls.** Port 1 is a pad driven by a script that depends only on the
 frame number, so both cores always see the same input. RetroPad buttons map

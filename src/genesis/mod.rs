@@ -4,7 +4,7 @@ pub mod cart;
 pub mod io;
 pub mod vdp;
 
-use crate::chips::{psg::Psg, ym2612::Ym2612};
+use crate::chips::{dc_block::DcBlock, psg, psg::Psg, ym2612::Ym2612};
 use crate::cpu::{
     m68000::{M68kBus, M68000},
     z80::{Z80, Z80Bus},
@@ -21,7 +21,9 @@ const YM_DIV: u32 = 7 * 144;
 /// Master clocks per YM2612 internal clock.
 const YM_CLK: u32 = 7 * 6;
 const PSG_DIV: u32 = 15 * 16;
-const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x0c";
+const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x0d";
+/// The previous version, without the output filter.
+const STATE_MAGIC_0C: &[u8; 8] = b"SMGEN\x00\x00\x0c";
 
 pub struct Hw {
     /// 64 KiB work RAM; byte at address `a` is stored at `a ^ 1` (GPGX layout).
@@ -481,6 +483,8 @@ pub struct Genesis {
     z80_mclk: u32,
     ym_acc: u32,
     psg_acc: u32,
+    /// The AC-coupled output stage.
+    pub hp: DcBlock,
     pub audio: Vec<i16>,
     pub frames: u64,
     /// The VDP starts after VBlank, so no VINT on the first frame after reset.
@@ -564,6 +568,7 @@ impl Genesis {
             z80_mclk: 0,
             ym_acc: 0,
             psg_acc: 0,
+            hp: DcBlock::new(0),
             audio: Vec::with_capacity(2048),
             frames: 0,
             fresh: true,
@@ -616,6 +621,9 @@ impl Genesis {
         self.hw.ym.reset();
         self.hw.ym_busy = 0;
         self.hw.psg = Psg::new();
+        let bypass = self.hp.bypass;
+        self.hp = DcBlock::new(self.sample_rate() as u32);
+        self.hp.bypass = bypass;
         self.hw.z80_busreq = false;
         self.hw.z80_reset = true;
         self.z80.reset();
@@ -778,8 +786,13 @@ impl Genesis {
                 let (dl, dr) = s.hw.cd.cdda_sample(rate);
                 (s.hw.pcm.out.0 + dl, s.hw.pcm.out.1 + dr)
             });
-            let l = (fl * 8 + pl / 4 + cl / 2).clamp(-32768, 32767) as i16;
-            let r = (fr * 8 + pr / 4 + cr / 2).clamp(-32768, 32767) as i16;
+            // GPGX's levels, measured: 32 per YM2612 DAC step, 4,200 per PSG
+            // channel at full volume (ROADMAP, 2026-12-04 audio entry). The
+            // Sega CD's PCM and CD-DA levels are not yet measured.
+            let (l, r) = self.hp.output(
+                fl * 32 + psg::to_mix(pl) + cl / 2,
+                fr * 32 + psg::to_mix(pr) + cr / 2,
+            );
             self.audio.push(l);
             self.audio.push(r);
         }
@@ -931,11 +944,13 @@ impl Genesis {
         if let Some(s) = &self.hw.scd {
             s.save(&mut w);
         }
+        self.hp.save(&mut w);
         w.buf
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        if data.len() < 8 || &data[..8] != STATE_MAGIC {
+        let filtered = data.starts_with(STATE_MAGIC);
+        if !filtered && !data.starts_with(STATE_MAGIC_0C) {
             return false;
         }
         let mut r = StateReader::new(&data[8..]);
@@ -975,6 +990,11 @@ impl Genesis {
         if scd.as_mut().is_some_and(|s| !s.load(&mut r)) {
             return false;
         }
+        let mut hp = self.hp;
+        hp.clear();
+        if filtered {
+            hp.load(&mut r);
+        }
         if r.bad || !r.at_end() || page > 7 {
             return false;
         }
@@ -990,6 +1010,7 @@ impl Genesis {
         self.hw.vdp = vdp;
         self.hw.psg = psg;
         self.hw.ym = ym;
+        self.hp = hp;
         (self.hw.ym_busy, self.hw.frame_mclk) = (ym_busy, frame_mclk);
         let buttons = self.hw.io.buttons;
         self.hw.io = io;

@@ -1,5 +1,6 @@
 //! Sound and video chips shared by system models.
 
+pub mod dc_block;
 pub mod psg;
 pub mod rf5c164;
 pub mod ym2413;

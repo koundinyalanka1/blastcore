@@ -441,7 +441,9 @@ impl Ym2612 {
         if p & 0x200 != 0 { -v } else { v }
     }
 
-    /// Generate one output sample (rate = clock / 144). Returns 9-bit-per-channel mix.
+    /// Generate one output sample (rate = clock / 144). Returns the sum of the
+    /// channels' 9-bit DAC levels, including the discrete YM2612's crossover
+    /// ("ladder") offsets.
     pub fn clock(&mut self) -> (i32, i32) {
         self.timers();
         self.eg_div += 1;
@@ -477,12 +479,15 @@ impl Ym2612 {
                 self.channel(c, am_wave, pm_wave)
             };
             let o = out.clamp(-8192, 8191) >> 5;
-            if self.ch[c].left {
-                l += o;
-            }
-            if self.ch[c].right {
-                r += o;
-            }
+            // In each sample's four output cycles, the Model 1 YM2612 drives a
+            // channel's 9-bit value plus 1 once and the value's sign three
+            // times. So a value v sounds as v + 4 when v >= 0 and v - 3 when
+            // negative, and a side the channel is not panned to still carries
+            // +4 or -4. GPGX's default YM2612 (MAME, discrete) measures the
+            // same (ROADMAP, 2026-12-04 audio entry).
+            let (on, off) = if o >= 0 { (o + 4, 4) } else { (o - 3, -4) };
+            l += if self.ch[c].left { on } else { off };
+            r += if self.ch[c].right { on } else { off };
         }
         (l, r)
     }
@@ -732,6 +737,27 @@ mod tests {
         y.write(0, 0x27);
         y.write(1, 0x15);
         assert_eq!(y.status() & 1, 0);
+    }
+
+    #[test]
+    fn ym_dac_ladder_offsets_like_the_discrete_chip() {
+        let mut y = Ym2612::new();
+        assert_eq!(y.clock(), (24, 24), "six silent channels sound as +4 each");
+        y.write(0, 0x2b);
+        y.write(1, 0x80);
+        // DAC $80 is 9-bit 0, $81 is 2, $7F is -2, $7E is -4.
+        for (dac, level) in [(0x80, 4), (0x81, 6), (0x7f, -5), (0x7e, -7)] {
+            y.write(0, 0x2a);
+            y.write(1, dac);
+            assert_eq!(y.clock(), (20 + level, 20 + level), "DAC {dac:02X}");
+        }
+        y.write(2, 0xb6);
+        y.write(3, 0x80); // channel 6 to the left only
+        assert_eq!(
+            y.clock(),
+            (20 - 7, 20 - 4),
+            "the other side carries the sign"
+        );
     }
 
     #[test]

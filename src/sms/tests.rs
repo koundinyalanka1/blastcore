@@ -347,11 +347,13 @@ fn fm_test_rom_plays_and_replays_on_a_japanese_master_system() {
 fn fm_port_decode_and_psg_mute_follow_the_board() {
     for japan in [true, false] {
         let mut m = Sms::new_with(Model::MasterSystem, SMS, false, Some(japan)).unwrap();
+        m.hp.bypass = true; // check the mix itself
         m.set_fm(Some(true));
-        m.hw.output(0x7f, 0x90); // full-volume constant PSG channel
+        m.hw.psg.write(0x90); // full-volume PSG channel at period 0
         m.hw.output(0x3e, 0xac); // remove pad contribution on the export board
         for value in 0..4 {
             m.hw.output(if japan { 0xf2 } else { 0xc3 }, value);
+            m.hw.apply_audio_write();
             assert_eq!(
                 m.hw.input(0xf2),
                 if japan { value } else { 0xf8 | value & 1 }
@@ -370,4 +372,41 @@ fn fm_port_decode_and_psg_mute_follow_the_board() {
             assert_eq!(m.hw.input(0xc0), m.hw.pad_dc() & 0xf9);
         }
     }
+}
+
+#[test]
+fn psg_mix_has_gpgx_level_and_no_dc() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    m.hp.bypass = true;
+    for v in [0x8f, 0x3f, 0x90] {
+        m.hw.psg.write(v); // tone 0 at the lowest pitch, full volume
+    }
+    m.audio.clear();
+    m.clock_audio(SAMPLE_CYCLES * 4000);
+    let left = |m: &Sms| m.audio.iter().step_by(2).copied().collect::<Vec<_>>();
+    let l = left(&m);
+    assert_eq!(
+        (*l.iter().min().unwrap(), *l.iter().max().unwrap()),
+        (0, 4200)
+    );
+    m.hp.bypass = false;
+    m.audio.clear();
+    m.clock_audio(SAMPLE_CYCLES * 40_000);
+    let tail: Vec<i64> = left(&m)[30_000..].iter().map(|&s| s as i64).collect();
+    let mean = tail.iter().sum::<i64>() / tail.len() as i64;
+    assert!(mean.abs() < 50, "mean {mean}");
+}
+
+#[test]
+fn state_of_version_7_loads_without_the_output_filter() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    run(&mut m, 3);
+    let mut old = m.save_state();
+    old.truncate(old.len() - 24);
+    old[7] = 7;
+    let mut n = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    assert!(n.load_state(&old));
+    assert_eq!(n.hw.ram, m.hw.ram);
+    old[7] = 9;
+    assert!(!n.load_state(&old));
 }

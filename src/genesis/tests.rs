@@ -361,3 +361,43 @@ fn display_switch_redraws_within_hblank_and_blanks_after() {
     assert_eq!(px(11), px(10));
     assert_eq!(px(12), px(9));
 }
+
+#[test]
+fn audio_mix_has_gpgx_levels_and_no_dc() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    g.hp.bypass = true;
+    g.hw.psg.write(0x8f);
+    g.hw.psg.write(0x3f); // tone 0 at the lowest pitch
+    g.hw.psg.write(0x90); // full volume
+    g.audio.clear();
+    g.mix_audio(YM_DIV * 4000);
+    let left = |g: &Genesis| g.audio.iter().step_by(2).copied().collect::<Vec<_>>();
+    // Six silent FM channels rest at +4 DAC steps of 32 each; the PSG channel
+    // swings 4,200 above them (GPGX's levels).
+    let l = left(&g);
+    let (lo, hi) = (*l.iter().min().unwrap(), *l.iter().max().unwrap());
+    assert_eq!((lo, hi), (24 * 32, 24 * 32 + 4200));
+    // The output stage removes the offset.
+    g.hp.bypass = false;
+    g.audio.clear();
+    g.mix_audio(YM_DIV * 40_000);
+    let tail: Vec<i64> = left(&g)[30_000..].iter().map(|&s| s as i64).collect();
+    let mean = tail.iter().sum::<i64>() / tail.len() as i64;
+    assert!(mean.abs() < 50, "mean {mean}");
+}
+
+#[test]
+fn state_without_the_output_filter_still_loads() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    for _ in 0..3 {
+        g.run_frame();
+    }
+    let mut old = g.save_state();
+    old.truncate(old.len() - 24); // the filter's two channels
+    old[..8].copy_from_slice(STATE_MAGIC_0C);
+    let mut h = Genesis::new(SMOKE, None).unwrap();
+    assert!(h.load_state(&old));
+    assert_eq!(h.hw.ram, g.hw.ram);
+    old.push(0);
+    assert!(!h.load_state(&old));
+}
