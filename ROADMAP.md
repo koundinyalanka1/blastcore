@@ -148,12 +148,11 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Stop copying the cartridge ROM on every state load (`Genesis::load_state` clones the cartridge and `Sms::load_state` the whole machine, up to 10 MiB), which rewind does every frame. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; interlace output height; overclock stays deterministic. | Open; render skip and state-load cost first, for low-end Android |
 | M14l · Sega CD extras | CHD images; `m3u` playlists and the disk control interface; `system_bram` (per BIOS or per game), `cart_bram` and `cart_size` (backup RAM cartridge); `cdda_volume`, `pcm_volume`; `add_on` (MegaSD/MSU-MD CD audio for cartridge games); the M10 gaps real discs need (mode-2 sectors, subcode, 1M dot and cell views). CHD needs a dependency decision first: the crate has none, so either an in-tree reader or a reviewed pure-Rust crate under a compatible licence. | Synthetic discs and playlists; backup RAM file names and contents as GPGX; MSU-MD with an authored test. | Open |
 | M14m · 44.1 kHz output | Resample the mix to 44.1 kHz in the libretro core. | Needed only if T5 shows Android or iOS mishandling the native rates (53,267 Hz Mega Drive, 44,744 Hz Master System). | Contingent on T5 |
-| M14n · RetroPal branch | The RetroPal change list in docs/RETROPAL.md. Also confirm that RetroPal keeps cheats identical on both netplay devices (or disables them there) and blocks them in RetroAchievements hardcore. | RetroPal's T4 suites pass on the branch. | Waits for RetroPal's uncommitted work to land |
+| M14n · RetroPal branch | The RetroPal change list in docs/RETROPAL.md. Also confirm that RetroPal keeps cheats identical on both netplay devices (or disables them there) and blocks them in RetroAchievements hardcore. | RetroPal's T4 suites pass on the branch. | Integrated on `blastcore-integration` at `1313a97`. T4 passed. Netplay and hardcore qualification remain open. |
 | M14o · Qualification and release | T3 differential on real ROMs (frames, RAM, `SAVE_RAM`, a known code per cheat format); the T5 checklist on the Android emulator and iOS simulator; T6 devices, including a 32-bit ARM TV; the publisher's rights sign-off. | Gates G3 and G4. | Needs the user's ROMs in `retropal_test_roms` |
 
 **Order of work.** M14f and M14g complete RetroPal's option set (G2). Then come
-M14h (EEPROM blocks G3) and the M14k render skip. M14n starts once RetroPal's
-working tree is committed, and M14o once real ROMs are available. M14i, M14j and
+M14h (EEPROM blocks G3) and the M14k render skip. M14n is on its integration branch. M14o needs the user’s real ROMs. M14i, M14j and
 M14l finish GPGX parity; M14m happens only if T5 needs it.
 
 ### Not planned for M14
@@ -243,9 +242,9 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
-| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option and cheats. Open: the remaining video and sound options, saves, the GPGX parity slices, the RetroPal branch and qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
+| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option and cheats. The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: EEPROM, other GPGX parity work and release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
-**Handoff (2026-12-03):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
+**Handoff (2026-12-04):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
 
 **Current priority: M14.** Continue
@@ -290,6 +289,17 @@ Rebuild the Android library and APK after any C ABI change (see AGENTS.md checks
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-04 · RetroPal branch and migration checks
+
+RetroPal commit `1313a97` on `blastcore-integration` uses Blastcore `0861e70`. The settings migration preserves existing values and gives newer keys precedence in a mixed backup. The regression test covers distinct battery, resume and sidecar filenames and verifies that original legacy bytes survive new saves.
+
+| Check | Observed result |
+| --- | --- |
+| `bash scripts/check.sh` and `bash scripts/check-mobile.sh` | Both passed locally, including rcheevos, loopback netplay, three Android ABIs, both iOS targets and host C ABI. Hosted Ubuntu and macOS passed in run 47163335864 at `8373f53`. |
+| RetroPal `flutter test --no-pub`, `python3 -m unittest discover -s scripts`, `ctest --test-dir build/native-test` | 1,244 Flutter, 123 Python and 14 native tests passed. |
+| RetroPal `core_builder.py verify --platform all`, debug APK inspection, iPhone simulator XCTest | The APK carries the three verified Blastcore binaries and Apache license. Both iOS receipts match the pin. Two loader tests and the bundled qualification case inventory passed. |
+| T3/T5/T6 | Commercial-game save cross-loading, audio/visual comparisons, on-device Sega gameplay and TV throughput were **not run**. The requested Sega ROMs were unavailable. |
 
 ### 2026-12-03 · Master System FM and NTSC video
 

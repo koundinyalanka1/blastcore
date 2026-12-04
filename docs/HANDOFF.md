@@ -1,4 +1,4 @@
-# Handoff: M14 RetroPal swap (2026-12-03)
+# M14 RetroPal handoff (2026-12-04)
 
 Read this first, then `ROADMAP.md` (M14) and `docs/RETROPAL.md`.
 
@@ -9,16 +9,24 @@ Read this first, then `ROADMAP.md` (M14) and `docs/RETROPAL.md`.
 - Every option RetroPal shows must work. Keep meaningful GPGX features (cheats, FM and similar), not GPGX's hacks.
 - The user allowed commits and pushes to both repos (Blastcore and RetroPal at `~/flutter_projects/yage`).
 
-## State
-- Blastcore: branch `retropal-integration`, pushed (M14a–M14e done). **CI run 47157108656 FAILED**: the "Baseline" step on ubuntu-latest (macOS was cancelled). The local `scripts/check.sh` passes on macOS. Fix this first: read the job log with curl (`gh` is not installed) and suspect Linux-only differences, such as `sed -i`, `objdump` or the toolchain.
-- RetroPal: branch `ios-13-cores`, pushed (commit f5db7da). Nothing has been swapped yet.
-- Test ROMs: the user was asked for the list below, to put in `~/Downloads/retropal_test_roms`. None are there yet and they must never be committed.
+## Current branches and next checks
+
+RetroPal’s `blastcore-integration` branch at `1313a97` pins Blastcore `0861e70` for all four Sega cartridge systems. The builds include Master System FM and all four NTSC presets. Existing RetroPal Sega settings migrate on load. New saves use `<game>.blastcore.sav` and `<rom>.blastcore.ssN`. Players’ GPGX files retain their original names.
+
+Blastcore’s `retropal-integration` branch also carries the CI fixes. The local baseline and all mobile artifact checks passed. GitHub Actions passed on Ubuntu and macOS at `8373f53`. [Baseline run 47163335864](https://github.com/koundinyalanka1/blastcore/actions/runs/47163335864)
+
+RetroPal built a debug APK with all three Android ABIs and verified both iOS framework packages. The Flutter, Python, CTest and iPhone simulator loader/contract checks passed. The next qualification step is to test battery saves, FM audio, NTSC video, cheats and frame pacing with the user's cartridges. EEPROM, SVP and lock-on are tracked separately in M14h and M14i. Physical devices and publisher sign-off remain release gates.
+
+Requested ROMs belong in `~/Downloads/retropal_test_roms`. The Sega titles below were unavailable for this run.
+
   - Mega Drive: Sonic 1, Sonic 2, Phantasy Star IV, Wonder Boy in Monster World, SF2' Special Champion Edition, Virtua Racing, Super SF2, Sonic & Knuckles plus Sonic 3, Micro Machines 2.
   - Master System: Sonic, Phantasy Star (J), Ys (J), Micro Machines.
   - Game Gear: Sonic.
   - SG-1000: Flicky.
 
-## Next steps, in order
+## Original implementation brief (2026-12-03)
+
+These are the design notes used for the integration. Current status and pending checks are above.
 1. Record the saves decision:
    - In `docs/RETROPAL.md`, update the contract rows "Battery saves … Verify in M14h" and the migration section.
    - In `ROADMAP.md` M14h, remove "SAVE_RAM byte for byte as GPGX". EEPROM support stays a feature.

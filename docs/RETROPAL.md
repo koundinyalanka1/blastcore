@@ -58,7 +58,7 @@ libraries. On iOS it is the arm64 Mach-O dylib, minimum iOS 15, platform
 **Option keys.** Blastcore's options are named `blastcore_<GPGX suffix>` and
 take GPGX's value strings, for example `blastcore_region_detect` with
 `auto|ntsc-u|pal|ntsc-j`. RetroPal's change is therefore a mechanical key
-rename plus a one-time migration of stored per-game overrides. Blastcore offers
+rename plus a one-time migration of stored per-console overrides. Blastcore offers
 `SET_CORE_OPTIONS_V2` when the frontend reports options version 2 or higher, and
 otherwise falls back to `SET_VARIABLES`. RetroPal reports version 0, so it
 receives the `SET_VARIABLES` definitions. Blastcore never uses the v1 call,
@@ -115,36 +115,35 @@ a Sonic 3 & Knuckles lock-on dump.
 | G3 Qualification | T3 on real ROMs with no unexplained user-visible difference; T4 and T5 pass | The swap merges; GPGX remains only as a fallback build |
 | G4 Release | T6 passes; publisher rights sign-off | Ship; remove GPGX from RetroPal's packaged binaries, notices and store copy |
 
-## RetroPal-side changes (proposed, not applied)
+## RetroPal integration branch
 
-RetroPal's working tree has uncommitted work in the files below, so none of
-these edits have been made. Apply them on a RetroPal branch once that work lands.
+RetroPal commit `1313a97` on `blastcore-integration` includes the following changes.
 
 | File | Change |
 | --- | --- |
 | `scripts/libretro_cores.json` | New `blastcore` entry: repository, 40-character revision, `makefile: Makefile.libretro`, `make_target`, `output: libblastcore_libretro_android.so` and the `ios` block (framework `blastcore_libretro`, bundle ID `com.yourmateapps.retropal.blastcore`) |
-| `scripts/libretro_manifest.py` | `REQUIRED_CORES`: `blastcore` replaces `genesis_plus_gx` at G3 |
-| `scripts/build_libretro_cores.sh` | None expected. The GPGX special cases (`platform=unix`, `-DALIGN_LONG`, its store-multiple failure) stay GPGX-only |
+| `scripts/libretro_manifest.py` | The integration branch requires `blastcore` for the Sega cartridge systems |
+| `scripts/build_libretro_cores.sh` | Pass the output filename and pinned Git version to the Blastcore makefile. The GPGX special cases (`platform=unix`, `-DALIGN_LONG`, its store-multiple failure) stay GPGX-only |
 | `scripts/native_notices.py` | `'blastcore': 'Blastcore'` with the Apache-2.0 notice |
 | `lib/core/core_catalog.dart` | `CoreRuntimeProfile._('blastcore', [sms, gg, md, sg1000], iosFramework: 'blastcore_libretro')` replaces the GPGX profile |
 | `lib/models/console_option.dart` | The `_genesis` registry keys become `blastcore_*` with the same values |
 | `lib/models/core_runtime_profile.dart` | Effective defaults use the new keys |
-| `lib/services/emulator_service.dart` | Rename the pushes to `blastcore_*`; drop `ym2413_core`, `ym2612`, `enhanced_vscroll` and `overclock` |
+| `lib/services/emulator_service.dart` | Rename the pushes to `blastcore_*`; drop `ym2413_core`, `ym2612`, `enhanced_vscroll`, `overclock`, `overscan` and `audio_filter` |
 | `native/yage_env_callback.c` | Add `blastcore` to the `is_multi_core` list so it receives the same environment handling as GPGX. Options version 0 keeps it on `SET_VARIABLES` |
-| Settings storage | One-time migration of stored `genesis_plus_gx_*` per-game overrides to `blastcore_*` |
-| State slots | Key slots by core ID, or label old ones "made with Genesis Plus GX". Blastcore rejects GPGX states cleanly |
+| Settings storage | One-time migration of stored `genesis_plus_gx_*` per-console overrides to `blastcore_*` |
+| State slots | Use `<rom>.blastcore.ssN` for native slots and their sidecars |
 | Tests | Update the GPGX expectations in `core_extensions_against_binaries_test`, `core_setoption_values_against_binaries_test`, `core_cheat_support_against_binaries_test` (Blastcore's `retro_cheat_set` is a real function, so md/sms/gg/sg1000 keep their cheat editor), `console_core_options_test`, `settings_wiring_test`, `vulkan_readback_ir_test`, `test_core_builder.py`, `test_libretro_manifest.py` and `AppleNativeLoaderTests.swift` |
 | Docs | `docs/ARCHITECTURE.md` core table; the GPGX row in `docs/IMPLEMENTATION_PROGRESS.md` |
 
 ## Migration for existing users
 
 - **Battery saves.** Keep existing GPGX files for use with their original core.
-  RetroPal writes Blastcore saves separately. A shared extension or matching
+  RetroPal writes new battery saves as `<game>.blastcore.sav`. A shared extension or matching
   file size cannot identify a cartridge’s byte layout. EEPROM carts still
   need emulation and save support in M14h.
 - **States:** the formats are incompatible. Blastcore returns `false` for a GPGX
   state and leaves the running game untouched.
-- **Options:** per-game overrides are renamed. The values do not change.
+- **Options:** per-console overrides are renamed. The values do not change.
 - **Cheats:** the same code strings decode to the same patches. One behaviour
   changes: a Mega Drive RAM code whose value fits in a byte now writes the byte
   it names, as GPGX intends and does on big-endian hosts. GPGX's Android and iOS
