@@ -11,7 +11,8 @@
 # Environment: JOBS (parallel runs, default: CPU count), TIMEOUT (seconds per
 # ROM, default 1800), BASE=<tag> also lists the ROMs that diverge earlier than
 # in target/sweep_<tag>.tsv, LAST=1 keeps each ROM's last frame as PPMs under
-# target/sweep_<tag>/. CONTROLS, SEED, INPUT and AUDIO_* pass through to core_diff.
+# target/sweep_<tag>/, QUIET=1 drops the progress line printed (on stderr) as
+# each ROM finishes. CONTROLS, SEED, INPUT and AUDIO_* pass through to core_diff.
 # Optional: needs the local GPGX core ($GPGX_CORE, see scripts/env.sh) and a
 # release build of the core; never used by the baseline.
 set -euo pipefail
@@ -37,11 +38,16 @@ else
     # shellcheck disable=SC2086
     for f in $src; do if [ -f "$f" ]; then printf '%s\0' "$f"; fi; done
 fi | sort -z > "$list"
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+total=$(tr -cd '\0' < "$list" | wc -c | tr -d ' ')
 export SWEEP_LIB=$lib SWEEP_REF=$ref SWEEP_FRAMES=$frames SWEEP_TIMEOUT=${TIMEOUT:-1800} \
-    SWEEP_TBIN=$tbin SWEEP_LAST=${LAST:-} SWEEP_DIR=target/sweep_$tag
+    SWEEP_TBIN=$tbin SWEEP_LAST=${LAST:-} SWEEP_DIR=target/sweep_$tag SWEEP_OUT=$out \
+    SWEEP_TOTAL=$total SWEEP_START=$(date +%s) SWEEP_QUIET=${QUIET:-} SWEEP_ROOT=$src
+echo "$total ROMs, $frames frames each, $jobs at a time; results in $out" >&2
 [ -z "${LAST:-}" ] || mkdir -p "$SWEEP_DIR"
 : > "$out"
-xargs -0 -n 1 -P "${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}" bash -c '
+rmdir "$out.lock" 2>/dev/null || true
+xargs -0 -n 1 -P "$jobs" bash -c '
     rom=$1
     if [ -n "$SWEEP_LAST" ]; then
         d=$SWEEP_DIR/$(basename "$rom"); mkdir -p "$d"
@@ -50,11 +56,33 @@ xargs -0 -n 1 -P "${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}" b
     line=$("$SWEEP_TBIN" "$SWEEP_TIMEOUT" target/core_diff "$SWEEP_LIB" "$SWEEP_REF" "$rom" "$SWEEP_FRAMES" 2>/dev/null) \
         && code=0 || code=$?
     case $code in
-    0 | 1) printf "%s\n" "$line" ;;
-    124) printf "%s\tTIMEOUT\n" "$rom" ;;
-    *) printf "%s\tCRASH\t%s\n" "$rom" "$code" ;;
+    0 | 1) ;;
+    124) line=$(printf "%s\tTIMEOUT" "$rom") ;;
+    *) line=$(printf "%s\tCRASH\t%s" "$rom" "$code") ;;
     esac
-' _ < "$list" >> "$out"
+    # One worker at a time appends and reports, so the count runs in order.
+    until mkdir "$SWEEP_OUT.lock" 2>/dev/null; do sleep 0.05; done
+    printf "%s\n" "$line" >> "$SWEEP_OUT"
+    if [ -n "$SWEEP_QUIET" ]; then rmdir "$SWEEP_OUT.lock"; exit 0; fi
+    # Progress: count, elapsed, estimated time left, first differing frames.
+    n=$(wc -l < "$SWEEP_OUT" | tr -d " ")
+    t=$(( $(date +%s) - SWEEP_START ))
+    left=$(( t * (SWEEP_TOTAL - n) / n ))
+    hms() { printf "%d:%02d:%02d" $(($1 / 3600)) $(($1 / 60 % 60)) $(($1 % 60)); }
+    IFS=$(printf "\t") read -r _ _ v vf a af r rf _ <<< "$line"
+    case $v in
+    TIMEOUT | CRASH) res=$v ;;
+    *) res=""
+       [ "$v" = 0 ] || res="$res video@$vf"
+       [ "$a" = 0 ] || res="$res audio@$af"
+       [ "$r" = 0 ] || res="$res ram@$rf"
+       res=${res:- same} ;;
+    esac
+    name=${rom#"$SWEEP_ROOT"/}
+    printf "[%*d/%d] %s, about %s left  %-34s %s\n" ${#SWEEP_TOTAL} "$n" "$SWEEP_TOTAL" \
+        "$(hms $t)" "$(hms $left)" "${res# }" "$name" >&2
+    rmdir "$SWEEP_OUT.lock"
+' _ < "$list"
 rm -f "$list"
 
 # Totals per folder: ROMs, ROMs fully identical in video, audio and RAM (and

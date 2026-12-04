@@ -124,9 +124,17 @@ File names may contain spaces. The script copies the release core to
 sweep. It also rebuilds `target/core_diff` when the source is newer. It then
 runs every ROM on all CPUs and writes `core_diff`'s line per ROM to
 `target/sweep_<tag>.tsv`. The second column holds `TIMEOUT` or `CRASH` when a
-run failed. Finally, it prints totals per folder: the number of ROMs that
-match on every frame in video, audio and RAM together, and in each alone, the
-failed runs and the mean gain.
+run failed. It prints the number of ROMs when it starts. As each ROM finishes, it
+prints a progress line on stderr: the count, the elapsed time, an estimate of
+the time left, and the first differing frame of each kind (or `same`):
+
+```
+[ 214/1956] 0:05:12, about 0:42:20 left  audio@3120 ram@4861   Sonic the Hedgehog (USA, Europe).md
+```
+
+Finally, it prints totals per folder: the number of ROMs that match on every
+frame in video, audio and RAM together, and in each alone, the failed runs and
+the mean gain.
 
 | Variable | Meaning |
 | --- | --- |
@@ -134,6 +142,7 @@ failed runs and the mean gain.
 | `JOBS=n` | Parallel runs (default: the CPU count). |
 | `TIMEOUT=s` | Seconds per ROM (default 1800). |
 | `LAST=1` | Keeps each ROM's last frame as PPMs under `target/sweep_<tag>/`. |
+| `QUIET=1` | Drops the progress lines. |
 | `CONTROLS`, `SEED`, `INPUT`, `AUDIO_*` | Passed to `core_diff`. |
 
 At 10,000 frames (2 min 47 s of play), a Mega Drive game takes about 17 s and
