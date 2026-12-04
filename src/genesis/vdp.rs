@@ -577,10 +577,16 @@ impl Vdp {
         self.fifo_idx = (self.fifo_idx + 1) & 3;
         let i = ((self.addr >> 1) & 0x3f) as usize;
         let cram = (self.code & 0xf == 3).then(|| self.cram[i]);
+        let vsram = self.code & 0xf == 5;
         self.store(v);
         if cram.is_some_and(|c| c != self.cram[i])
             && (self.display_on() || i == (self.regs[7] & 0x3f) as usize)
         {
+            self.redraw_in_hblank(line_cycle);
+        }
+        // With 2-cell vertical scroll, a VSRAM write within HBlank also redraws
+        // the line, as GPGX `vdp_bus_w` does (Adventures of Batman & Robin).
+        if vsram && self.regs[11] & 4 != 0 && self.display_on() {
             self.redraw_in_hblank(line_cycle);
         }
         if self.fill_pending {
@@ -705,9 +711,25 @@ impl Vdp {
         v
     }
 
-    /// Called at the start of each scanline; `start` marks the frame's first
+    /// Starts a scanline and draws it; `start` marks the frame's first
     /// (VBlank) line. Returns true when VINT fires.
     pub fn start_line(&mut self, line: u16, start: bool) -> bool {
+        let vint = self.begin_line(line, start);
+        self.draw_active_line();
+        vint
+    }
+
+    /// Draws the current line if it is in active display. GPGX draws a line
+    /// after the line's DMA chunk, so a 68000-memory DMA chunk runs between
+    /// `begin_line` and this call.
+    pub fn draw_active_line(&mut self) {
+        if self.line < self.frame_active && !self.vblank_flag {
+            self.draw_line(self.line);
+        }
+    }
+
+    /// Line bookkeeping at the start of each scanline, before it is drawn.
+    pub fn begin_line(&mut self, line: u16, start: bool) -> bool {
         self.line = line;
         self.vint_raised = false;
         // GPGX latches the frame height at VBlank; mode changes apply next frame.
@@ -741,9 +763,6 @@ impl Vdp {
             if self.display_on() && self.mode5() {
                 self.parse_sprites(-1);
             }
-        }
-        if line < self.frame_active && !self.vblank_flag {
-            self.draw_line(line);
         }
         start
     }

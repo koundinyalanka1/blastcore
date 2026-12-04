@@ -2,9 +2,11 @@
 
 use crate::state::{StateReader, StateWriter};
 
+/// Regions a cartridge header lists. With none listed the console is American.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Regions {
     pub japan: bool,
+    pub japan_pal: bool,
     pub usa: bool,
     pub europe: bool,
 }
@@ -53,7 +55,7 @@ impl Cart {
             has_sram = true;
         }
         let banked = rom.len() > 0x40_0000 || &rom[0x100..0x108] == b"SEGA SSF";
-        let regions = parse_regions(&rom[0x1f0..0x1f3]);
+        let regions = parse_regions(&rom[0x1f0..0x1f4]);
         let size = ((end - start + 1) as usize)
             .next_power_of_two()
             .max(0x10000);
@@ -124,30 +126,35 @@ impl Cart {
     }
 }
 
+/// Reads the region field (`$1F0-$1F3`) the way GPGX `get_region` does, so a
+/// cartridge gets the same automatic region in both cores. The names `EUR`,
+/// `JAP` and `USA` (also `eur`, `Eur`, `jap`, `usa`) are taken whole. Otherwise
+/// every character, in either case, adds regions: `U`, `J` or `K` and `E` name
+/// one each; a hex digit or a byte below 16 is a mask (1 Japan, 2 Japan PAL,
+/// 4 USA, 8 Europe); a byte from `$80` adds its low four bits.
 fn parse_regions(f: &[u8]) -> Regions {
-    let mut r = Regions {
-        japan: false,
-        usa: false,
-        europe: false,
-    };
-    for &c in f {
-        match c {
-            b'J' => r.japan = true,
-            b'U' => r.usa = true,
-            b'E' => r.europe = true,
-            b'0'..=b'9' | b'A'..=b'F' if f.iter().all(|c| !b"JUE".contains(c)) => {
-                let v = (c as char).to_digit(16).unwrap_or(0);
-                r.japan |= v & 1 != 0;
-                r.usa |= v & 4 != 0;
-                r.europe |= v & 8 != 0;
+    let bits = match &f[..3] {
+        b"EUR" | b"eur" | b"Eur" => 8,
+        b"JAP" | b"jap" => 1,
+        b"USA" | b"usa" => 4,
+        _ => f.iter().fold(0, |bits, &c| {
+            bits | match c.to_ascii_uppercase() {
+                b'U' => 4,
+                b'J' | b'K' => 1,
+                b'E' => 8,
+                c @ (0..=15 | 0x80..) => c & 15,
+                c @ b'0'..=b'9' => c - b'0',
+                c @ b'A'..=b'F' => c - b'A' + 10,
+                _ => 0,
             }
-            _ => {}
-        }
+        }),
+    };
+    Regions {
+        japan: bits & 1 != 0,
+        japan_pal: bits & 2 != 0,
+        usa: bits & 4 != 0,
+        europe: bits & 8 != 0,
     }
-    if !(r.japan || r.usa || r.europe) {
-        r.usa = true;
-    }
-    r
 }
 
 fn deinterleave_smd(data: &[u8]) -> Vec<u8> {

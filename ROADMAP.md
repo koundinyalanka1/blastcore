@@ -229,6 +229,7 @@ RetroPal stops pushing the ones it sets.
 | M14c · Core options | `src/libretro/options.rs`: GPGX's options as `blastcore_*` keys with its values, through `SET_VARIABLES` or `SET_CORE_OPTIONS_V2`. Model and region changes rebuild the machine and keep battery RAM and frontend pointers. `no_sprite_limit` draws sprites past the line limit without changing the hardware flags. | `cargo test --offline --features libretro --lib libretro::tests`; `cargo test --offline --lib sprite_limit` |
 | M14d · Cheats | `src/cheats.rs`: GPGX's seven code formats, decoded exactly as GPGX decodes them; ROM patches in place (Mega Drive) or per read with a compare byte (Master System); RAM writes before every frame. | `cargo test --offline --features libretro --lib cheat`; `bash scripts/check-gpgx-cheats.sh` |
 | M14e · Frameskip and LCD filter | Frameskip through the audio buffer status callback, the minimum audio latency, `GET_AUDIO_VIDEO_ENABLE`, and GPGX's LCD ghosting. | `cargo test --offline --features libretro --lib -- frameskip lcd_ghosting` |
+| M8q · Homebrew rendering parity | `tests/core_diff.c` now compares 4-bit colour levels. MegaMindTris and Project MD differed only because Blastcore's Mega Drive white is `$FF` where GPGX's is `$EE`. `src/genesis/cart.rs` reads the header region field as GPGX does, so Pong RAM runs at 60 Hz. With 2-cell vertical scroll, a VSRAM write early in an active line redraws the line (Mega Cheril Perils). An active line is drawn after its 68000-memory DMA chunk (Wacky Willy, Pingouin Bleu). Details in the 2026-12-04 entry. | `cargo test --offline --lib -- header_region vsram_write_early memory_dma_chunk`; `bash scripts/sweep-gpgx.sh "local-media/roms/md/*" 600 <tag>` |
 
 References: [Mega Drive oscillators and CPU divider](https://github.com/rhargreaves/mega-drive-midi-interface/wiki/Sound-chip-timings-with-PAL-vs.-NTSC); 68000 [MOVE](http://amiga.nvg.org/amiga/MC680x0_Sections/timmove.HTML), [branch](http://amiga.nvg.org/amiga/MC680x0_Sections/timspec.HTML), [system instruction](http://amiga.nvg.org/amiga/MC680x0_Sections/timmisc.HTML) and [exception timings](http://amiga.nvg.org/amiga/MC680x0_Sections/timexcept.HTML); [Motorola user's manual, §6, interrupt priority](https://www.alldatasheet.es/html-pdf/547563/FREESCALE/MC68000/48210/98/MC68000.html). Trace entries describe logical transfers, not pin-level prefetch, wait states or interrupt-acknowledge pins. Debugger bus reads and reset-vector reads are not traced.
 
@@ -238,7 +239,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | --- | --- | --- |
 | Complete | M0–M2 | 68000 core: 260,664/261,894 SingleStepTests cases (`SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored`). Remaining gaps: STOP, address-error frames, trace exceptions. |
 | Complete | M3–M6 | Genesis VDP, Z80, PSG, YM2612, controllers, cartridge mappers/SRAM. |
-| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing follows GPGX (M8d–M8p). |
+| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). |
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
@@ -253,27 +254,33 @@ work. Continue the RetroPal integration and qualification from the handoff. The
 accuracy slice below is the second track: take it up when M14 is blocked on
 media or on RetroPal.
 
-**Continuation point (next accuracy slice).** First re-measure the baseline on
-the current host: run `bash scripts/setup-local-media.sh`, then
-`bash scripts/check-gpgx-diff.sh`, `cp target/libretro-check/core_diff target/core_diff`
-and both 600-frame sweeps below with a new tag, and record the totals in the log
-before changing the core. The figures that follow were measured on Linux against
-an unrecorded GPGX revision and ROM set. The setup script now pins GPGX `51348f6`
-and the retrobrews `md-games` (62 ROMs) and `sms-games` (65 ROMs) sets, so the
-new baseline may differ slightly.
+**Continuation point (next accuracy slice).** The local media are set up on
+the macOS host (GPGX `51348f6`, retrobrews `md-games` with 62 ROMs and
+`sms-games` with 65; see the 2026-12-04 local media entry). Before changing the
+core, run `bash scripts/check-gpgx-diff.sh`, then
+`cp target/libretro-check/core_diff target/core_diff` and both 600-frame sweeps
+with a new tag. Compare the totals with the figures below.
 
 Measured with
 `bash scripts/sweep-gpgx.sh '<roms>' 600 <tag>` (scripted input, see
-[docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)) against the local GPGX build, Mega
-Drive differs on 756 frames and 955 RAM snapshots across 61 homebrew ROMs, 53
-identical (all RAM differences come from Scorpion Illuminati and Genesis Poker,
-both expected; see M8n), and the Master System on 1,469 frames and 7,903 RAM
-snapshots across 65, 54 identical (M9e). Gemitas is the largest remaining
-Master System drift; trace it with `SMS_ZTRACE` and the GPGX hook. Work in this order:
+[docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)) against the local GPGX build, with
+`core_diff` comparing 4-bit colour levels (M8q): the Mega Drive differs on 596
+frames and 955 RAM snapshots across 62 homebrew ROMs, 60 identical. All its RAM
+differences come from Scorpion Illuminati and Genesis Poker, both expected (see
+M8n). The Master System differs on 1,469 frames and 7,903 RAM snapshots across
+65, 54 identical (M9e). Gemitas is the largest remaining Master System drift;
+trace it with `SMS_ZTRACE` and the GPGX hook. Work in this order:
 
-1. Rendering-only differences (RAM matches): MegaMindTris (62 frames), Project
-   MD (53), Mega Cheril Perils (31), Wacky Willy (6) and Pong RAM (5).
-   Dump the first differing frame (`DUMP=n DUMP_DIR=...`) and compare rows.
+1. Remaining Mega Drive differences. In the 600-frame sweep only Shattering
+   Jaws differs, on frame 326: line 97 (H32), x 112–159, shows the lower
+   colour one line early. It is probably a sprite or table change in the middle
+   of the frame. `bash scripts/check-homebrew.sh` (1,500 frames) adds Mega Flappy
+   Sis (RAM from frame 700, the first A press), T-Gun II (pixels from frame 906)
+   and Mega Cheril Perils (pixels from frame 1100). Dump the first differing
+   frame (`DUMP=n DUMP_DIR=...`) and compare rows. Compare VDP state at that
+   frame through GPGX's exported `reg`, `cram` and `vram` (`vram` is
+   byte-swapped on little-endian hosts) and Blastcore's `genesis::vdp::Vdp`
+   fields.
 2. `cpu::m68000::base_cycles` derives per-opcode cycles for VDP status timing by
    running each opcode on a synthetic bus. It differs from GPGX's base table only
    for data-dependent opcodes (Bcc, DBcc, shifts, MULx/DIVx, line A/F), none of
@@ -289,6 +296,25 @@ Rebuild the Android library and APK after any C ABI change (see AGENTS.md checks
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-04 · Local media on macOS and homebrew rendering parity
+
+Scope: the local media setup on the macOS host, the first sweep baseline there,
+a more exact `core_diff`, and three Mega Drive fixes (M8q). Host: macOS 27.2.1
+on Apple silicon, Rust 1.100.1, Apple clang 21.0.0. No C ABI, build, export,
+core option or save-state format changed.
+
+| Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| Local media: GPGX `51348f6` (built as a `.dylib`), retrobrews `md-games` (62 ROMs), `sms-games` (65) and z80emu; rcheevos and libretro-common were already present. | `bash scripts/setup-local-media.sh` | Completed in 16 s. The 68000 vectors (`all`) were not fetched. |
+| Baseline with the media present | `bash scripts/check.sh` | Pass, now including the offline rcheevos check: all five maps award (Mega Drive, SG-1000 and Sega CD on frame 31; Master System and Game Gear on frame 32). |
+| Z80 exerciser on this host | `ZEX=local-media/z80emu/testfiles/zexall.com cargo +stable test --offline --release --lib z80_zex -- --ignored` | Pass: 67 groups OK, no ERROR lines, 33 s. |
+| Sweep baseline before any change (tag `mac0`) | `bash scripts/check-gpgx-diff.sh`, then both 600-frame sweeps | Smoke ROM identical for 300 frames, including frame 1. Mega Drive: 756 differing frames, 955 RAM snapshots, 54 of 62 ROMs identical. Master System: 1,469, 7,903, 54 of 65. These are the Linux figures exactly; the pinned set's extra Mega Drive ROM is identical. |
+| `tests/core_diff.c` compared the top 3 bits of each channel. It packed pixels as `r \| g<<3 \| b<<6` in a byte, which dropped blue's top bit. Blastcore spreads the Mega Drive's 15 levels over 0–255 (white `$FF`). GPGX repeats 4-bit levels (white `$EE`). So shadow and highlight half-steps could fall into different 3-bit buckets. MegaMindTris's and Project MD's highlighted pixels (`9AB` against `89A`, `888` against `777`) are the same level, and their VDP registers and CRAM match GPGX. The tool now compares 4-bit levels and converts Blastcore's Mega Drive output back to its levels by ROM extension. | Both sweeps with the unchanged core (tag `mac1`); authored smoke ROMs for every system | Mega Drive 641 differing frames, 56 identical. Only MegaMindTris (62 → 0) and Project MD (53 → 0) changed. The Master System sweep and the smoke ROMs are unchanged. SG-1000's known startup frame 2 differs under both tools. Blastcore keeps its full-range Mega Drive white; matching GPGX's `$EE` would be a separate output decision. |
+| Header region (`src/genesis/cart.rs`): Pong RAM's region field holds `EDIT` (from "EDITION"). Blastcore ignored hex digits once a region letter appeared, so it chose Europe and ran Pong RAM at 50 Hz. GPGX also reads `D` as hex 13 and picks USA. The parser now follows GPGX `get_region`: the names `EUR`, `JAP` and `USA`, otherwise all four characters in either case, `K`, hex digits, raw masks and Japan PAL. | `cargo test --offline --lib header_region` | Pass; the test fails on `EDIT` and `EUR` with the old parser. Both cores now pick the same region for all 62 Mega Drive ROMs (60 USA, 2 Europe). Pong RAM 5 → 0 differing frames: its 64 KiB VRAM clear now ends on GPGX's frame. GPGX's product-code overrides (six PAL titles, a Radica cartridge, a Korean title) belong to the M14i ROM database. A cartridge whose field the parsers read differently now starts in another region than before. |
+| VSRAM redraw (`src/genesis/vdp.rs`): with 2-cell vertical scroll, a VSRAM data-port write within 860 master clocks of an active line's start redraws the line, as in GPGX `vdp_bus_w`. | `cargo test --offline --lib vsram_write_early` | Pass; fails before. Mega Cheril Perils 31 → 0 differing frames in 600. |
+| DMA before drawing (`src/genesis/mod.rs`, `vdp.rs`): `start_line` is split into `begin_line` and `draw_active_line`, and the frame loop runs the line's 68000-memory DMA chunk between them. GPGX runs `vdp_dma_update` before `render_line`; fill and copy already ran first. | `cargo test --offline --lib memory_dma_chunk` | Pass; before, the last line showed the previous chunk's colour. Wacky Willy 6 → 0 and Pingouin Bleu 3 → 0 differing frames. |
+| Totals after the changes (tag `mac3`) | `bash scripts/check.sh`; both 600-frame sweeps; `bash scripts/check-homebrew.sh` | Baseline passed: default 92 library + 1 CLI tests (2 ignored), all features 129 + 1 (3 ignored), 16 libretro tests, the C smoke test, five rcheevos maps and the RA client. Mega Drive 596 differing frames, 955 RAM snapshots (all expected), 60 of 62 identical, no ROM worse. Master System unchanged. Over 1,500 frames, 56 of 62 Mega Drive and 26 of 65 Master System ROMs are fully identical, with no crash. The remaining differences are listed at the continuation point. **Not run:** `check-mobile.sh` and the Android APK (no build, export or ABI change), `check-flutter.sh`, `check-retroarch.sh` (Linux only) and the 68000 vectors (not fetched). |
 
 ### 2026-12-04 · RetroPal branch and migration checks
 

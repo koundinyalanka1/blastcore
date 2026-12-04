@@ -496,7 +496,8 @@ pub struct Genesis {
 }
 
 impl Genesis {
-    /// `region`: None = auto-detect from the header (USA > Japan > Europe).
+    /// `region`: `(export, pal)`, or None to auto-detect from the header
+    /// (USA > Japan > Europe > Japan PAL, else USA).
     pub fn new(rom: &[u8], region: Option<(bool, bool)>) -> Result<Self, String> {
         let cart = Cart::new(rom)?;
         let r = cart.regions;
@@ -508,8 +509,12 @@ impl Genesis {
             (true, false)
         } else if r.japan {
             (false, false)
-        } else {
+        } else if r.europe {
             (true, true)
+        } else if r.japan_pal {
+            (false, true)
+        } else {
+            (true, false)
         });
         let mut io = Io::new(export, pal);
         io.six_default = cart
@@ -805,7 +810,7 @@ impl Genesis {
             if k == 0 {
                 self.hw.dma_end = 0;
             }
-            let vint = self.hw.vdp.start_line(line, k == 0) && !self.fresh;
+            let vint = self.hw.vdp.begin_line(line, k == 0) && !self.fresh;
             self.hw.irq_stale = None;
             self.gun_line(line);
             self.hw.io.line();
@@ -819,6 +824,8 @@ impl Genesis {
                     }
                 }
             }
+            // Like GPGX, the line is drawn after its DMA chunk.
+            self.hw.vdp.draw_active_line();
             self.hw.vdp.end_line(line);
             self.hw.z80_irq = false;
             if vint {

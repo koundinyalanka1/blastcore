@@ -1,9 +1,16 @@
 /* Differential check: run one ROM in two libretro cores (ours and a locally
- * built Genesis Plus GX) and compare every frame (3-bit-per-channel colour) and
- * the 64 KiB work RAM. Usage: core_diff ours.so ref.so rom.bin frames
+ * built Genesis Plus GX) and compare every frame and the 64 KiB work RAM.
+ * Usage: core_diff ours.so ref.so rom.bin frames
  * Optional environment: INPUT="first-last:id;..." holds RetroPad button `id`
  * (3 = Start, 8 = A, 0 = B, 4-7 = directions) on port 1 for those frames;
  * DUMP="n,n,..." writes DUMP_DIR/{ours,ref}_n.ppm for those frames.
+ *
+ * Pixels are compared as 4-bit intensity levels per channel, which is the
+ * precision of every VDP colour. GPGX and both cores' Master System, Game
+ * Gear and SG-1000 output repeat a 4-bit level in each output channel (level
+ * 15 is white). Our Mega Drive output instead spreads the VDP's 15 levels
+ * (shadow, normal and highlight, 0-14) over 0-255, so it is converted back to
+ * those levels. Dumps write each level as level * 17.
  */
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -11,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 struct game_info { const char *path; const void *data; size_t size; const char *meta; };
 typedef bool (*env_t)(unsigned, void *);
@@ -22,8 +30,9 @@ struct core {
     void *(*mem)(unsigned);
     size_t (*memsize)(unsigned);
     int format;
+    bool md_levels; /* 8-bit output spreads Mega Drive levels 0-14 over 0-255 */
     unsigned w, h;
-    uint8_t px[320 * 240];
+    uint16_t px[320 * 240]; /* 4-bit levels: r | g << 4 | b << 8 */
 };
 static struct core cores[2];
 static struct core *cur;
@@ -44,15 +53,17 @@ static void video(const void *data, unsigned w, unsigned h, size_t pitch) {
         for (unsigned x = 0; x < w && x < 320; ++x) {
             const uint8_t *row = (const uint8_t *)data + y * pitch;
             unsigned r, g, b;
-            if (cur->format == 1) {
+            if (cur->format == 1) { /* XRGB8888 */
                 uint32_t p; memcpy(&p, row + x * 4, 4);
-                r = (p >> 21) & 7; g = (p >> 13) & 7; b = (p >> 5) & 7;
+                r = p >> 16 & 255; g = p >> 8 & 255; b = p & 255;
+                if (cur->md_levels) { r = (r * 14 + 127) / 255; g = (g * 14 + 127) / 255; b = (b * 14 + 127) / 255; }
+                else { r >>= 4; g >>= 4; b >>= 4; }
             } else {
                 uint16_t p; memcpy(&p, row + x * 2, 2);
-                if (cur->format == 2) { r = p >> 13; g = (p >> 8) & 7; b = (p >> 2) & 7; }
-                else { r = (p >> 12) & 7; g = (p >> 7) & 7; b = (p >> 2) & 7; }
+                if (cur->format == 2) { r = p >> 12; g = p >> 7 & 15; b = p >> 1 & 15; } /* RGB565 */
+                else { r = p >> 11 & 15; g = p >> 6 & 15; b = p >> 1 & 15; }             /* 0RGB1555 */
             }
-            cur->px[y * 320 + x] = (uint8_t)(r | g << 3 | b << 6 >> 0) ;
+            cur->px[y * 320 + x] = (uint16_t)(r | g << 4 | b << 8);
         }
 }
 static void sample(int16_t l, int16_t r) { (void)l; (void)r; }
@@ -88,8 +99,8 @@ static void dump(const struct core *c, const char *who, unsigned n) {
     fprintf(f, "P6 %u %u 255\n", c->w, c->h);
     for (unsigned y = 0; y < c->h && y < 240; ++y)
         for (unsigned x = 0; x < c->w && x < 320; ++x) {
-            uint8_t p = c->px[y * 320 + x];
-            uint8_t rgb[3] = {(uint8_t)((p & 7) * 36), (uint8_t)((p >> 3 & 7) * 36), (uint8_t)((p >> 6 & 7) * 36)};
+            uint16_t p = c->px[y * 320 + x];
+            uint8_t rgb[3] = {(uint8_t)((p & 15) * 17), (uint8_t)((p >> 4 & 15) * 17), (uint8_t)((p >> 8 & 15) * 17)};
             fwrite(rgb, 1, 3, f);
         }
     fclose(f);
@@ -119,6 +130,11 @@ int main(int argc, char **argv) {
     fclose(f);
     unsigned frames = (unsigned)atoi(argv[4]), bad_frames = 0, bad_ram = 0;
     struct game_info g = { argv[3], rom, len, NULL };
+    /* Our core runs .sms, .gg, .sg and .sc content on the Master System VDP
+     * and everything else on the Mega Drive VDP (src/machine.rs). */
+    const char *ext = strrchr(argv[3], '.');
+    cores[0].md_levels = !(ext && (!strcasecmp(ext, ".sms") || !strcasecmp(ext, ".gg") ||
+                                   !strcasecmp(ext, ".sg") || !strcasecmp(ext, ".sc")));
     for (int i = 0; i < 2; ++i) {
         open_core(&cores[i], argv[1 + i]);
         cur = &cores[i];

@@ -70,6 +70,51 @@ fn genesis_state_round_trip_is_deterministic() {
     assert_eq!(a.save_state(), b.save_state());
 }
 
+/// The header region field picks the console region as GPGX does.
+#[test]
+fn header_region_follows_gpgx() {
+    let region = |field: &[u8; 4]| {
+        let mut rom = SMOKE.to_vec();
+        rom[0x1f0..0x1f4].copy_from_slice(field);
+        let g = Genesis::new(&rom, None).unwrap();
+        match (g.hw.io.export, g.pal()) {
+            (true, false) => "USA",
+            (false, false) => "Japan",
+            (true, true) => "Europe",
+            (false, true) => "Japan PAL",
+        }
+    };
+    for (field, want) in [
+        (b"JUE ", "USA"),
+        (b"J   ", "Japan"),
+        (b"E   ", "Europe"),
+        (b"jue ", "USA"),
+        (b"K   ", "Japan"),
+        // Whole names: EUR would otherwise also list U.
+        (b"EUR ", "Europe"),
+        (b"Eur ", "Europe"),
+        (b"jap ", "Japan"),
+        // Hex digit and raw masks.
+        (b"4   ", "USA"),
+        (b"8   ", "Europe"),
+        (b"2   ", "Japan PAL"),
+        (b"\x08\0\0\0", "Europe"),
+        (b"\x88   ", "Europe"),
+        // Letters and digits mix: D (13) adds USA (Pong RAM's "EDITION").
+        (b"EDIT", "USA"),
+        // The fourth character counts too.
+        (b"   J", "Japan"),
+        (b"    ", "USA"),
+    ] {
+        assert_eq!(
+            region(field),
+            want,
+            "{:?}",
+            field.escape_ascii().to_string()
+        );
+    }
+}
+
 #[test]
 fn pico_registers_pen_buttons_pages_and_state() {
     let mut g = Genesis::new(PICO, None).unwrap();
@@ -180,6 +225,83 @@ fn cram_write_early_in_line_redraws_it() {
     v.write_ctrl(0x0000, 0);
     v.write_data(0x00e0, 100, true);
     assert_ne!(row(&v), before, "within HBlank GPGX redraws the line");
+}
+
+#[test]
+fn vsram_write_early_in_line_redraws_it_with_2_cell_scroll() {
+    let mut v = vdp::Vdp::new(false);
+    v.regs[1] = 0x44;
+    v.regs[2] = 0x30; // plane A at $C000
+    v.regs[4] = 0x07; // plane B at $E000
+    v.regs[5] = 0x7c; // sprites at $F800
+    v.regs[11] = 0x04; // 2-cell vertical scroll
+    v.regs[12] = 0x81;
+    v.regs[15] = 2;
+    // Every name entry is tile 0, whose only opaque row is row 0 (colour 1).
+    v.write_ctrl(0x4000, 0);
+    v.write_ctrl(0x0000, 0);
+    v.write_data(0x1111, 0, false);
+    v.write_data(0x1111, 0, false);
+    v.write_ctrl(0xc002, 0);
+    v.write_ctrl(0x0000, 0);
+    v.write_data(0x0eee, 0, false);
+    v.start_line(224, true);
+    v.start_line(261, false);
+    for l in 0..=5 {
+        v.start_line(l, false);
+    }
+    let px = |v: &vdp::Vdp| v.frame[5 * vdp::MAX_W];
+    let backdrop = px(&v);
+    // Plane A column 0 scrolled by 3 shows tile row 0 on line 5.
+    let scroll = |v: &mut vdp::Vdp, y: u16, cycle: u32| {
+        v.write_ctrl(0x4000, 0);
+        v.write_ctrl(0x0010, 0);
+        v.write_data(y, cycle, true);
+    };
+    scroll(&mut v, 3, 2000);
+    assert_eq!(px(&v), backdrop, "late in the line the change waits");
+    scroll(&mut v, 3, 100);
+    assert_ne!(px(&v), backdrop, "within HBlank GPGX redraws the line");
+    v.regs[11] = 0;
+    scroll(&mut v, 0, 100);
+    assert_ne!(px(&v), backdrop, "full-screen scroll is not redrawn");
+}
+
+/// As in GPGX, a line is drawn after the 68000-memory DMA chunk that runs at
+/// its start, so the chunk's data already shows on that line.
+#[test]
+fn memory_dma_chunk_shows_on_its_own_line() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    g.cpu.halted = true;
+    // Distinct consecutive colours in work RAM, stored in GPGX byte order.
+    for k in 0..0x8000usize {
+        let c = ((k & 7) << 1 | (k >> 3 & 7) << 5 | (k >> 6 & 7) << 9) as u16;
+        g.hw.ram[k * 2] = c as u8;
+        g.hw.ram[k * 2 + 1] = (c >> 8) as u8;
+    }
+    let v = &mut g.hw.vdp;
+    // Display and DMA on, H40, no interrupts, no address increment.
+    for r in [0x8004, 0x8154, 0x8c81, 0x8f00, 0x8700] {
+        v.write_ctrl(r, 0);
+    }
+    // 65,535 words from $FF0000 to CRAM colour 0, the backdrop. It runs past
+    // the end of the frame.
+    for r in [0x93ff, 0x94ff, 0x9500, 0x9680, 0x977f] {
+        v.write_ctrl(r, 0);
+    }
+    v.write_ctrl(0xc000, 0);
+    v.write_ctrl(0x0080, 0);
+    g.run_frame();
+    let c = g.hw.vdp.cram[0] as u32;
+    let f = |v: u32| v * 255 / 7;
+    let backdrop = 0xff00_0000 | f(c >> 1 & 7) << 16 | f(c >> 5 & 7) << 8 | f(c >> 9 & 7);
+    let last = (g.hw.vdp.height - 1) * vdp::MAX_W;
+    assert_eq!(g.hw.vdp.height, 224);
+    assert_eq!(
+        g.hw.vdp.frame[last], backdrop,
+        "the last line shows the colour its DMA chunk wrote"
+    );
+    assert_ne!(g.hw.vdp.frame[last - vdp::MAX_W], backdrop);
 }
 
 /// A display-on H40 VDP with an 8x8 sprite at x = 0 on lines 10-17.

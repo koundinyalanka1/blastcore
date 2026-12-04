@@ -22,6 +22,16 @@ the examples below use `.so`.
 
 `core_diff <ours.so> <gpgx.so> <rom> <frames>` runs both cores in lockstep and
 reports per ROM: frames whose video differs and frames whose work RAM differs.
+Per-frame details (the first differing pixel or RAM byte) go to stderr.
+
+Pixels are compared as 4-bit intensity levels per channel, the precision of
+every VDP colour. GPGX repeats a 4-bit level in each output channel, so its
+Mega Drive white is level 14 (about `$EE`). Blastcore spreads the Mega Drive's
+15 levels over 0–255, so its white is `$FF`. The tool converts both cores back
+to levels: Blastcore's output by the ROM extension (`.sms`, `.gg`, `.sg` and
+`.sc` use the Master System VDP). Shadow and highlight levels are therefore
+compared exactly. Dumps write each level times 17.
+
 Environment:
 
 | Variable | Meaning |
