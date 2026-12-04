@@ -387,17 +387,54 @@ fn audio_mix_has_gpgx_levels_and_no_dc() {
 }
 
 #[test]
-fn state_without_the_output_filter_still_loads() {
+fn states_without_the_sound_clock_or_output_filter_still_load() {
     let mut g = Genesis::new(SMOKE, None).unwrap();
     for _ in 0..3 {
         g.run_frame();
     }
-    let mut old = g.save_state();
-    old.truncate(old.len() - 24); // the filter's two channels
-    old[..8].copy_from_slice(STATE_MAGIC_0C);
-    let mut h = Genesis::new(SMOKE, None).unwrap();
-    assert!(h.load_state(&old));
-    assert_eq!(h.hw.ram, g.hw.ram);
-    old.push(0);
-    assert!(!h.load_state(&old));
+    let state = g.save_state();
+    // Version 13 lacks the sound clock's tail, version 12 also the filter's
+    // two channels.
+    for (magic, cut) in [
+        (STATE_MAGIC_0D, SOUND_STATE),
+        (STATE_MAGIC_0C, SOUND_STATE + 24),
+    ] {
+        let mut old = state.clone();
+        old.truncate(old.len() - cut);
+        old[..8].copy_from_slice(magic);
+        let mut h = Genesis::new(SMOKE, None).unwrap();
+        assert!(h.load_state(&old));
+        assert_eq!(h.hw.ram, g.hw.ram);
+        old.push(0);
+        assert!(!h.load_state(&old));
+    }
+}
+
+#[test]
+fn sound_chips_run_to_each_access() {
+    // A DAC stream written twice a line keeps both values, and a YM2612
+    // write takes effect at the sample that starts at or after it.
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    g.hp.bypass = true;
+    g.hw.snd = SoundClock::new();
+    g.audio.clear();
+    let ym = |g: &mut Genesis, t: u32, reg: u8, v: u8| {
+        g.hw.line_cycle = t;
+        g.hw.z80_area_write(0xa0_4000, reg, false);
+        g.hw.z80_area_write(0xa0_4001, v, false);
+    };
+    ym(&mut g, 0, 0x2b, 0x80); // DAC on
+    ym(&mut g, 0, 0x2a, 0xff);
+    ym(&mut g, 2 * YM_DIV + 5, 0x2a, 0x00); // during sample 2: from sample 3
+    ym(&mut g, 4 * YM_DIV, 0x2a, 0xff); // at sample 4's start: from sample 4
+    g.mix_audio(6 * YM_DIV);
+    let left: Vec<i16> = g.audio.iter().step_by(2).copied().collect();
+    // 9-bit DAC unit plus the ladder offset, five silent channels at +4 each.
+    let hi = 32 * (((127 * 64) >> 5) + 4) + 20 * 32;
+    let lo = 32 * (((-128 * 64) >> 5) - 3) + 20 * 32;
+    assert_eq!(left, [hi, hi, hi, lo, hi, hi]);
+    // A PSG write from the 68000 first runs the PSG ticks before it.
+    g.hw.line_cycle = 8 * YM_DIV;
+    g.hw.vdp_write(0xc0_0011, 0x9f, true);
+    assert!((8 * YM_DIV..8 * YM_DIV + PSG_DIV).contains(&g.hw.snd.psg_next));
 }

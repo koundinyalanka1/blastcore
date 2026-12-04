@@ -627,10 +627,15 @@ impl Sms {
         let sprite_limit = h.vdp.sprite_limit;
         h.vdp = Vdp::new(h.vdp.kind, self.pal);
         h.vdp.sprite_limit = sprite_limit;
-        self.psg_acc = 0;
+        // The PSG's first tick falls at time 0 (`Psg::new`).
+        self.psg_acc = 16;
         self.mix = (0, 0, 0);
         self.audio.clear();
-        h.psg = Psg::new();
+        h.psg = if h.model == Model::Sg1000 {
+            Psg::new_discrete()
+        } else {
+            Psg::new()
+        };
         h.fm = Ym2413::default();
         h.audio_control = 0;
         h.fm_cycles = 0;
@@ -886,7 +891,7 @@ impl Sms {
         if r.bad
             || !r.at_end()
             || next.debt > 313 * LINE_CYCLES
-            || next.psg_acc >= 16
+            || next.psg_acc > 16
             || next.mix.2 >= SAMPLE_CYCLES / 16
         {
             return false;

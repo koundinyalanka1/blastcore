@@ -358,6 +358,8 @@ fn fm_port_decode_and_psg_mute_follow_the_board() {
                 m.hw.input(0xf2),
                 if japan { value } else { 0xf8 | value & 1 }
             );
+            // The first samples may still hold ticks from before the change.
+            m.clock_audio(160);
             m.audio.clear();
             m.clock_audio(160);
             assert_eq!(

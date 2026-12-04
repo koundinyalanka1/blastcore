@@ -1,4 +1,7 @@
-//! Texas Instruments SN76489 as integrated in Sega VDPs (16-bit noise LFSR).
+//! Texas Instruments SN76489: as integrated in Sega VDPs (16-bit noise
+//! LFSR, period 0 acts as 1), or the discrete SN76489AN of the SG-1000
+//! (15-bit LFSR tapped at bits 1 and 2, period 0 acts as $400), as GPGX
+//! models them.
 
 use crate::state::{StateReader, StateWriter};
 
@@ -28,6 +31,8 @@ pub struct Psg {
     lfsr: u16,
     /// Game Gear stereo register: bit n = right channel n, bit n+4 = left.
     pub stereo: u8,
+    /// The discrete SN76489AN (SG-1000); fixed by the model, not saved.
+    pub discrete: bool,
 }
 
 impl Default for Psg {
@@ -42,11 +47,43 @@ impl Psg {
             tone: [0; 3],
             noise: 0,
             vol: [15; 4],
-            latch: 0,
+            // Channel 1's attenuation is latched at power-on (GPGX, verified
+            // there on the integrated chips).
+            latch: 3,
+            // Outputs start low and every counter expires on the first
+            // tick, which the systems run at time 0: GPGX's first
+            // transition, so the noise register shifts on the same edges.
             counter: [0; 4],
-            out: [true; 4],
+            out: [false; 4],
             lfsr: 0x8000,
             stereo: 0xff,
+            discrete: false,
+        }
+    }
+
+    /// The SG-1000's discrete SN76489AN.
+    pub fn new_discrete() -> Self {
+        Self {
+            discrete: true,
+            lfsr: 0x4000,
+            ..Self::new()
+        }
+    }
+
+    fn period(&self, ch: usize) -> u16 {
+        match self.tone[ch] {
+            0 if self.discrete => 0x400,
+            0 => 1,
+            t => t,
+        }
+    }
+
+    fn set_noise(&mut self, v: u8) {
+        self.noise = v & 7;
+        self.lfsr = if self.discrete { 0x4000 } else { 0x8000 };
+        if self.noise & 3 == 3 {
+            // The noise generator follows tone channel 2's counter.
+            self.counter[3] = self.counter[2];
         }
     }
 
@@ -57,8 +94,7 @@ impl Psg {
             if self.latch & 1 != 0 {
                 self.vol[ch] = v & 15;
             } else if ch == 3 {
-                self.noise = v & 7;
-                self.lfsr = 0x8000;
+                self.set_noise(v);
             } else {
                 self.tone[ch] = (self.tone[ch] & 0x3f0) | (v & 15) as u16;
             }
@@ -67,8 +103,7 @@ impl Psg {
             if self.latch & 1 != 0 {
                 self.vol[ch] = v & 15;
             } else if ch == 3 {
-                self.noise = v & 7;
-                self.lfsr = 0x8000;
+                self.set_noise(v);
             } else {
                 self.tone[ch] = (self.tone[ch] & 15) | ((v & 0x3f) as u16) << 4;
             }
@@ -82,12 +117,13 @@ impl Psg {
                 self.counter[ch] -= 1;
             }
             if self.counter[ch] == 0 {
-                // Periods 0 and 1 toggle on every tick, ultrasonic, so the
-                // channel averages half its level: sample playback through
-                // the volume register sounds at that level on hardware and in
-                // GPGX, and a channel leaving period 0 starts with the phase
-                // the tick count gives it (measured, ROADMAP 2026-12-04).
-                self.counter[ch] = self.tone[ch].max(1);
+                // On the integrated chip, periods 0 and 1 toggle on every
+                // tick, ultrasonic, so the channel averages half its level:
+                // sample playback through the volume register sounds at that
+                // level on hardware and in GPGX, and a channel leaving period
+                // 0 starts with the phase the tick count gives it (measured,
+                // ROADMAP 2026-12-04).
+                self.counter[ch] = self.period(ch);
                 self.out[ch] = !self.out[ch];
             }
         }
@@ -99,16 +135,18 @@ impl Psg {
                 0 => 0x10,
                 1 => 0x20,
                 2 => 0x40,
-                _ => self.tone[2].max(1),
+                _ => self.period(2),
             };
             self.out[3] = !self.out[3];
             if self.out[3] {
-                let fb = if self.noise & 4 != 0 {
-                    (self.lfsr ^ (self.lfsr >> 3)) & 1
-                } else {
-                    self.lfsr & 1
+                let l = self.lfsr;
+                let (fb, top) = match (self.noise & 4 != 0, self.discrete) {
+                    (true, false) => ((l ^ l >> 3) & 1, 15),
+                    (true, true) => ((l >> 1 ^ l >> 2) & 1, 14),
+                    (false, false) => (l & 1, 15),
+                    (false, true) => (l & 1, 14),
                 };
-                self.lfsr = (self.lfsr >> 1) | (fb << 15);
+                self.lfsr = (l >> 1) | (fb << top);
             }
         }
     }
@@ -235,6 +273,56 @@ mod tests {
                 assert!(both < 100, "d={d}: antiphase ({both})");
             }
         }
+    }
+
+    #[test]
+    fn discrete_psg_has_period_0x400_and_a_15_bit_noise_register() {
+        let mut p = Psg::new_discrete();
+        p.write(0x80);
+        p.write(0x00); // period 0
+        let first = p.out[0];
+        p.tick(); // the counter starts at 0, so the first tick reloads it
+        for _ in 0..0x400 {
+            assert_eq!(p.out[0], !first);
+            p.tick();
+        }
+        assert_eq!(p.out[0], first);
+        // White noise: GPGX's 15-bit register tapped at bits 1 and 2 cycles
+        // through 11,811 states after its first shift.
+        let mut p = Psg::new_discrete();
+        p.write(0xe4);
+        let shift = |p: &mut Psg| {
+            for _ in 0..0x20 {
+                p.tick();
+            }
+            assert!(p.lfsr < 0x8000);
+        };
+        shift(&mut p);
+        let start = p.lfsr;
+        let period = (1..40_000).find(|_| {
+            shift(&mut p);
+            p.lfsr == start
+        });
+        assert_eq!(period, Some(11_811));
+    }
+
+    #[test]
+    fn noise_on_tone_2_follows_its_counter() {
+        let mut p = Psg::new();
+        p.write(0xc5);
+        p.write(0x01); // tone 2 = $015
+        for _ in 0..7 {
+            p.tick();
+        }
+        p.write(0xe7); // white noise at tone 2's rate
+        assert_eq!(p.counter[3], p.counter[2]);
+    }
+
+    #[test]
+    fn data_byte_after_power_on_sets_channel_1_volume() {
+        let mut p = Psg::new();
+        p.write(0x05);
+        assert_eq!(p.vol, [15, 5, 15, 15]);
     }
 
     #[test]

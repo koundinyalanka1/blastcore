@@ -232,6 +232,7 @@ RetroPal stops pushing the ones it sets.
 | M8q · Homebrew rendering parity | `tests/core_diff.c` now compares 4-bit colour levels. MegaMindTris and Project MD differed only because Blastcore's Mega Drive white is `$FF` where GPGX's is `$EE`. `src/genesis/cart.rs` reads the header region field as GPGX does, so Pong RAM runs at 60 Hz. With 2-cell vertical scroll, a VSRAM write early in an active line redraws the line (Mega Cheril Perils). An active line is drawn after its 68000-memory DMA chunk (Wacky Willy, Pingouin Bleu). Details in the 2026-12-04 entry. | `cargo test --offline --lib -- header_region vsram_write_early memory_dma_chunk`; `bash scripts/sweep-gpgx.sh "local-media/roms/md/*" 600 <tag>` |
 | M8r · 10,000-frame video, audio and gameplay comparison | `tests/core_diff.c` adds audio and scripted controls to its comparison. Audio is compared as level and spectrum per 64 ms window, with the overall gain reported once as `gain_db`. The scripted controls cover the Mega Drive, Master System/SG-1000 and Game Gear: boot, menu presses, then play, with Pause/Start every 1,800 frames. Its output is one tab-separated line with the first differing frame of each kind. `scripts/sweep-gpgx.sh` takes folders, handles names with spaces and prints totals per folder; `BASE=<tag>` lists ROMs that diverge earlier. The new `scripts/sweep-test-set.sh` sweeps the local test set of user-supplied ROMs, and `check-homebrew.sh` now runs 10,000 frames. Over 10,000 frames on homebrew, 49 of 62 Mega Drive and 14 of 65 Master System ROMs keep identical video, and 51 and 26 identical RAM. Blastcore's mix is 11 dB quieter (Mega Drive) or 6 dB louder (Master System) than GPGX's and carries a DC offset. Details in the 2026-12-04 entry. | `bash scripts/check-homebrew.sh`; `bash scripts/sweep-test-set.sh <root> 10000 <tag>` |
 | M8s · Audio levels, output filter and PSG timing | Probe ROMs measured GPGX's output. `src/chips/psg.rs`, `src/chips/ym2612.rs`, the new `src/chips/dc_block.rs`, `src/genesis/mod.rs` and `src/sms/mod.rs` now produce the same mix: a PSG channel at full volume is 4,200 peak to peak on every system, a YM2612 output unit is 32 with the discrete chip's ladder offsets, and both systems high-pass their output with an 11.6 ms time constant. PSG periods 0 and 1 toggle on every tick. Master System sound writes take effect at the instruction's access time, on GPGX's tick grid. Save states move to Mega Drive version 13 and Master System version 8, and the previous versions still load. Over 10,000 frames of homebrew, 43 of 65 Master System and 24 of 62 Mega Drive ROMs now match GPGX's audio (18 and 0 before M8s), and the gain is 0.1 dB. Details in the 2026-12-04 audio entry. | `cargo test --offline --lib -- psg dc_block ym_dac audio_mix state_`; `BASE=hb_mix bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_psg` |
+| M8t · Sound chips at the access time; SG-1000 PSG | `src/genesis/mod.rs`: the YM2612 and the PSG now run to each CPU access of either chip (writes, YM2612 status reads, the Z80 reset), as GPGX's `fm_update` and `psg_update` do. Before, they ran once per line after both CPUs. Each output sample is mixed once both chips have passed it. `src/chips/psg.rs`: the SG-1000 gets GPGX's discrete SN76489AN: period 0 acts as $400, and the noise register has 15 bits, tapped at bits 1 and 2. Every PSG latches channel 1's attenuation at power-on, starts with its outputs low and its first tick at time 0, and syncs the noise counter to tone 2 when the noise follows it. Mega Drive save states move to version 14. Over 10,000 frames of homebrew, 31 of 62 Mega Drive and 45 of 65 Master System ROMs match GPGX's audio (24 and 43 with M8s). Four of five SG-1000 games sampled match it on every one of 3,000 frames. | `cargo test --offline --lib -- psg sound_chips states_without`; `BASE=hb_psg bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_snd2` |
 
 References: [Mega Drive oscillators and CPU divider](https://github.com/rhargreaves/mega-drive-midi-interface/wiki/Sound-chip-timings-with-PAL-vs.-NTSC); 68000 [MOVE](http://amiga.nvg.org/amiga/MC680x0_Sections/timmove.HTML), [branch](http://amiga.nvg.org/amiga/MC680x0_Sections/timspec.HTML), [system instruction](http://amiga.nvg.org/amiga/MC680x0_Sections/timmisc.HTML) and [exception timings](http://amiga.nvg.org/amiga/MC680x0_Sections/timexcept.HTML); [Motorola user's manual, §6, interrupt priority](https://www.alldatasheet.es/html-pdf/547563/FREESCALE/MC68000/48210/98/MC68000.html). Trace entries describe logical transfers, not pin-level prefetch, wait states or interrupt-acknowledge pins. Debugger bus reads and reset-vector reads are not traced.
 
@@ -241,7 +242,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | --- | --- | --- |
 | Complete | M0–M2 | 68000 core: 260,664/261,894 SingleStepTests cases (`SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored`). Remaining gaps: STOP, address-error frames, trace exceptions. |
 | Complete | M3–M6 | Genesis VDP, Z80, PSG, YM2612, controllers, cartridge mappers/SRAM. |
-| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). Video, audio and RAM are compared over 10,000 frames of scripted play (M8r), and the audio output matches GPGX's levels, filter and PSG timing (M8s). |
+| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). Video, audio and RAM are compared over 10,000 frames of scripted play (M8r), and the audio output matches GPGX's levels, filter, PSG and sound-chip timing (M8s–M8t). |
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
@@ -279,16 +280,16 @@ hardware.**
 the macOS host (GPGX `51348f6`, retrobrews `md-games` with 62 ROMs and
 `sms-games` with 65). The test set of user-supplied ROMs holds 2,293 Mega
 Drive, 531 Game Gear, 262 Master System and 68 SG-1000 ROMs (see
-DIAGNOSTICS.md). Its first 10,000-frame sweep has **not run yet**: the user
-runs it, preferably after the Mega Drive sound timing slice (item 1) so its
-baseline includes the audio work:
+DIAGNOSTICS.md). Its first 10,000-frame sweep has **not run yet**. The user
+runs it, and with the audio work done (M8s–M8t) it is due now:
 `bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset1`.
-Then record the per-folder totals here. After every core change, rerun it, or
+Then record the per-folder totals here, and take the earliest divergences
+from its TSVs as the next slices. After every core change, rerun it, or
 the homebrew sweep, with `BASE=<previous tag>`.
 
 Homebrew over 10,000 frames with scripted controls (`bash
 scripts/check-homebrew.sh`; the M8r baseline is tag `homebrew`, the current
-state tag `hb_psg`):
+state tag `hb_snd2`):
 
 | System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM | Gain (ours − GPGX) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -296,24 +297,17 @@ state tag `hb_psg`):
 | Master System, M8r | 65 | 3 | 14 | 18 | 26 | +5.9 dB |
 | Mega Drive, M8s | 62 | 18 | 49 | 24 | 51 | +0.1 dB |
 | Master System, M8s | 65 | 7 | 14 | 43 | 26 | +0.1 dB |
+| Mega Drive, M8t | 62 | 24 | 49 | 31 | 51 | +0.1 dB |
+| Master System, M8t | 65 | 8 | 14 | 45 | 26 | +0.1 dB |
 
 Work in this order:
 
-1. **Mega Drive sound timing.** Blastcore runs the YM2612 and the PSG once
-   per line, after both CPUs have run it. As a result, every write in a line
-   takes effect at the line's start, a DAC stream that writes more than once a
-   line loses samples, and a driver that polls the YM2612 timers sees an
-   overflow up to a line late. GPGX runs each chip to the CPU's access time
-   before every write and every status read (`fm_update`, `psg_update`).
-   Do the same: YM2612 samples start every 1,008 master clocks and PSG ticks
-   come every 240, both counted from power-on. A write affects the samples
-   and ticks that start at or after it. Then mix each output sample once
-   both chips have passed it. This slice should also explain the four
-   Mega Drive ROMs whose audio diverged earlier with M8s (Leo Mur Conspiracy,
-   MSA, Rick Dangerous 2, Virtua Worm). It may also explain some of the RAM
-   divergences below, since Z80 sound drivers poll the timers.
-   Then recalibrate `AUDIO_DB` and `AUDIO_SHAPE` with `AUDIO_LOG`: the
-   attack of a note can exceed the shape threshold (Scope, frame 20).
+1. **Audio thresholds.** Recalibrate `AUDIO_DB` and `AUDIO_SHAPE` with
+   `AUDIO_LOG`. The attack of a note can exceed the shape threshold on its own
+   (Project MD frame 608 at 0.254), and so can a quiet passage whose energy
+   lies mostly below the 50 Hz band edge (Borderline on the SG-1000). Running
+   the sound chips at the access time did not change any RAM result, so
+   YM2612 timer polling is not what makes the RAM differ below.
 2. **Input-driven divergences**, found by the new controls:
    - Columns (Game Gear) RAM from frame 622, after the menu press at 600.
    - Alex Kidd in Miracle World: video at frame 2401, the first Pause.
@@ -343,6 +337,22 @@ Rebuild the Android library and APK after any C ABI change (see AGENTS.md checks
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-04 · Sound chips at the access time and the SG-1000 PSG (M8t)
+
+Scope: Mega Drive sound timing, the PSG's power-on state and noise sync, the
+SG-1000's discrete PSG and the Mega Drive save format. Host: macOS on Apple
+silicon. No C ABI, build, export or core option changed. The local GPGX source
+(`local-media/gpgx`) was read as a behavioural reference for its sound
+timing.
+
+| Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| Mega Drive: a `SoundClock` runs the YM2612 and the PSG to the access time before every write to either chip, every YM2612 status read and every Z80 reset, as GPGX's `fm_update` and `psg_update` do. Before, both ran once per line after both CPUs, so every write took effect at the line's start, only a line's last DAC value was heard and the timer flags were up to a line late. YM2612 samples start every 1,008 master clocks and PSG ticks come every 240, both from power-on, and an access affects the ones from its time on. Each output sample is mixed once both chips have passed it. The 68000's accesses are at the instruction's start, as GPGX counts its cycles after the instruction. | `cargo test --offline --lib sound_chips`: a DAC write during a sample takes effect at the next one, and a write at a sample's start at that sample; a PSG write runs the ticks before it. `BASE=hb_psg bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_snd` | Mega Drive homebrew: 31 of 62 ROMs match GPGX's audio and 24 in everything (24 and 18 before). No video or RAM result changed, so timer polling does not explain the RAM differences. A probe with a Z80 streaming a 2.2 kHz sine to the DAC 2.3 times a line matches GPGX within 0.3 dB with either core, because sample-and-hold at the 15.7 kHz line rate barely changes so low a tone. |
+| PSG: channel 1's attenuation is latched at power-on, so a data byte before any latch sets its volume. Selecting noise on tone 2's rate syncs the noise counter to tone 2's. Outputs start low and the first tick falls at time 0, as GPGX's first transition does. Before, the outputs started high with the first tick one tick later: tones came out the same, but the noise register shifted on the opposite edges. The Master System starts with a tick pending (`psg_acc` 16, which states may now hold). | `cargo test --offline --lib psg`; the two PSG probes; `BASE=hb_psg bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_snd2` | The probes still match GPGX on every frame. The noise sync alone moved four Master System ROMs earlier (Picross 2465 → 202, at a periodic-noise note on tone 2). With the start aligned, none is earlier than with M8s. Scope moves from 20 to 8659, Blockquest from 542 to 3553, Astroswab from 3056 to 3185. Master System homebrew: 45 of 65 match in audio and 8 in everything (43 and 7). Project MD now differs in one frame, 608, a note's attack at 0.254, where M8s differed in three. |
+| SG-1000: `Psg::new_discrete`, GPGX's model of the SN76489AN. Period 0 acts as $400, and the noise register has 15 bits, tapped at bits 1 and 2, reset to $4000. | `cargo test --offline --lib discrete_psg`; `core_diff` over 3,000 frames on five SG-1000 games from the test set | Bank Panic, Bomb Jack, Champion Golf and Chack'n Pop match GPGX's audio on every frame (130, 23, 6 and 255 differing frames before). Borderline differs from frame 1523, after its RAM diverges at 873. GPGX's register cycles through 11,811 states. A maximal 15-bit sequence would have 32,767, so check the SN76489AN's taps against hardware or SMS Power's notes before deviating (phase 2). |
+| Save states: Mega Drive version 14 stores the sound clock. Its two positions take the slots of version 13's remainders, followed by 146 bytes after the filter. Versions 13 and 12 still load, and the sound clock restarts. | `cargo test --offline --lib states_without` | Both old versions load; a trailing byte is rejected. |
+| Baseline | `bash scripts/check.sh` | Passed: default 104 library + 1 CLI tests (2 ignored), all features 141 + 1 (3 ignored), 16 libretro tests, the C smoke test, five rcheevos maps and the RA client. The first run stopped on two Clippy precedence lints in the new test, which were then fixed. The smoke ROMs match GPGX over 300 frames, except SG-1000 frame 2 (known). **Not run:** `check-mobile.sh` and the Android APK (no build, export, option or ABI change), `check-flutter.sh`, `check-retroarch.sh` (Linux only) and the test-set sweep (the user runs it). |
 
 ### 2026-12-04 · Audio levels, output filter and PSG timing (M8s)
 

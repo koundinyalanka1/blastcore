@@ -13,6 +13,7 @@ use crate::scd::Scd;
 use crate::state::{StateReader, StateWriter};
 use cart::Cart;
 use io::{Gun, Io, button};
+use std::collections::VecDeque;
 use vdp::{LINE_MCLK, Vdp};
 
 pub const NTSC_MCLK: u32 = 53_693_175;
@@ -21,9 +22,90 @@ const YM_DIV: u32 = 7 * 144;
 /// Master clocks per YM2612 internal clock.
 const YM_CLK: u32 = 7 * 6;
 const PSG_DIV: u32 = 15 * 16;
-const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x0d";
-/// The previous version, without the output filter.
+const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x0e";
+/// Earlier versions: 13 without the sound clock, 12 also without the output
+/// filter.
+const STATE_MAGIC_0D: &[u8; 8] = b"SMGEN\x00\x00\x0d";
 const STATE_MAGIC_0C: &[u8; 8] = b"SMGEN\x00\x00\x0c";
+
+/// The YM2612 and the PSG run to each CPU access of either chip, as GPGX's
+/// `fm_update` and `psg_update` do, and to the end of every line. A YM2612
+/// sample starts every `YM_DIV` and a PSG tick comes every `PSG_DIV` master
+/// clocks, counted from power-on; an access affects the samples and ticks
+/// from its time on. An output sample is mixed once both chips have passed
+/// it.
+#[derive(Clone, Debug)]
+struct SoundClock {
+    /// Frame-relative master clock at which the next YM2612 sample starts.
+    ym_next: u32,
+    /// Frame-relative master clock of the next PSG tick.
+    psg_next: u32,
+    /// End of the output sample whose PSG ticks are being summed.
+    psg_end: u32,
+    psg_sum: (i32, i32, i32),
+    /// Samples of each chip waiting for the other's.
+    ym_out: VecDeque<(i32, i32)>,
+    psg_out: VecDeque<(i32, i32)>,
+}
+
+/// Samples a chip can be ahead of the other: a line holds fewer than four.
+const SOUND_QUEUE: usize = 8;
+#[cfg(test)]
+const SOUND_STATE: usize = 4 + 12 + 2 * (1 + 8 * SOUND_QUEUE);
+
+impl SoundClock {
+    fn new() -> Self {
+        Self {
+            ym_next: 0,
+            psg_next: 0,
+            psg_end: YM_DIV,
+            psg_sum: (0, 0, 0),
+            ym_out: VecDeque::with_capacity(SOUND_QUEUE),
+            psg_out: VecDeque::with_capacity(SOUND_QUEUE),
+        }
+    }
+
+    fn rebase(&mut self, mclk: u32) {
+        self.ym_next -= mclk;
+        self.psg_next -= mclk;
+        self.psg_end -= mclk;
+    }
+
+    /// The state after `ym_next` and `psg_next`, which take the place of
+    /// version 13's remainders: `SOUND_STATE` bytes.
+    fn save(&self, w: &mut StateWriter) {
+        w.u32(self.psg_end);
+        for v in [self.psg_sum.0, self.psg_sum.1, self.psg_sum.2] {
+            w.i32(v);
+        }
+        for q in [&self.ym_out, &self.psg_out] {
+            w.u8(q.len() as u8);
+            for i in 0..SOUND_QUEUE {
+                let (l, r) = q.get(i).copied().unwrap_or_default();
+                w.i32(l);
+                w.i32(r);
+            }
+        }
+    }
+
+    fn load(&mut self, r: &mut StateReader) -> bool {
+        self.psg_end = r.u32();
+        self.psg_sum = (r.i32(), r.i32(), r.i32());
+        let mut ok = true;
+        for q in [&mut self.ym_out, &mut self.psg_out] {
+            let n = r.u8() as usize;
+            ok &= n <= SOUND_QUEUE;
+            q.clear();
+            for i in 0..SOUND_QUEUE {
+                let v = (r.i32(), r.i32());
+                if i < n {
+                    q.push_back(v);
+                }
+            }
+        }
+        ok && self.psg_next < self.psg_end + PSG_DIV
+    }
+}
 
 pub struct Hw {
     /// 64 KiB work RAM; byte at address `a` is stored at `a ^ 1` (GPGX layout).
@@ -69,6 +151,7 @@ pub struct Hw {
     pub pico: Option<Pico>,
     /// Sega CD hardware; the BIOS replaces the cartridge at `$000000`.
     pub scd: Option<Box<Scd>>,
+    snd: SoundClock,
 }
 
 /// Pico tablet state. Pen coordinates use GPGX's ranges: X `$03C-$17C`, Y `$1FC-$2F7`.
@@ -98,6 +181,37 @@ impl Hw {
 }
 
 impl Hw {
+    /// Run the YM2612 to frame master clock `t`: every sample that starts
+    /// before it (GPGX `fm_update`).
+    fn ym_to(&mut self, t: u32) {
+        while self.snd.ym_next < t {
+            let s = self.ym.clock();
+            self.snd.ym_out.push_back(s);
+            self.snd.ym_next += YM_DIV;
+        }
+    }
+
+    /// Run the PSG to frame master clock `t`: every tick before it (GPGX
+    /// `psg_update`), averaged over each output sample.
+    fn psg_to(&mut self, t: u32) {
+        let s = &mut self.snd;
+        loop {
+            while s.psg_next >= s.psg_end {
+                let (l, r, n) = std::mem::take(&mut s.psg_sum);
+                let n = n.max(1);
+                s.psg_out.push_back((l / n, r / n));
+                s.psg_end += YM_DIV;
+            }
+            if s.psg_next >= t {
+                break;
+            }
+            self.psg.tick();
+            let (l, r) = self.psg.output();
+            s.psg_sum = (s.psg_sum.0 + l, s.psg_sum.1 + r, s.psg_sum.2 + 1);
+            s.psg_next += PSG_DIV;
+        }
+    }
+
     /// BUSACK line: low only while the bus is granted and the Z80 is out of reset.
     fn busack(&self) -> bool {
         !(self.z80_busreq && !self.z80_reset)
@@ -124,7 +238,7 @@ impl Hw {
         }
     }
 
-    fn vdp_write(&mut self, a: u32, v: u16, byte: bool, cpu: bool) {
+    fn vdp_write(&mut self, a: u32, v: u16, cpu: bool) {
         match a & 0x1c {
             0 => {
                 // A later access in the same instruction sees the wait.
@@ -152,8 +266,10 @@ impl Hw {
                     }
                 }
             }
-            0x10 | 0x14 if byte => self.psg.write(v as u8),
-            0x10 | 0x14 => self.psg.write(v as u8),
+            0x10 | 0x14 => {
+                self.psg_to(self.frame_mclk + if cpu { self.line_cycle } else { self.z80_cycle });
+                self.psg.write(v as u8)
+            }
             _ => {}
         }
     }
@@ -213,6 +329,7 @@ impl Hw {
             // A discrete YM2612 drives status only at port 0, with BUSY held for
             // 32 FM clocks after a data write (GPGX `YM2612_Read`).
             0x4000..=0x5fff if a & 3 == 0 => {
+                self.ym_to(self.ym_time(z80));
                 self.ym.status()
                     | if self.ym_time(z80) < self.ym_busy {
                         0x80
@@ -233,6 +350,7 @@ impl Hw {
         match a & 0x7fff {
             0..=0x3fff => self.zram[(a & 0x1fff) as usize] = v,
             0x4000..=0x5fff => {
+                self.ym_to(self.ym_time(z80));
                 if a & 1 != 0 {
                     self.ym_busy = (self.ym_time(z80).div_ceil(YM_CLK) + 32) * YM_CLK;
                 }
@@ -241,13 +359,14 @@ impl Hw {
             0x6000..=0x60ff => {
                 self.z80_bank = ((self.z80_bank >> 1) | ((v as u32 & 1) << 23)) & 0xff_8000;
             }
-            0x7f00..=0x7fff => self.vdp_write(a, v as u16 * 0x101, true, false),
+            0x7f00..=0x7fff => self.vdp_write(a, v as u16 * 0x101, false),
             _ => {}
         }
     }
 
     fn set_z80_reset(&mut self, asserted: bool, z80: Option<&mut Z80>) {
         if asserted && !self.z80_reset {
+            self.ym_to(self.frame_mclk + self.line_cycle);
             self.ym.reset();
             if let Some(z) = z80 {
                 z.reset();
@@ -369,7 +488,7 @@ impl M68kBus for MainBus<'_> {
             }
             0xa1_30f0..=0xa1_30ff => hw.cart.write_reg(a, v),
             0xc0_0000..=0xdf_ffff if a & 0xe7_00e0 == 0xc0_0000 => {
-                hw.vdp_write(a, v as u16 * 0x101, true, true)
+                hw.vdp_write(a, v as u16 * 0x101, true)
             }
             0xe0_0000..=0xff_ffff => hw.ram[((a & 0xffff) ^ 1) as usize] = v,
             _ => {}
@@ -388,7 +507,7 @@ impl M68kBus for MainBus<'_> {
             return s.hw.main_write8(a | 1, v as u8);
         }
         match a {
-            0xc0_0000..=0xdf_ffff if a & 0xe7_00e0 == 0xc0_0000 => hw.vdp_write(a, v, false, true),
+            0xc0_0000..=0xdf_ffff if a & 0xe7_00e0 == 0xc0_0000 => hw.vdp_write(a, v, true),
             0xe0_0000..=0xff_ffff => {
                 let i = (a & 0xffff) as usize;
                 hw.ram[i] = v as u8;
@@ -481,8 +600,6 @@ pub struct Genesis {
     pub hw: Hw,
     cpu_mclk: u32,
     z80_mclk: u32,
-    ym_acc: u32,
-    psg_acc: u32,
     /// The AC-coupled output stage.
     pub hp: DcBlock,
     pub audio: Vec<i16>,
@@ -559,6 +676,7 @@ impl Genesis {
                 prev: 0,
             }),
             scd: None,
+            snd: SoundClock::new(),
         };
         let mut g = Self {
             cpu: M68000::new(),
@@ -566,8 +684,6 @@ impl Genesis {
             hw,
             cpu_mclk: 0,
             z80_mclk: 0,
-            ym_acc: 0,
-            psg_acc: 0,
             hp: DcBlock::new(0),
             audio: Vec::with_capacity(2048),
             frames: 0,
@@ -621,6 +737,7 @@ impl Genesis {
         self.hw.ym.reset();
         self.hw.ym_busy = 0;
         self.hw.psg = Psg::new();
+        self.hw.snd = SoundClock::new();
         let bypass = self.hp.bypass;
         self.hp = DcBlock::new(self.sample_rate() as u32);
         self.hp.bypass = bypass;
@@ -754,6 +871,7 @@ impl Genesis {
                     self.z80_mclk = resume;
                 }
                 if hw.z80_reset {
+                    hw.ym_to(hw.frame_mclk + t);
                     hw.ym.reset();
                 }
                 hw.z80_reset = false;
@@ -761,27 +879,16 @@ impl Genesis {
         }
     }
 
-    fn mix_audio(&mut self, mclk: u32) {
-        self.ym_acc += mclk;
-        while self.ym_acc >= YM_DIV {
-            self.ym_acc -= YM_DIV;
-            let (fl, fr) = self.hw.ym.clock();
-            let (mut pl, mut pr, mut n) = (0i32, 0i32, 0i32);
-            self.psg_acc += YM_DIV;
-            while self.psg_acc >= PSG_DIV {
-                self.psg_acc -= PSG_DIV;
-                self.hw.psg.tick();
-                let (l, r) = self.hw.psg.output();
-                pl += l;
-                pr += r;
-                n += 1;
-            }
-            let (pl, pr) = if n > 0 {
-                (pl / n, pr / n)
-            } else {
-                self.hw.psg.output()
-            };
-            let rate = self.sample_rate() as u32;
+    /// Run the sound chips to frame master clock `t` and mix every output
+    /// sample both have passed.
+    fn mix_audio(&mut self, t: u32) {
+        self.hw.ym_to(t);
+        self.hw.psg_to(t);
+        let rate = self.sample_rate() as u32;
+        let snd = &mut self.hw.snd;
+        while !snd.ym_out.is_empty() && !snd.psg_out.is_empty() {
+            let (fl, fr) = snd.ym_out.pop_front().unwrap_or_default();
+            let (pl, pr) = snd.psg_out.pop_front().unwrap_or_default();
             let (cl, cr) = self.hw.scd.as_mut().map_or((0, 0), |s| {
                 let (dl, dr) = s.hw.cd.cdda_sample(rate);
                 (s.hw.pcm.out.0 + dl, s.hw.pcm.out.1 + dr)
@@ -798,7 +905,6 @@ impl Genesis {
         }
     }
 
-    /// Emulate one video frame (VBlank, then active display). Video is in `hw.vdp.frame`; audio is appended to `audio`.
     pub fn run_frame(&mut self) {
         self.hw.io.frame();
         if let Some(p) = &mut self.hw.pico {
@@ -855,8 +961,9 @@ impl Genesis {
             if let Some(s) = &mut self.hw.scd {
                 s.end_line(LINE_MCLK);
             }
-            self.mix_audio(LINE_MCLK);
+            self.mix_audio(self.hw.frame_mclk + LINE_MCLK);
         }
+        self.hw.snd.rebase(total as u32 * LINE_MCLK);
         self.hw.ym_busy = self.hw.ym_busy.saturating_sub(total as u32 * LINE_MCLK);
         self.hw.io.end_frame(total as u32 * LINE_MCLK);
         self.fresh = false;
@@ -921,11 +1028,12 @@ impl Genesis {
             w.bool(b);
         }
         w.u32(self.hw.z80_bank);
+        let snd = &self.hw.snd;
         for v in [
             self.cpu_mclk,
             self.z80_mclk,
-            self.ym_acc,
-            self.psg_acc,
+            snd.ym_next,
+            snd.psg_next,
             self.refresh,
         ] {
             w.u32(v);
@@ -945,14 +1053,17 @@ impl Genesis {
             s.save(&mut w);
         }
         self.hp.save(&mut w);
+        self.hw.snd.save(&mut w);
         w.buf
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        let filtered = data.starts_with(STATE_MAGIC);
-        if !filtered && !data.starts_with(STATE_MAGIC_0C) {
-            return false;
-        }
+        let version = match &data[..data.len().min(8)] {
+            m if m == STATE_MAGIC => 14,
+            m if m == STATE_MAGIC_0D => 13,
+            m if m == STATE_MAGIC_0C => 12,
+            _ => return false,
+        };
         let mut r = StateReader::new(&data[8..]);
         let mut cpu = self.cpu.clone();
         let mut z80 = self.z80.clone();
@@ -975,6 +1086,8 @@ impl Genesis {
         io.load(&mut r);
         let flags = [r.bool(), r.bool(), r.bool()];
         let bank = r.u32();
+        // Versions 12 and 13 kept the sound chips' remainders in place of
+        // the sound clock, which then restarts.
         let clocks = [r.u32(), r.u32(), r.u32(), r.u32(), r.u32()];
         let prev = (r.u32(), r.u8());
         let mut irq = || {
@@ -992,8 +1105,15 @@ impl Genesis {
         }
         let mut hp = self.hp;
         hp.clear();
-        if filtered {
+        if version >= 13 {
             hp.load(&mut r);
+        }
+        let mut snd = SoundClock::new();
+        if version >= 14 {
+            (snd.ym_next, snd.psg_next) = (clocks[2], clocks[3]);
+            if !snd.load(&mut r) {
+                return false;
+            }
         }
         if r.bad || !r.at_end() || page > 7 {
             return false;
@@ -1011,19 +1131,14 @@ impl Genesis {
         self.hw.psg = psg;
         self.hw.ym = ym;
         self.hp = hp;
+        self.hw.snd = snd;
         (self.hw.ym_busy, self.hw.frame_mclk) = (ym_busy, frame_mclk);
         let buttons = self.hw.io.buttons;
         self.hw.io = io;
         self.hw.io.buttons = buttons;
         [self.hw.z80_busreq, self.hw.z80_reset, self.hw.z80_irq] = flags;
         self.hw.z80_bank = bank;
-        [
-            self.cpu_mclk,
-            self.z80_mclk,
-            self.ym_acc,
-            self.psg_acc,
-            self.refresh,
-        ] = clocks;
+        [self.cpu_mclk, self.z80_mclk, _, _, self.refresh] = clocks;
         (self.prev_start, self.prev_ipl) = prev;
         (self.hw.irq_hold, self.hw.irq_stale) = (hold, stale);
         self.hw.z80_dma_wait = z80_dma_wait;
