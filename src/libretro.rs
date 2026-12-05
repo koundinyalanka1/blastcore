@@ -1123,6 +1123,8 @@ pub extern "C" fn retro_run() {
                         Vec::new()
                     } else {
                         s.cheats.apply_ram(&mut s.machine);
+                        // A skipped frame is run but not drawn.
+                        s.machine.set_draw(!skip);
                         s.machine.run(pads, pointer)
                     };
                     if let Some(m) = &mut s.cd {

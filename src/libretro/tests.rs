@@ -749,9 +749,15 @@ fn frameskip_and_disabled_video_present_no_pixels() {
     unsafe { status(true, 80, false) };
     retro_run();
     assert_eq!(observed().dupes, 1);
+    let drawing = || match core().session.as_ref().map(|s| &s.machine) {
+        Some(Machine::Md(g)) => !g.hw.vdp.skip_render,
+        _ => unreachable!(),
+    };
+    assert!(drawing());
     observed().av_flags = Some(2);
     retro_run();
     assert_eq!(observed().dupes, 2, "the frontend disabled video");
+    assert!(!drawing(), "a skipped frame is run without drawing");
     observed().av_flags = Some(3);
     // SAFETY: as above.
     unsafe { status(true, 0, true) };
@@ -765,6 +771,7 @@ fn frameskip_and_disabled_video_present_no_pixels() {
     );
     set_option("blastcore_frameskip", "disabled");
     retro_run();
+    assert!(drawing());
     assert!(observed().buffer_status.is_none(), "reporting turned off");
     let before = observed().dupes;
     retro_run();

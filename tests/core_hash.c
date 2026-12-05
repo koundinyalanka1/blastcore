@@ -15,8 +15,10 @@
  * OPTS="key=value;..." answers those core options (others get the default).
  * STATE_EVERY=n saves and reloads a state after every n-th frame, and
  * REWIND=a,b saves after frame a and loads that state after frame b, as a
- * frontend's rewind or a netplay rollback does. Exit status 1 if the ROM does
- * not load or a state call fails.
+ * frontend's rewind or a netplay rollback does. SKIP=k turns video off
+ * (GET_AUDIO_VIDEO_ENABLE, as frameskip does) on every frame but each k-th.
+ * HASH_STATE=1 adds the whole serialized state to each frame's memory hash.
+ * Exit status 1 if the ROM does not load or a state call fails.
  */
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -30,6 +32,7 @@ struct game_info { const char *path; const void *data; size_t size; const char *
 
 static int format; /* RETRO_PIXEL_FORMAT_* the core chose */
 static uint64_t video_hash, audio_hash;
+static unsigned skip_every, frame_now;
 
 static uint64_t fnv1a(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = p;
@@ -64,6 +67,10 @@ static bool env(unsigned cmd, void *data) {
     }
     case 10: format = *(int *)data; return true; /* SET_PIXEL_FORMAT */
     case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
+    case 47 | 0x10000: /* GET_AUDIO_VIDEO_ENABLE: audio and video, or audio only */
+        if (!skip_every) return false;
+        *(int *)data = frame_now % skip_every ? 2 : 3;
+        return true;
     default: return false;
     }
 }
@@ -83,7 +90,7 @@ enum { PB = 0, PY = 1, PSTART = 3, PUP = 4, PDOWN = 5, PLEFT = 6, PRIGHT = 7, PA
 enum { SYS_MD, SYS_SMS, SYS_GG, SYS_OFF };
 static int controls = SYS_OFF;
 static uint64_t seed = 1;
-static unsigned pad_now, frame_now;
+static unsigned pad_now;
 
 static uint64_t mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ull;
@@ -160,6 +167,8 @@ int main(int argc, char **argv) {
     if (!ctl || !strcmp(ctl, "auto")) controls = !ms ? SYS_MD : !strcasecmp(ext, ".gg") ? SYS_GG : SYS_SMS;
     else controls = !strcmp(ctl, "md") ? SYS_MD : !strcmp(ctl, "sms") ? SYS_SMS : !strcmp(ctl, "gg") ? SYS_GG : SYS_OFF;
     if (getenv("SEED")) seed = strtoull(getenv("SEED"), NULL, 0);
+    if (getenv("SKIP")) skip_every = (unsigned)atoi(getenv("SKIP"));
+    bool hash_state = getenv("HASH_STATE") && atoi(getenv("HASH_STATE"));
 
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 2; }
@@ -194,8 +203,8 @@ int main(int argc, char **argv) {
     unsigned every = getenv("STATE_EVERY") ? (unsigned)atoi(getenv("STATE_EVERY")) : 0;
     unsigned rewind_save = 0, rewind_load = 0;
     if (getenv("REWIND")) sscanf(getenv("REWIND"), "%u,%u", &rewind_save, &rewind_load);
-    size_t size = 0;
-    void *state = NULL, *rewind = NULL;
+    size_t size = 0, whole_size = 0;
+    void *state = NULL, *rewind = NULL, *whole = NULL;
     for (unsigned n = 1; n <= frames; ++n) {
         frame_now = n;
         pad_now = script(controls, n);
@@ -207,6 +216,11 @@ int main(int argc, char **argv) {
             void *p = mem(id);
             size_t s = memsize(id);
             if (p && s) memory_hash = fnv1a(memory_hash, p, s);
+        }
+        if (hash_state) {
+            if (!whole) { whole_size = state_size(); whole = malloc(whole_size); }
+            if (!save(whole, whole_size)) { printf("SAVEFAIL %u\n", n); return 1; }
+            memory_hash = fnv1a(memory_hash, whole, whole_size);
         }
         if (n == rewind_save) {
             size = state_size();

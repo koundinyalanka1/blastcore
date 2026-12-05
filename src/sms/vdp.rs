@@ -60,6 +60,10 @@ pub struct Vdp {
     /// drawn too, but the overflow and collision flags still follow the
     /// hardware. A frontend option, not saved in states.
     pub sprite_limit: bool,
+    /// Run lines without drawing them, for a frame the frontend skips. The
+    /// sprites are still parsed and checked for collisions, so the status
+    /// flags are those of a drawn frame. Not saved.
+    pub skip_render: bool,
     /// Sprites past the hardware limit, kept only when `sprite_limit` is off.
     extra: [Vec<[u8; 4]>; 2],
     spr_ovr: bool,
@@ -114,6 +118,7 @@ impl Vdp {
             obj: [[[0; 4]; 8]; 2],
             obj_count: [0; 2],
             sprite_limit: true,
+            skip_render: false,
             extra: [Vec::new(), Vec::new()],
             spr_ovr: false,
             spr_col: 0,
@@ -382,6 +387,9 @@ impl Vdp {
 
     /// Re-translate the cached palette indices of line `y` into RGB (GPGX `remap_line`).
     pub fn remap_line(&mut self, y: usize) {
+        if self.skip_render {
+            return;
+        }
         // Index 0x40 is the backdrop; Mode 4 indexes the 32 CRAM entries,
         // the TMS9918 modes the 16 fixed colours (colour 0 shows the backdrop).
         let (pal, mask, transparent0) = if self.mode4() {
@@ -450,7 +458,9 @@ impl Vdp {
             col_idx += 1;
         }
         let mut vs = self.vscroll as usize;
-        for column in 0..32usize {
+        // A skipped frame needs no background: sprites collide only with sprites.
+        let columns = if self.skip_render { 0 } else { 32 };
+        for column in 0..columns {
             if column == 24 && r[0] & 0x80 != 0 {
                 vs = 0;
             }
@@ -492,6 +502,13 @@ impl Vdp {
         let mut drawn = [false; 256];
         let slot = y & 1;
         let hardware = self.obj_count[slot] as usize;
+        // A skipped frame decodes sprites only to find the first collision,
+        // which the sprites past the hardware limit never cause.
+        let decode = match (self.skip_render, self.status & 0x20 != 0) {
+            (false, _) => usize::MAX,
+            (true, false) => hardware,
+            (true, true) => 0,
+        };
         let objs = self.obj[slot];
         // Lent out for the loop, which only reads it.
         let extra = std::mem::take(&mut self.extra[slot]);
@@ -501,7 +518,12 @@ impl Vdp {
         } else {
             0xff
         };
-        for (k, &[row, x, n, _]) in objs[..hardware].iter().chain(&extra).enumerate() {
+        for (k, &[row, x, n, _]) in objs[..hardware]
+            .iter()
+            .chain(&extra)
+            .enumerate()
+            .take(decode)
+        {
             let x = x as i32 - if r[0] & 8 != 0 { 8 } else { 0 };
             let n = (n as usize & sg_mask) | ((r[6] as usize & 4) << 6);
             let zoom = if self.sms1 && k + 4 >= hardware {
@@ -649,75 +671,78 @@ impl Vdp {
                 ct_mask |= 0x1fc0;
             }
             let row = y >> 3;
-            match mode {
-                // Text (m1) and Text + G2 (m1x).
-                8 | 9 => {
-                    let fg = 0x10 | (r[7] >> 4);
-                    let bg = 0x10 | (r[7] & 15);
-                    let pg_base = if mode == 9 {
-                        (0x2000 + ((y & 0xc0) << 5)) & pg_mask
-                    } else {
-                        (r[4] as usize & 7) << 11
-                    };
-                    for col in 0..40 {
-                        let n = self.vram[(nt + row * 40 + col) & 0x3fff] as usize;
-                        let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
-                        for b in 0..6 {
-                            idx[8 + col * 6 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+            // A skipped frame needs no background: sprites collide only with sprites.
+            if !self.skip_render {
+                match mode {
+                    // Text (m1) and Text + G2 (m1x).
+                    8 | 9 => {
+                        let fg = 0x10 | (r[7] >> 4);
+                        let bg = 0x10 | (r[7] & 15);
+                        let pg_base = if mode == 9 {
+                            (0x2000 + ((y & 0xc0) << 5)) & pg_mask
+                        } else {
+                            (r[4] as usize & 7) << 11
+                        };
+                        for col in 0..40 {
+                            let n = self.vram[(nt + row * 40 + col) & 0x3fff] as usize;
+                            let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
+                            for b in 0..6 {
+                                idx[8 + col * 6 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                            }
                         }
                     }
-                }
-                // Invalid TMS modes (Text + Multicolor, with or without G2).
-                12 | 13 => {
-                    let fg = 0x10 | (r[7] >> 4);
-                    let bg = 0x10 | (r[7] & 15);
-                    for col in 0..40 {
-                        let x = 8 + col * 6;
-                        idx[x..x + 4].fill(fg);
-                        idx[x + 4..x + 6].fill(bg);
-                    }
-                }
-                // Multicolor (m3) and Multicolor + G2 (m3x).
-                4 | 5 => {
-                    let pg_base = if mode == 5 {
-                        (0x2000 + ((y & 0xc0) << 5)) & pg_mask
-                    } else {
-                        (r[4] as usize & 7) << 11
-                    };
-                    let sub = (y >> 2) & 7;
-                    for col in 0..32 {
-                        let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
-                        let c = self.vram[(pg_base + n * 8 + sub) & 0x3fff];
-                        idx[col * 8..col * 8 + 4].fill(0x10 | (c >> 4));
-                        idx[col * 8 + 4..col * 8 + 8].fill(0x10 | (c & 15));
-                    }
-                }
-                // Graphics II (m2).
-                1 => {
-                    let ct_base = (0x2000 + ((y & 0xc0) << 5)) & ct_mask;
-                    let pg_base = (0x2000 + ((y & 0xc0) << 5)) & pg_mask;
-                    for col in 0..32 {
-                        let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
-                        let name = n << 3;
-                        let c = self.vram[(ct_base + (name & ct_mask) + (y & 7)) & 0x3fff];
-                        let p = self.vram[(pg_base + name + (y & 7)) & 0x3fff];
-                        let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
-                        for b in 0..8 {
-                            idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                    // Invalid TMS modes (Text + Multicolor, with or without G2).
+                    12 | 13 => {
+                        let fg = 0x10 | (r[7] >> 4);
+                        let bg = 0x10 | (r[7] & 15);
+                        for col in 0..40 {
+                            let x = 8 + col * 6;
+                            idx[x..x + 4].fill(fg);
+                            idx[x + 4..x + 6].fill(bg);
                         }
                     }
-                }
-                // Graphics I (m0).
-                _ => {
-                    let ct_base = (r[3] as usize) << 6;
-                    let pg_base = (r[4] as usize & 7) << 11;
-                    for col in 0..32 {
-                        let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
-                        let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
-                        let c = self.vram[(ct_base + (n >> 3)) & 0x3fff];
-                        let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
-                        for b in 0..8 {
-                            idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                    // Multicolor (m3) and Multicolor + G2 (m3x).
+                    4 | 5 => {
+                        let pg_base = if mode == 5 {
+                            (0x2000 + ((y & 0xc0) << 5)) & pg_mask
+                        } else {
+                            (r[4] as usize & 7) << 11
+                        };
+                        let sub = (y >> 2) & 7;
+                        for col in 0..32 {
+                            let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
+                            let c = self.vram[(pg_base + n * 8 + sub) & 0x3fff];
+                            idx[col * 8..col * 8 + 4].fill(0x10 | (c >> 4));
+                            idx[col * 8 + 4..col * 8 + 8].fill(0x10 | (c & 15));
+                        }
+                    }
+                    // Graphics II (m2).
+                    1 => {
+                        let ct_base = (0x2000 + ((y & 0xc0) << 5)) & ct_mask;
+                        let pg_base = (0x2000 + ((y & 0xc0) << 5)) & pg_mask;
+                        for col in 0..32 {
+                            let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
+                            let name = n << 3;
+                            let c = self.vram[(ct_base + (name & ct_mask) + (y & 7)) & 0x3fff];
+                            let p = self.vram[(pg_base + name + (y & 7)) & 0x3fff];
+                            let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
+                            for b in 0..8 {
+                                idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                            }
+                        }
+                    }
+                    // Graphics I (m0).
+                    _ => {
+                        let ct_base = (r[3] as usize) << 6;
+                        let pg_base = (r[4] as usize & 7) << 11;
+                        for col in 0..32 {
+                            let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
+                            let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
+                            let c = self.vram[(ct_base + (n >> 3)) & 0x3fff];
+                            let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
+                            for b in 0..8 {
+                                idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                            }
                         }
                     }
                 }
@@ -728,13 +753,21 @@ impl Vdp {
             let mag = 1 + (r[1] & 1) as usize;
             let slot = y & 1;
             let hardware = self.obj_count[slot] as usize;
-            let list: Vec<[u8; 4]> = self.obj[slot][..hardware]
+            // A skipped frame decodes sprites only to find a collision,
+            // which the sprites past the hardware limit never cause.
+            let decode = match (self.skip_render, self.status & 0x20 != 0) {
+                (false, _) => usize::MAX,
+                (true, false) => hardware,
+                (true, true) => 0,
+            };
+            let mut drawn = [false; 256];
+            let mut collided = false;
+            for (k, &[row, xpos, name, attr]) in self.obj[slot][..hardware]
                 .iter()
                 .chain(&self.extra[slot])
-                .copied()
-                .collect();
-            let mut drawn = [false; 256];
-            for (k, &[row, xpos, name, attr]) in list.iter().enumerate() {
+                .enumerate()
+                .take(decode)
+            {
                 let color = attr & 15;
                 if color == 0 {
                     // Transparent color-0 sprites do not draw, occlude, or collide (GPGX `render_obj_tms`).
@@ -752,14 +785,15 @@ impl Vdp {
                     }
                     let sx = sx as usize;
                     if drawn[sx] {
-                        if k < hardware {
-                            self.status |= 0x20;
-                        }
+                        collided |= k < hardware;
                         continue;
                     }
                     drawn[sx] = true;
                     idx[sx] = 0x10 | color;
                 }
+            }
+            if collided {
+                self.status |= 0x20;
             }
             if self.kind != Kind::Tms && r[0] & 0x20 != 0 {
                 idx[..8].fill(0x40);
@@ -906,5 +940,65 @@ mod sprite_limit_tests {
         let (pixel, backdrop, v) = line_with_9_sprites(false);
         assert_ne!(pixel, backdrop, "the ninth sprite is drawn");
         assert!(v.spr_ovr && v.status & 0x20 == 0, "flags as on hardware");
+    }
+
+    /// Line 0 with nine sprites, the first two overlapping, in Mode 4 or in
+    /// the TMS9918 Graphics I mode, drawn or skipped. Returns the VDP state
+    /// and line 0 of the picture, which starts grey.
+    fn colliding_line(mode4: bool, skip: bool) -> (Vec<u8>, Vec<u32>, Vdp) {
+        let mut v = Vdp::new(if mode4 { Kind::Sms } else { Kind::Tms }, false);
+        v.regs[0] = if mode4 { 0x04 } else { 0 };
+        v.regs[1] = 0x40;
+        v.regs[5] = if mode4 { 0x7f } else { 0x7e };
+        let sat = 0x3f00;
+        v.regs[6] = 0;
+        v.regs[7] = 0x01;
+        v.cram[17] = 0x3f;
+        for row in 0..8 {
+            if mode4 {
+                v.vram[32 + row * 4] = 0xff;
+            } else {
+                v.vram[8 + row] = 0xff;
+            }
+        }
+        for i in 0..9usize {
+            let x = i.saturating_sub(1) as u8 * 8;
+            if mode4 {
+                v.vram[sat + i] = 0xff;
+                v.vram[sat + 0x80 + i * 2] = x;
+                v.vram[sat + 0x81 + i * 2] = 1;
+            } else {
+                v.vram[sat + i * 4..sat + i * 4 + 4].copy_from_slice(&[0xff, x, 1, 15]);
+            }
+        }
+        v.vram[if mode4 { sat + 9 } else { sat + 36 }] = 0xd0;
+        v.parse_sprites(-1);
+        v.frame.fill(0x808080);
+        v.skip_render = skip;
+        v.render_line(0);
+        let mut w = StateWriter::new();
+        v.save(&mut w);
+        (w.buf, v.frame[..256].to_vec(), v)
+    }
+
+    #[test]
+    fn a_skipped_line_keeps_the_sprite_state_and_draws_nothing() {
+        for mode4 in [true, false] {
+            let (drawn, picture, v) = colliding_line(mode4, false);
+            assert!(
+                v.status & 0x20 != 0 && v.spr_ovr,
+                "mode 4 {mode4}: collision and overflow"
+            );
+            assert_ne!(picture[4], 0x808080, "mode 4 {mode4}: drawn");
+            let (skipped, untouched, _) = colliding_line(mode4, true);
+            assert_eq!(
+                skipped, drawn,
+                "mode 4 {mode4}: the same flags and next-line sprites"
+            );
+            assert!(
+                untouched.iter().all(|&p| p == 0x808080),
+                "mode 4 {mode4}: nothing drawn"
+            );
+        }
     }
 }

@@ -1132,3 +1132,26 @@ fn svp_dram_dma_reaches_vram_one_word_late() {
         "the first word keeps VRAM, the last source word is lost"
     );
 }
+
+#[test]
+fn skipped_frames_leave_the_machine_as_drawn_ones() {
+    let mut drawn = Genesis::new(SMOKE, None).unwrap();
+    let mut skipping = Genesis::new(SMOKE, None).unwrap();
+    for frame in 0..180 {
+        let skip = frame % 3 != 0;
+        skipping.hw.vdp.skip_render = skip;
+        drawn.hw.io.buttons = [(frame / 20 % 2) as u16 * button::A, 0];
+        skipping.hw.io.buttons = drawn.hw.io.buttons;
+        drawn.run_frame();
+        skipping.run_frame();
+        assert_eq!(skipping.save_state(), drawn.save_state(), "frame {frame}");
+        assert_eq!(
+            std::mem::take(&mut skipping.audio),
+            std::mem::take(&mut drawn.audio),
+            "frame {frame}"
+        );
+        if !skip {
+            assert!(skipping.hw.vdp.frame == drawn.hw.vdp.frame, "frame {frame}");
+        }
+    }
+}

@@ -162,6 +162,20 @@ impl Machine {
         }
     }
 
+    /// Draw the frames that follow (`true`), or only run them, for frames a
+    /// frontend skips. A frame run without drawing leaves the machine exactly
+    /// as a drawn one would; only the picture keeps the last drawn frame.
+    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
+    pub(crate) fn set_draw(&mut self, draw: bool) {
+        match self {
+            Self::Md(g) => g.hw.vdp.skip_render = !draw,
+            // A 3-D glasses game shows the previous picture on its left-lens
+            // frames, so it draws every frame it runs (those frames
+            // themselves are never drawn).
+            Self::Ms(m) => m.hw.vdp.skip_render = !draw && !m.hw.glasses,
+        }
+    }
+
     #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
     pub(crate) fn pal(&self) -> bool {
         match self {

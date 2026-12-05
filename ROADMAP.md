@@ -139,20 +139,20 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14b · RetroPal artifacts | `Makefile.libretro` and `scripts/build-libretro.sh` accept RetroPal's make variables. `scripts/check-mobile.sh` repeats RetroPal's ELF and Mach-O checks, including its armeabi-v7a store-multiple scan. | `bash scripts/check-mobile.sh` passes for arm64-v8a, armeabi-v7a, x86_64, iOS device, iOS simulator and the host. | Done 2026-12-03 |
 | M14c · Core options | Declared through `SET_VARIABLES` or `SET_CORE_OPTIONS_V2` as `blastcore_<GPGX suffix>` with GPGX's values: `system_hw`, `region_detect`, `vdp_mode`, `aspect_ratio`, `left_border`, `gg_extra`, `no_sprite_limit`. A model or region change rebuilds the machine and keeps battery RAM and the memory pointers a frontend holds. | A libretro test per option; foreign states rejected; replays deterministic. | Done 2026-12-03 |
 | M14d · Cheats | GPGX's seven code formats. ROM codes patch the Mega Drive ROM in place, or each Master System ROM read while the compare byte matches. RAM codes, and Sega CD PRG-RAM and word RAM codes, are written every frame. | Decoding identical to GPGX's decoder (`scripts/check-gpgx-cheats.sh`); unit and libretro tests. | Done 2026-12-03; a real-game check per format is in M14o |
-| M14e · Frameskip | `frameskip` (disabled, auto, manual) and `frameskip_threshold` through the audio buffer status callback; minimum audio latency; `GET_AUDIO_VIDEO_ENABLE`. | Skipped frames present no pixels; the callback is dropped when frameskip is off. | Done 2026-12-03. Skipped frames are still rendered (M14k) |
+| M14e · Frameskip | `frameskip` (disabled, auto, manual) and `frameskip_threshold` through the audio buffer status callback; minimum audio latency; `GET_AUDIO_VIDEO_ENABLE`. | Skipped frames present no pixels; the callback is dropped when frameskip is off. | Done 2026-12-03. Since 2026-12-05 a skipped frame is run without drawing (M14k) |
 | M14f · Video options | LCD ghosting and independent NTSC monochrome, composite, S-video and RGB filters with GPGX output widths. | Pixel, geometry and option-change tests. Physical TV throughput is T6. | Implemented. RetroPal drops the default overscan push. |
 | M14g · Sound options | YM2413 FM on Master System and Mark III, including Japanese ports, export board, instrument ROM, user patches and rhythm. | Authored test ROM, register scripts and state replay. Real-game listening is M14o. | FM implemented. RetroPal drops its default audio filter push. Other mixer options are outside the swap. |
 | M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C: X24C01, X24C02, 24C02, 24C04, 24C08, 24C16, 24C65 across EA, Sega, Acclaim 16M/32M and Codemasters mappers + header fallback), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Core I2C EEPROM, J-Cart and cartridge SRAM DB implemented and verified on authored tests and 25 commercial ROMs (Mega Drive state v17); on-device RetroPal persistence qualification is in M14o |
 | M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | SVP done 2026-12-05: Virtua Racing (all three dumps) identical to GPGX over 10,000 frames. The rest open |
 | M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Open |
-| M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Load states without copying the cartridge ROM, since rewind loads one every few frames. Cut the frame time for low-end Android and 32-bit ARM TVs without changing any output. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; speed-ups identical in every output bit (`scripts/check-exact.sh`); interlace output height; overclock stays deterministic. | State loads copy no ROM (Mega Drive save 6–11 µs, load 14–21 µs). Mega Drive frame time halved with identical output (2026-12-05). Open: render skip, double field, overclock |
+| M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Load states without copying the cartridge ROM, since rewind loads one every few frames. Cut the frame time for low-end Android and 32-bit ARM TVs without changing any output. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; speed-ups identical in every output bit (`scripts/check-exact.sh`); interlace output height; overclock stays deterministic. | State loads copy no ROM (Mega Drive save 6–11 µs, load 14–21 µs). Mega Drive frame time halved with identical output (2026-12-05). Skipped frames run without drawing, with every frame's state identical to a drawn run (2026-12-05). Open: double field, overclock |
 | M14l · Sega CD extras | CHD images; `m3u` playlists and the disk control interface; `system_bram` (per BIOS or per game), `cart_bram` and `cart_size` (backup RAM cartridge); `cdda_volume`, `pcm_volume`; `add_on` (MegaSD/MSU-MD CD audio for cartridge games); the M10 gaps real discs need (mode-2 sectors, subcode, 1M dot and cell views). CHD needs a dependency decision first: the crate has none, so either an in-tree reader or a reviewed pure-Rust crate under a compatible licence. | Synthetic discs and playlists; backup RAM file names and contents as GPGX; MSU-MD with an authored test. | Open |
 | M14m · 44.1 kHz output | Resample the mix to 44.1 kHz in the libretro core. | Needed only if T5 shows Android or iOS mishandling the native rates (53,267 Hz Mega Drive, 44,744 Hz Master System). | Contingent on T5 |
 | M14n · RetroPal branch | The RetroPal change list in docs/RETROPAL.md. Also confirm that RetroPal keeps cheats identical on both netplay devices (or disables them there) and blocks them in RetroAchievements hardcore. | RetroPal's T4 suites pass on the branch. | Integrated on `blastcore-integration` at `1313a97`. T4 passed. Netplay and hardcore qualification remain open. |
 | M14o · Qualification and release | T3 differential on real ROMs (frames, RAM, `SAVE_RAM`, a known code per cheat format); the T5 checklist on the Android emulator and iOS simulator; T6 devices, including a 32-bit ARM TV; the publisher's rights sign-off. | Gates G3 and G4. | Needs the user's ROMs in `retropal_test_roms` |
 
 **Order of work.** M14f and M14g complete RetroPal's option set (G2). Then come
-M14h (EEPROM blocks G3) and the M14k render skip. M14n is on its integration branch. M14o needs the user’s real ROMs. M14i, M14j and
+M14h (EEPROM blocks G3) and the M14k render skip, both done. M14n is on its integration branch. M14o needs the user’s real ROMs. M14i, M14j and
 M14l finish GPGX parity; M14m happens only if T5 needs it.
 
 ### Not planned for M14
@@ -247,7 +247,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
-| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h), the SVP for Virtua Racing (M14i) and a halved Mega Drive frame time (M14k). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14k render skip, M14i/j/l parity work and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
+| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h), the SVP for Virtua Racing (M14i), and a halved Mega Drive frame time and the render skip for skipped frames (M14k). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14i/j/l parity work, the M14k double field and overclock, and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
 **Handoff (2026-12-04):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
@@ -354,7 +354,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** skip VDP rendering on frameskipped frames (preserving overflow/collision flags). State loads already copy no ROM, and the 2026-12-05 slice halved the Mega Drive frame time; the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see that log entry for the profile).
+   - **M14k:** the render skip, the state loads without a ROM copy and the halved Mega Drive frame time are done (2026-12-05). Open: `render` double field and `overclock`. Speed: the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see the 2026-12-05 log entries); in the Master System family every Z80 instruction reads its opcode bytes again to time port accesses (`Sms::access_offset`), which only a port access needs.
    - **M14j / M14l:** light-gun touchscreen/crosshair/offsets; Sega CD CHD/`m3u`/BRAM/MSU-MD.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -369,6 +369,60 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-05 · Skipped frames run without drawing (M14k)
+
+Scope: RetroPal sets `blastcore_frameskip=auto` for every Sega game, and its
+frame loop also asks cores to drop video work through
+`GET_AUDIO_VIDEO_ENABLE` when a device falls behind. Until now Blastcore drew
+every skipped frame anyway, so skipping one saved almost nothing and frameskip
+could not help a slow phone or TV box catch up; GPGX does save that time. Now
+a skipped frame runs everything a game can observe and draws nothing. No C
+ABI, build, export, core option or save-state format changed.
+
+Changes:
+- `src/genesis/vdp.rs`: with `skip_render`, a line runs only the sprite pass,
+  for the collision flag and the masking the next line inherits, and the
+  sprite search for the next line. The planes, the window, the compositing,
+  HBlank palette remaps and partial-line blanking are skipped. Once the
+  collision flag is set, no more sprite pixels are decoded until a status read
+  clears it.
+- `src/sms/vdp.rs`: likewise for Mode 4 and the TMS9918 modes. Sprites are
+  decoded only until the first collision, and the background and the palette
+  remap are skipped. The TMS9918 sprite pass no longer collects a list per
+  line.
+- `src/machine.rs`, `src/libretro.rs`: `Machine::set_draw`; `retro_run` runs a
+  frame it skips without drawing it.
+- `tests/core_hash.c`, `scripts/check-exact.sh`: `SKIP=k` turns video off on
+  every frame but each k-th, and `HASH_STATE=1` hashes the whole serialized
+  state after every frame
+  ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
+- Tests: one per VDP (a line with two overlapping sprites and an overflow,
+  drawn and skipped, gives byte-identical VDP state and leaves the skipped
+  picture untouched); one per machine (Mega Drive, Master System, Game Gear,
+  SG-1000: 180 frames, two in three skipped, with identical save states and
+  audio on every frame and an identical picture on every shown frame); the
+  libretro frameskip test now checks that a skipped `retro_run` does not draw.
+- 3-D glasses games show the previous picture on their left-lens frames, so
+  in those games every frame the frontend runs is drawn (a test covers it).
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --features libretro --lib -- skipped glasses frameskip` | 7 pass: both VDP tests, both machine tests, both 3-D glasses tests and the libretro frameskip test. The 3-D glasses test fails without its fix. |
+| `bash scripts/check-exact.sh <398 ROMs> 3000` against `fbf1de6` (the 2026-12-05 sample: 253 Mega Drive, 61 Master System, 59 Game Gear, 25 SG-1000) | 398 of 398 identical: shown frames, audio and memory are unchanged. |
+| `SKIP=3 HASH_STATE=1 bash scripts/check-exact.sh <398 ROMs> 3000` | 395 of 398 identical: on every frame the audio and the whole serialized state match a build that draws every frame, and so does the picture of every shown frame. The three that differed in video only were 3-D glasses games (`Poseidon Wars 3-D`, `Space Harrier 3-D`, `OutRun 3-D`), fixed as above; with the fix all seven 3-D games in the test set are identical with `SKIP=3` and `SKIP=2`. |
+| `SKIP=7 HASH_STATE=1 bash scripts/check-exact.sh <40 Master System and Game Gear ROMs> 3000` | 40 of 40 identical with six frames in seven skipped. |
+| Negative control: the same check with the sprite pass removed from skipped Mega Drive lines | 16 of 20 ROMs differ in state within 1,500 frames, so the check detects a lost collision flag or sprite mask. |
+| `tests/core_bench.c`, 3,000 frames after 3,000 frames of play, idle machine | Milliseconds per skipped frame, before → after (GPGX `51348f6` in brackets): `Sonic the Hedgehog 2` 0.603 → **0.442** (0.202); `Phantasy Star IV` 0.516 → **0.386** (0.174); `Gunstar Heroes` 0.548 → **0.437** (0.208); `Ranger-X` 0.615 → **0.461** (0.214); `Sonic the Hedgehog 3` 0.628 → **0.468** (0.221); `Streets of Rage 2` 0.609 → **0.440** (0.210); `Vectorman` 0.549 → **0.383** (0.184); `Virtua Racing` 0.763 → **0.660** (0.457); Master System `Sonic` 0.284 → **0.228** (0.036); Game Gear `Sonic` 0.330 → **0.249** (0.043); SG-1000 `Flicky` 0.264 → **0.231** (0.030). Shown frames cost the same as before. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 161 default and 203 all-feature tests, release build, CLI signatures, 17 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, the test-set sweep | **not run**: no build, export, option or C ABI change, and shown frames are bit-identical to `fbf1de6`. |
+
+Limitations: a skipped frame leaves the last drawn picture in the frame
+buffer, which libretro frontends do not show (the core passes no pixels).
+The LCD ghosting filter blends shown frames only, as before. The threaded
+player (feature `player`) still draws every frame, rollback replays included.
+A skipped Mega Drive frame still costs about twice GPGX's; the remaining time
+is in the CPUs, the sound chips and the scheduler.
 
 ### 2026-12-05 · Virtua Racing's SVP chip (M14i)
 

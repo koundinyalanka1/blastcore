@@ -10,8 +10,9 @@
 # files; a .txt or .list file names one ROM per line. Frames default to 3000.
 # Environment: BASE=<revision> (default HEAD) is built once from a clean
 # export into target/exact/; JOBS (parallel runs, default: CPU count);
-# CONTROLS, SEED, OPTS, STATE_EVERY and REWIND pass through to core_hash (see
-# tests/core_hash.c). The base build's hashes are cached under target/exact/.
+# CONTROLS, SEED, OPTS, STATE_EVERY, REWIND, SKIP and HASH_STATE pass through
+# to core_hash (see tests/core_hash.c). The base build's hashes are cached under
+# target/exact/.
 # Exit status 1 if any ROM differs. Optional: needs ROMs, never used by the
 # baseline.
 set -euo pipefail
@@ -42,6 +43,10 @@ fi
 # The cache depends on everything that changes the base build's hashes.
 key=$(printf '%s|%s|%s|%s|%s|%s|%s' "$base" "$frames" "${CONTROLS:-}" "${SEED:-}" "${OPTS:-}" \
     "${STATE_EVERY:-}" "${REWIND:-}" | cksum | cut -d' ' -f1)
+# Newer variables join the key only when set, so older caches stay valid.
+if [ -n "${SKIP:-}${HASH_STATE:-}" ]; then
+    key=$(printf '%s|%s|%s' "$key" "${SKIP:-}" "${HASH_STATE:-}" | cksum | cut -d' ' -f1)
+fi
 cache=$dir/cache-${base:0:12}-$key out=$dir/run-$key
 rm -rf "$out"
 mkdir -p "$cache" "$out"

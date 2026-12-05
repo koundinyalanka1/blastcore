@@ -291,6 +291,17 @@ and loads it back after frame `b`, which also checks that save states
 round-trip exactly. `CONTROLS`, `SEED` and `OPTS="key=value;..."` (core
 options) pass through.
 
+`SKIP=k` turns video off through `GET_AUDIO_VIDEO_ENABLE` on every frame but
+each k-th, as frameskip does, and `HASH_STATE=1` adds the whole serialized
+state to each frame's memory hash. Together they check that a frame run
+without drawing leaves the machine exactly as a drawn one: the base build
+draws every frame, so audio and state must match on every frame and the
+picture on every frame that is shown:
+
+```sh
+SKIP=3 HASH_STATE=1 bash scripts/check-exact.sh roms.txt 3000
+```
+
 Speed is measured with `tests/core_bench.c`, which plays into the game and
 then reports the mean time of `retro_run` with video on and with video off
 (`GET_AUDIO_VIDEO_ENABLE`, as frameskip asks), and of a state save and load:

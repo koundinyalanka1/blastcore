@@ -637,6 +637,26 @@ fn glasses_games_skip_left_lens_frames() {
     assert_eq!(pixel(&m, 64, 32), 0xff0000);
 }
 
+#[cfg(any(feature = "libretro", feature = "player"))]
+#[test]
+fn glasses_games_draw_the_frames_a_frontend_skips() {
+    // A left-lens frame shows the previous picture, so the right-lens frame
+    // before it is drawn even when the frontend skips it.
+    let mut c = cart(Console::MasterSystem, Board::Sega);
+    c.glasses = true;
+    let mut machine = crate::machine::Machine::Ms(Box::new(with(Model::MasterSystem, SMS, c)));
+    machine.set_draw(false);
+    let crate::machine::Machine::Ms(m) = &mut machine else {
+        unreachable!()
+    };
+    run(m, 30);
+    m.hw.vdp.frame.fill(7);
+    run(m, 1);
+    m.hw.ram[0x1ffb] = 1;
+    run(m, 1);
+    assert_eq!(pixel(m, 64, 32), 0xff0000, "the skipped right-lens frame");
+}
+
 #[test]
 fn original_master_system_has_the_315_5124_vdp_and_an_open_bus() {
     // Japanese SMS1: an unused port returns the instruction's last byte.
@@ -872,4 +892,38 @@ fn codemasters_ram_sega_c000_ram_mark3_ports_and_gg_io() {
     let state = sp.save_state();
     assert!(sp.load_state(&state));
     assert_eq!(sp.hw.dev, dev_before);
+}
+
+#[test]
+fn skipped_frames_leave_the_machine_as_drawn_ones() {
+    for (model, rom) in [
+        (Model::MasterSystem, SMS),
+        (Model::GameGear, GG),
+        (Model::Sg1000, SG),
+    ] {
+        let mut drawn = Sms::new(model, rom, false).unwrap();
+        let mut skipping = Sms::new(model, rom, false).unwrap();
+        for frame in 0..180 {
+            let skip = frame % 3 != 0;
+            skipping.hw.vdp.skip_render = skip;
+            drawn.run_frame();
+            skipping.run_frame();
+            assert_eq!(
+                skipping.save_state(),
+                drawn.save_state(),
+                "{model:?} frame {frame}"
+            );
+            assert_eq!(
+                std::mem::take(&mut skipping.audio),
+                std::mem::take(&mut drawn.audio),
+                "{model:?} frame {frame}"
+            );
+            if !skip {
+                assert!(
+                    skipping.hw.vdp.frame == drawn.hw.vdp.frame,
+                    "{model:?} frame {frame}"
+                );
+            }
+        }
+    }
 }

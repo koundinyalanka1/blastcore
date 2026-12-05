@@ -94,6 +94,10 @@ pub struct Vdp {
     /// sprites past them are drawn too, but the status flags still follow the
     /// hardware. A frontend option, not saved in states.
     pub sprite_limit: bool,
+    /// Run lines without drawing them, for a frame the frontend skips. The
+    /// sprite pass still runs, so the collision flag, the sprite masking and
+    /// the next line's sprites are those of a drawn frame. Not saved.
+    pub skip_render: bool,
     /// Sprites past the per-line count, kept only when `sprite_limit` is off.
     extra: [[Obj; 60]; 2],
     extra_count: [u8; 2],
@@ -186,6 +190,7 @@ impl Vdp {
             obj: [[Obj::default(); 20]; 2],
             obj_count: [0; 2],
             sprite_limit: true,
+            skip_render: false,
             extra: [[Obj::default(); 60]; 2],
             extra_count: [0; 2],
             spr_mask: false,
@@ -907,6 +912,9 @@ impl Vdp {
             } else {
                 (x, self.width)
             };
+            if self.skip_render {
+                return;
+            }
             if self.last_px_line == line {
                 self.last_px[from..to].fill(0x200);
                 self.remap_line_pixels(line);
@@ -950,7 +958,11 @@ impl Vdp {
     }
 
     /// Palette-only HBlank remap for CRAM / R7 changes (GPGX `remap_line`).
+    /// Only pixels change: a redraw keeps the sprite flags.
     fn remap_in_hblank(&mut self, line_cycle: u32) {
+        if self.skip_render {
+            return;
+        }
         if line_cycle <= 860 && self.line < self.frame_active && !self.vblank_flag {
             if self.last_px_line == self.line {
                 if !self.display_on() || !self.mode5() {
@@ -984,6 +996,14 @@ impl Vdp {
     }
 
     fn render(&mut self, line: u16) {
+        if self.skip_render {
+            // Nothing is shown: only the sprite pass runs, for the collision
+            // flag and the masking state the next line inherits.
+            if self.display_on() && self.mode5() {
+                self.sprites(line, self.im2, &mut [0; MAX_W]);
+            }
+            return;
+        }
         let w = self.width;
         let row = line as usize * MAX_W;
         let mask = self.cram_mask();
@@ -1266,6 +1286,10 @@ impl Vdp {
             if sx + width as i32 > 0 && sx < self.width as i32 && !masked {
                 if pixels > max_pixels {
                     width -= pixels - max_pixels;
+                }
+                // A skipped frame decodes pixels only to find a collision.
+                if self.skip_render && self.sprite_col {
+                    width = 0;
                 }
                 let attr = o.attr;
                 let mut ry = o.row as u32;
@@ -1632,5 +1656,51 @@ mod sprite_limit_tests {
         let (pixel, backdrop, v) = line_with_21_sprites(false);
         assert_ne!(pixel, backdrop, "the 21st sprite is drawn");
         assert!(v.sprite_ovf && !v.sprite_col, "flags as on hardware");
+    }
+
+    /// Line 0 with 21 sprites, the first two overlapping, drawn or skipped.
+    /// Returns the VDP state and line 0 of the picture, which starts grey.
+    fn colliding_line(skip: bool) -> (Vec<u8>, Vec<u32>, Vdp) {
+        let mut v = Vdp::new(false);
+        v.regs[1] = 0x44;
+        v.regs[12] = 0x81;
+        v.regs[5] = 0x7c;
+        v.width = 320;
+        v.frame_active = 224;
+        v.cram[1] = 0x0eee;
+        v.vram[32..64].fill(0x11);
+        let base = v.sat_base();
+        for i in 0..21usize {
+            let link = if i == 20 { 0 } else { i as u16 + 1 };
+            let x = 128 + i.saturating_sub(1) as u16 * 8;
+            let words = [0x0080, link, 0x0001, x];
+            for (k, w) in words.into_iter().enumerate() {
+                v.vram_write(base + i * 8 + k * 2, (w >> 8) as u8);
+                v.vram_write(base + i * 8 + k * 2 + 1, w as u8);
+            }
+        }
+        v.parse_sprites(-1);
+        v.frame.fill(0x808080);
+        v.skip_render = skip;
+        v.draw_line(0);
+        let mut w = StateWriter::new();
+        v.save(&mut w);
+        (w.buf, v.frame[..MAX_W].to_vec(), v)
+    }
+
+    #[test]
+    fn a_skipped_line_keeps_the_sprite_state_and_draws_nothing() {
+        let (drawn, picture, v) = colliding_line(false);
+        assert!(
+            v.sprite_col && v.sprite_ovf,
+            "the line collides and overflows"
+        );
+        assert_ne!(picture[4], 0x808080, "drawn");
+        let (skipped, untouched, _) = colliding_line(true);
+        assert_eq!(
+            skipped, drawn,
+            "the same flags, masking and next-line sprites"
+        );
+        assert!(untouched.iter().all(|&p| p == 0x808080), "nothing drawn");
     }
 }
