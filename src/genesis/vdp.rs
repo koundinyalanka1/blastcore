@@ -1012,49 +1012,61 @@ impl Vdp {
         }
         let sh = self.regs[12] & 8 != 0;
         let blank_left = self.regs[0] & 0x20 != 0;
+        // This line's colours for the 64 CRAM entries and the backdrop, by
+        // intensity (palette block 0 normal, 1 shadow, 2 highlight).
+        let mut colors = [[0u32; 64]; 3];
+        let mut backdrop = [bg; 3];
+        for m in 0..if sh { 3 } else { 1 } {
+            let block = &self.palette[m * 512..m * 512 + 512];
+            for (c, &v) in colors[m].iter_mut().zip(&self.cram) {
+                *c = block[rgb(v & mask)];
+            }
+            backdrop[m] = block[rgb(bgc)];
+        }
+        let frame = &mut self.frame[row..row + w];
+        let tags = &mut self.last_px[..w];
         for x in 0..w {
             let (pa, pb, ps) = (a[x], b[x], s[x]);
-            let opaque = |p: u8| p & 15 != 0;
-            let hi = |p: u8| p & 0x40 != 0;
-            let mut layers = [0u8; 7];
-            let mut n = 0;
-            for (p, want_hi) in [
-                (ps, true),
-                (pa, true),
-                (pb, true),
-                (ps, false),
-                (pa, false),
-                (pb, false),
-            ] {
-                if opaque(p) && hi(p) == want_hi {
-                    layers[n] = p | 0x80;
-                    n += 1;
-                }
-            }
-            let top = if n > 0 { layers[0] } else { 0 };
-            let col_of = |p: u8| -> u16 {
-                if p == 0 {
-                    bgc
-                } else {
-                    self.cram[(p & 0x3f) as usize] & mask
-                }
-            };
             let (px, tag) = if !sh {
-                let t = if top == 0 { 0x40 } else { (top & 0x3f) as u16 };
-                (self.palette[rgb(col_of(top))], t)
+                // Front to back: high-priority sprite, A, B, then low.
+                let lit = |p: u8| p & 15 != 0;
+                let top = if lit(ps) && ps & 0x40 != 0 {
+                    ps
+                } else if lit(pa) && pa & 0x40 != 0 {
+                    pa
+                } else if lit(pb) && pb & 0x40 != 0 {
+                    pb
+                } else if lit(ps) {
+                    ps
+                } else if lit(pa) {
+                    pa
+                } else if lit(pb) {
+                    pb
+                } else {
+                    0
+                };
+                if top == 0 {
+                    (backdrop[0], 0x40)
+                } else {
+                    let idx = (top & 0x3f) as usize;
+                    (colors[0][idx], idx as u16)
+                }
             } else {
                 let c = sh_merge(sh_bg(pb, pa), ps);
                 let mode = [1usize, 0, 2][(c >> 6) as usize];
-                let idx = c & 0x3f;
-                let t = ((mode as u16) << 7) | if idx == 0 { 0x40 } else { idx as u16 };
-                (self.palette[mode * 512 + rgb(col_of(idx))], t)
+                let idx = (c & 0x3f) as usize;
+                if idx == 0 {
+                    (backdrop[mode], (mode as u16) << 7 | 0x40)
+                } else {
+                    (colors[mode][idx], (mode as u16) << 7 | idx as u16)
+                }
             };
             if blank_left && x < 8 {
-                self.last_px[x] = 0x200;
-                self.frame[row + x] = bg;
+                tags[x] = 0x200;
+                frame[x] = bg;
             } else {
-                self.last_px[x] = tag;
-                self.frame[row + x] = px;
+                tags[x] = tag;
+                frame[x] = px;
             }
         }
     }
@@ -1070,24 +1082,32 @@ impl Vdp {
         ([32, 64, 32, 128][w], [6, 7, 0, 8][w], rows)
     }
 
-    fn tile_pixel(&self, entry: u16, tx: u32, ty: u32, im2: bool) -> u8 {
+    /// Row `ty` of the cell a name-table `entry` selects, flipped as it says:
+    /// eight colours, the leftmost in the top nibble. Also returns the pixel
+    /// a transparent colour leaves (`d6` priority) and the attribute bits of
+    /// an opaque one (`d6` priority, `d5-d4` palette).
+    #[inline(always)]
+    fn cell_row(&self, entry: u16, ty: u32, im2: bool) -> (u32, u8, u8) {
         let rows = if im2 { 16 } else { 8 };
         let ty = if entry & 0x1000 != 0 {
             rows - 1 - ty
         } else {
             ty
         };
-        let tx = if entry & 0x800 != 0 { 7 - tx } else { tx };
         let tile = if im2 {
-            (entry & 0x3ff) as u32 * 64
+            (entry & 0x3ff) as usize * 64
         } else {
-            (entry & 0x7ff) as u32 * 32
+            (entry & 0x7ff) as usize * 32
         };
-        let byte = self.vram[((tile + ty * 4 + tx / 2) & 0xffff) as usize];
-        let c = if tx & 1 == 0 { byte >> 4 } else { byte & 15 };
-        let pal = ((entry >> 13) & 3) as u8;
+        // Four aligned bytes: a cell row never crosses the end of VRAM.
+        let a = tile + ty as usize * 4;
+        let bytes: [u8; 4] = self.vram[a..a + 4].try_into().unwrap_or_default();
+        let mut row = u32::from_be_bytes(bytes);
+        if entry & 0x800 != 0 {
+            row = reverse_nibbles(row);
+        }
         let pri = ((entry >> 15) as u8) << 6;
-        pri | if c == 0 { 0 } else { pal << 4 | c }
+        (row, pri, pri | (((entry >> 13) & 3) as u8) << 4)
     }
 
     fn plane(&self, which: usize, screen_line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
@@ -1138,31 +1158,51 @@ impl Vdp {
         } else {
             (0, false)
         };
-        for x in 0..self.width as u32 {
+        // Draw in runs that share a vertical scroll value and a horizontal
+        // offset, one cell row at a time.
+        let width = self.width as u32;
+        let mut x = 0;
+        while x < width {
             let in_partial = if win_bug {
                 x >= win_start && x < win_start + fine
             } else {
                 x < fine
             };
-            let vs = if per_col {
-                if in_partial {
-                    left_vs
-                } else {
-                    let col = ((x.saturating_sub(fine)) >> 4) as usize;
-                    self.vsram[(col * 2 + which).min(39)] as u32
-                }
+            let mut end = if win_bug && x < win_start {
+                win_start
+            } else if in_partial {
+                if win_bug { win_start + fine } else { fine }
             } else {
+                width
+            };
+            let vs = if !per_col {
                 self.vsram[which] as u32
-            };
-            let px = if win_bug && in_partial {
-                x.wrapping_add(16).wrapping_sub(hs) & wmask
+            } else if in_partial {
+                left_vs
             } else {
-                x.wrapping_sub(hs) & wmask
+                // Two-cell columns start `fine` pixels in.
+                let rel = x.saturating_sub(fine);
+                end = end.min(if x < fine {
+                    fine
+                } else {
+                    fine + (rel / 16 + 1) * 16
+                });
+                self.vsram[((rel >> 4) as usize * 2 + which).min(39)] as u32
             };
+            let end = end.min(width);
+            let skew = if win_bug && in_partial { 16 } else { 0 };
             let py = (vline + vs) & hmask;
-            let row = (((py / rows) << shift) & 0x1fc0) as usize;
-            let entry = self.word(base + row + (px / 8) as usize * 2);
-            out[x as usize] = self.tile_pixel(entry, px & 7, py % rows, im2);
+            let ty = py % rows;
+            let names = base + (((py / rows) << shift) & 0x1fc0) as usize;
+            while x < end {
+                let px = x.wrapping_add(skew).wrapping_sub(hs) & wmask;
+                let tx = px & 7;
+                let n = (8 - tx).min(end - x);
+                let (row, pri, attr) =
+                    self.cell_row(self.word(names + (px / 8) as usize * 2), ty, im2);
+                put_cells(&mut out[x as usize..(x + n) as usize], row, tx, pri, attr);
+                x += n;
+            }
         }
     }
 
@@ -1180,12 +1220,23 @@ impl Vdp {
         let base = ((self.regs[3] as usize) & if h40 { 0x3c } else { 0x3e }) << 10;
         let wcells = if h40 { 64 } else { 32 };
         let rows = if im2 { 16 } else { 8 };
-        for x in 0..self.width as u32 {
-            let in_h = if r17 & 0x80 != 0 { x >= hp } else { x < hp };
-            if in_v || in_h {
-                let entry = self.word(base + (((vline / rows) * wcells + x / 8) as usize) * 2);
-                out[x as usize] = self.tile_pixel(entry, x & 7, vline % rows, im2);
-            }
+        let width = self.width as u32;
+        let (from, to) = if in_v {
+            (0, width)
+        } else if r17 & 0x80 != 0 {
+            (hp.min(width), width)
+        } else {
+            (0, hp.min(width))
+        };
+        let names = base + ((vline / rows) * wcells) as usize * 2;
+        let mut x = from;
+        while x < to {
+            let tx = x & 7;
+            let n = (8 - tx).min(to - x);
+            let (row, pri, attr) =
+                self.cell_row(self.word(names + (x / 8) as usize * 2), vline % rows, im2);
+            put_cells(&mut out[x as usize..(x + n) as usize], row, tx, pri, attr);
+            x += n;
         }
     }
 
@@ -1220,25 +1271,28 @@ impl Vdp {
                     ry = ch * rows - 1 - ry;
                 }
                 let cy = ry / rows;
+                let w = self.width as i32;
                 for cx in 0..width / 8 {
                     let tcx = if attr & 0x800 != 0 { cw - 1 - cx } else { cx };
                     let tile = (attr & 0x7ff).wrapping_add((tcx * ch + cy) as u16) & 0x7ff;
-                    for px in 0..8u32 {
-                        let x = sx + (cx * 8 + px) as i32;
-                        if x < 0 || x >= self.width as i32 {
+                    // The flips already chose the cell and the row.
+                    let ent = (attr & 0xe000) | tile;
+                    let (mut row, _, bits) = self.cell_row(ent & !0x1800, ry % rows, im2);
+                    if attr & 0x800 != 0 {
+                        row = reverse_nibbles(row);
+                    }
+                    let x0 = sx + (cx * 8) as i32;
+                    for px in 0..8 {
+                        let x = x0 + px;
+                        let c = (row >> (28 - 4 * px)) as u8 & 15;
+                        if c == 0 || x < 0 || x >= w {
                             continue;
                         }
-                        let tx = if attr & 0x800 != 0 { 7 - px } else { px };
-                        let ent = (attr & 0xe000) | tile;
-                        // Flip already applied to the cell order and row; pass unflipped coords.
-                        let p = self.tile_pixel(ent & !0x1800, tx, ry % rows, im2);
-                        if p & 15 != 0 {
-                            let slot = &mut out[x as usize];
-                            if *slot & 15 == 0 {
-                                *slot = p;
-                            } else {
-                                self.sprite_col = true;
-                            }
+                        let slot = &mut out[x as usize];
+                        if *slot & 15 == 0 {
+                            *slot = bits | c;
+                        } else {
+                            self.sprite_col = true;
                         }
                     }
                 }
@@ -1283,19 +1337,21 @@ impl Vdp {
                 ry = ch * rows - 1 - ry;
             }
             let cy = ry / rows;
+            let w = self.width as i32;
             for cx in 0..cw {
                 let tcx = if attr & 0x800 != 0 { cw - 1 - cx } else { cx };
                 let tile = (attr & 0x7ff).wrapping_add((tcx * ch + cy) as u16) & 0x7ff;
-                for px in 0..8u32 {
-                    let x = sx + (cx * 8 + px) as i32;
-                    if x < 0 || x >= self.width as i32 || out[x as usize] & 15 != 0 {
-                        continue;
-                    }
-                    let tx = if attr & 0x800 != 0 { 7 - px } else { px };
-                    let ent = (attr & 0xe000) | tile;
-                    let p = self.tile_pixel(ent & !0x1800, tx, ry % rows, im2);
-                    if p & 15 != 0 {
-                        out[x as usize] = p;
+                let ent = (attr & 0xe000) | tile;
+                let (mut row, _, bits) = self.cell_row(ent & !0x1800, ry % rows, im2);
+                if attr & 0x800 != 0 {
+                    row = reverse_nibbles(row);
+                }
+                let x0 = sx + (cx * 8) as i32;
+                for px in 0..8 {
+                    let x = x0 + px;
+                    let c = (row >> (28 - 4 * px)) as u8 & 15;
+                    if c != 0 && x >= 0 && x < w && out[x as usize] & 15 == 0 {
+                        out[x as usize] = bits | c;
                     }
                 }
             }
@@ -1441,6 +1497,23 @@ impl Vdp {
         } else {
             self.frame_active as usize
         };
+    }
+}
+
+/// The eight 4-bit pixels of a cell row in reverse order (horizontal flip).
+#[inline(always)]
+fn reverse_nibbles(row: u32) -> u32 {
+    let r = row.swap_bytes();
+    (r & 0x0f0f_0f0f) << 4 | (r >> 4) & 0x0f0f_0f0f
+}
+
+/// Plane pixels `from..` of a cell `row` (from [`Vdp::cell_row`]): a
+/// transparent colour keeps only the priority bit.
+#[inline(always)]
+fn put_cells(out: &mut [u8], row: u32, from: u32, pri: u8, attr: u8) {
+    for (i, o) in out.iter_mut().enumerate() {
+        let c = (row >> (28 - 4 * (from + i as u32))) as u8 & 15;
+        *o = if c == 0 { pri } else { attr | c };
     }
 }
 

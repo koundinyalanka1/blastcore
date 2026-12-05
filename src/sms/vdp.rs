@@ -382,27 +382,29 @@ impl Vdp {
 
     /// Re-translate the cached palette indices of line `y` into RGB (GPGX `remap_line`).
     pub fn remap_line(&mut self, y: usize) {
-        let mut line = [0u32; 256];
-        if self.mode4() {
-            let backdrop = self.color(16 + (self.regs[7] as usize & 15));
-            for (o, &px) in line.iter_mut().zip(self.last_idx.iter()) {
-                *o = if px == 0x40 {
-                    backdrop
-                } else {
-                    self.color(px as usize)
-                };
-            }
+        // Index 0x40 is the backdrop; Mode 4 indexes the 32 CRAM entries,
+        // the TMS9918 modes the 16 fixed colours (colour 0 shows the backdrop).
+        let (pal, mask, transparent0) = if self.mode4() {
+            let pal: [u32; 32] = std::array::from_fn(|i| self.color(i));
+            let mut lut = [pal[16 + (self.regs[7] as usize & 15)]; 33];
+            lut[..32].copy_from_slice(&pal);
+            (lut, 31, false)
         } else {
-            let backdrop = self.tms(self.regs[7]);
-            for (o, &px) in line.iter_mut().zip(self.last_idx.iter()) {
-                *o = if px == 0x40 || (px & 15) == 0 {
-                    backdrop
-                } else {
-                    self.tms(px & 15)
-                };
+            let mut lut = [self.tms(self.regs[7]); 33];
+            for (i, c) in lut.iter_mut().enumerate().take(16).skip(1) {
+                *c = self.tms(i as u8);
             }
+            (lut, 15, true)
+        };
+        let backdrop = pal[32];
+        let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
+        for (o, &px) in line.iter_mut().zip(self.last_idx.iter()) {
+            *o = if px == 0x40 || (transparent0 && px & 15 == 0) {
+                backdrop
+            } else {
+                pal[px as usize & mask]
+            };
         }
-        self.frame[y * MAX_W..y * MAX_W + 256].copy_from_slice(&line);
     }
 
     fn mode4_line(&mut self, y: usize) {
@@ -467,16 +469,21 @@ impl Vdp {
             let pal_bit = ((entry >> 7) & 0x10) as u8;
             let hi_prio = entry & 0x1000 != 0;
             let x0 = shift + column * 8;
+            // Bitplanes 0-1 come from `t01`, 2-3 from `t23`.
+            let (a01, a23) = (t01 * 32 + py * 4, t23 * 32 + py * 4);
+            let planes = [
+                self.vram[a01],
+                self.vram[a01 + 1],
+                self.vram[a23 + 2],
+                self.vram[a23 + 3],
+            ];
             for px in 0..8usize {
                 let x = x0 + px;
                 if x >= 256 {
                     break;
                 }
                 let bit = if entry & 0x200 != 0 { px } else { 7 - px };
-                let c = (0..4).fold(0, |c, p| {
-                    let a = if p < 2 { t01 } else { t23 } * 32 + py * 4 + p;
-                    c | ((self.vram[a] >> bit) & 1) << p
-                });
+                let c = planes_pixel(planes, bit);
                 idx[x] = c | pal_bit;
                 prio[x] = hi_prio && c != 0;
             }
@@ -485,18 +492,16 @@ impl Vdp {
         let mut drawn = [false; 256];
         let slot = y & 1;
         let hardware = self.obj_count[slot] as usize;
-        let list: Vec<[u8; 4]> = self.obj[slot][..hardware]
-            .iter()
-            .chain(&self.extra[slot])
-            .copied()
-            .collect();
+        let objs = self.obj[slot];
+        // Lent out for the loop, which only reads it.
+        let extra = std::mem::take(&mut self.extra[slot]);
         // 315-5124: register 6 bits 0-1 mask sprite pattern bits 6-7.
         let sg_mask = if self.sms1 {
             0x3f | (r[6] as usize & 3) << 6
         } else {
             0xff
         };
-        for (k, &[row, x, n, _]) in list.iter().enumerate() {
+        for (k, &[row, x, n, _]) in objs[..hardware].iter().chain(&extra).enumerate() {
             let x = x as i32 - if r[0] & 8 != 0 { 8 } else { 0 };
             let n = (n as usize & sg_mask) | ((r[6] as usize & 4) << 6);
             let zoom = if self.sms1 && k + 4 >= hardware {
@@ -506,15 +511,13 @@ impl Vdp {
             };
             let row = row as usize;
             let a = (n + (row >> 3)) * 32 + (row & 7) * 4;
+            let planes: [u8; 4] = std::array::from_fn(|p| self.vram[(a + p) & 0x3fff]);
             for px in 0..8 * zoom {
                 let sx = x + px as i32;
                 if !(0..256).contains(&sx) {
                     continue;
                 }
-                let bit = 7 - px / zoom;
-                let c = (0..4).fold(0, |c, p| {
-                    c | ((self.vram[(a + p) & 0x3fff] >> bit) & 1) << p
-                });
+                let c = planes_pixel(planes, 7 - px / zoom);
                 let sx = sx as usize;
                 if c == 0 {
                     continue;
@@ -533,6 +536,7 @@ impl Vdp {
                 }
             }
         }
+        self.extra[slot] = extra;
         if r[0] & 0x20 != 0 {
             idx[..8].fill(0x40);
         }
@@ -853,6 +857,15 @@ impl Vdp {
         self.extra[0].clear();
         self.extra[1].clear();
     }
+}
+
+/// Colour of the pixel at bit `bit` of a Mode 4 row's four bitplanes.
+#[inline(always)]
+fn planes_pixel(planes: [u8; 4], bit: usize) -> u8 {
+    (planes[0] >> bit & 1)
+        | (planes[1] >> bit & 1) << 1
+        | (planes[2] >> bit & 1) << 2
+        | (planes[3] >> bit & 1) << 3
 }
 
 #[cfg(test)]

@@ -145,7 +145,7 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C: X24C01, X24C02, 24C02, 24C04, 24C08, 24C16, 24C65 across EA, Sega, Acclaim 16M/32M and Codemasters mappers + header fallback), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Core I2C EEPROM, J-Cart and cartridge SRAM DB implemented and verified on authored tests and 25 commercial ROMs (Mega Drive state v17); on-device RetroPal persistence qualification is in M14o |
 | M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | Open |
 | M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Open |
-| M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Stop copying the cartridge ROM on every state load (`Genesis::load_state` clones the cartridge and `Sms::load_state` the whole machine, up to 10 MiB), which rewind does every frame. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; interlace output height; overclock stays deterministic. | Open; render skip and state-load cost first, for low-end Android |
+| M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Load states without copying the cartridge ROM, since rewind loads one every few frames. Cut the frame time for low-end Android and 32-bit ARM TVs without changing any output. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; speed-ups identical in every output bit (`scripts/check-exact.sh`); interlace output height; overclock stays deterministic. | State loads copy no ROM (Mega Drive save 6–11 µs, load 14–21 µs). Mega Drive frame time halved with identical output (2026-12-05). Open: render skip, double field, overclock |
 | M14l · Sega CD extras | CHD images; `m3u` playlists and the disk control interface; `system_bram` (per BIOS or per game), `cart_bram` and `cart_size` (backup RAM cartridge); `cdda_volume`, `pcm_volume`; `add_on` (MegaSD/MSU-MD CD audio for cartridge games); the M10 gaps real discs need (mode-2 sectors, subcode, 1M dot and cell views). CHD needs a dependency decision first: the crate has none, so either an in-tree reader or a reviewed pure-Rust crate under a compatible licence. | Synthetic discs and playlists; backup RAM file names and contents as GPGX; MSU-MD with an authored test. | Open |
 | M14m · 44.1 kHz output | Resample the mix to 44.1 kHz in the libretro core. | Needed only if T5 shows Android or iOS mishandling the native rates (53,267 Hz Mega Drive, 44,744 Hz Master System). | Contingent on T5 |
 | M14n · RetroPal branch | The RetroPal change list in docs/RETROPAL.md. Also confirm that RetroPal keeps cheats identical on both netplay devices (or disables them there) and blocks them in RetroAchievements hardcore. | RetroPal's T4 suites pass on the branch. | Integrated on `blastcore-integration` at `1313a97`. T4 passed. Netplay and hardcore qualification remain open. |
@@ -247,7 +247,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
-| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14k render skip / state-load cost, M14i/j/l parity work and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
+| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14k render skip, M14i/j/l parity work and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
 **Handoff (2026-12-04):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
@@ -333,9 +333,10 @@ state tag `hb_s5`):
 
 Work one accepted slice at a time, keep `BASE=hb_s5` (homebrew) and `BASE=tset2`
 (commercial) for regression checks, and record each slice in the log below. Note
-that the working tree currently holds all uncommitted Phase 1–5 audit and
-`tset1` triage (Slices 1–5 + M14h) edits on top of `317345d` — commit/push when
-ready before updating RetroPal's pin.
+that the Phase 1–5 audit and the `tset1` triage (Slices 1–5 + M14h) are
+committed as `d261e77` on `main`. For changes that must not alter the output
+(speed-ups, refactors), `bash scripts/check-exact.sh` compares every frame
+bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
 
 1. **Remaining video-only outliers (only 9 ROMs across all 3,154!):**
    - Mega Drive (4 ROMs, `r=0`): `Universal Driver Demo V4.0` (`v=1@44`), `Cool Spot (Beta)` (`v=2@438`), `Mick & Mack as the Global Gladiators (E)` (`v=1@8836`), `Ranger-X (U)` (`v=1@9604`).
@@ -353,7 +354,7 @@ ready before updating RetroPal's pin.
    - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP (`Virtua Racing`, `v@41 r@34`), Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** skip VDP rendering on frameskipped frames (preserving overflow/collision flags) and avoid cloning full cartridge ROM on `load_state` (for low-end Android rewind).
+   - **M14k:** skip VDP rendering on frameskipped frames (preserving overflow/collision flags). State loads already copy no ROM, and the 2026-12-05 slice halved the Mega Drive frame time; the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see that log entry for the profile).
    - **M14j / M14l:** light-gun touchscreen/crosshair/offsets; Sega CD CHD/`m3u`/BRAM/MSU-MD.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -368,6 +369,50 @@ ready before updating RetroPal's pin.
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-05 · Mega Drive frame time halved with identical output (M14k)
+
+Scope: RetroPal runs on low-end Android phones and 32-bit ARM TV boxes and
+saves a rewind state every 5 frames, so the cost of a frame decides which
+devices play at full speed. At `d261e77` a Mega Drive frame cost 4–5 times
+GPGX's and a Master System frame 5 times. This slice lowers that cost without
+changing a single output bit. Host: macOS on Apple silicon, Rust 1.100.1. No C
+ABI, build, export, core option or save-state format changed.
+
+Changes:
+- Mega Drive VDP (`src/genesis/vdp.rs`): the planes, the window and the
+  sprites fetch each cell row once as one 32-bit word (horizontal flip by
+  nibble reversal) instead of decoding every pixel; the planes render in runs
+  of constant vertical scroll; the compositor looks up the line's normal,
+  shadow and highlight colours once per line.
+- libretro (`src/libretro.rs`): XRGB8888 output without the NTSC or LCD
+  filter hands the machine's frame buffer to the frontend instead of copying
+  it (the lifecycle guard keeps the machine unchanged during the callback);
+  the conversions reuse one buffer.
+- Mega Drive bus (`src/genesis/{cart,mod}.rs`): 16-bit cartridge reads take one
+  access for ROM, banked ROM and SRAM; board areas (EEPROM, J-Cart) keep the
+  byte path. The interrupt acknowledge works out its E-clock phase only when
+  an interrupt is taken.
+- YM2612 (`src/chips/ym2612.rs`): operator output reads the shared tables
+  without copying them, and the SSG-EG update borrows the operator.
+- Master System family (`src/sms/{mod,vdp}.rs`): bank offsets are computed on
+  bank-register writes instead of a modulo per ROM read; Mode 4 tiles and
+  sprites fetch their four bitplanes once; the line's palette remap uses a
+  33-entry table.
+- New optional tools: `scripts/check-exact.sh` with `tests/core_hash.c` (exact
+  per-frame comparison with another revision) and `tests/core_bench.c` (frame,
+  state save and state load time), documented in
+  [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh).
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `bash scripts/check-exact.sh <list> 3000` on 398 ROMs sampled from the local test set (253 Mega Drive, 61 Master System, 59 Game Gear, 25 SG-1000) | **398 of 398 identical** to `d261e77` on every frame: picture bytes, audio samples, `SAVE_RAM`, `SYSTEM_RAM` and `VIDEO_RAM`, under `core_diff`'s controller script. |
+| `REWIND=900,2700 bash scripts/check-exact.sh <40 Master System and Game Gear ROMs> 3000`; `STATE_EVERY=5 bash scripts/check-exact.sh <20 ROMs> 3000` | 40 of 40 and 20 of 20 identical: rewinding and a save-and-load every 5 frames (RetroPal's rewind interval) reproduce the base build exactly. |
+| `BASE=317345d bash scripts/check-exact.sh <20 ROMs> 600` | The tool reports differences: 20 of 20 differ from the older commit (`Burning Force` `video@455`, the Slice 4 fix). |
+| `tests/core_bench.c`, 3,000 timed frames after 3,000 frames of play, idle machine | Milliseconds per frame with video, `d261e77` → now (GPGX `51348f6`): `Sonic the Hedgehog 2 (JUE)` 1.135 → **0.601** (0.257); `Phantasy Star IV` 1.009 → **0.522** (0.212); `Gunstar Heroes (U)` 1.000 → **0.566** (0.269); `Ranger-X (U)` 1.135 → **0.628** (0.325); `Sonic the Hedgehog 3 (U)` 1.230 → **0.674** (0.309); `Streets of Rage 2 (U)` 1.156 → **0.634** (0.291); `Vectorman (U)` 1.045 → **0.546** (0.247); Master System `Sonic the Hedgehog (USA)` 0.341 → **0.306** (0.063); Game Gear `Sonic The Hedgehog (U) (V1.0)` 0.370 → **0.340** (0.068). Mega Drive states: save 6–11 µs, load 14–21 µs (208,276 B); Master System and Game Gear: 3 µs and 7 µs (58,454 B). Neither `load_state` copies the cartridge ROM, so the M14k state-load item is done. |
+| Profile (`sample`, Sonic 2, after the change) | VDP 28 %, 68000 and its bus 28 %, YM2612 15 %, scheduler and mixing 15 %, Z80 10 %. The Mega Drive is still about 2.2 times GPGX per frame and the Master System family about 5 times; "no video" costs the same as a full frame because skipped frames are still rendered (the M14k render skip). Timings are from one Apple silicon host; phones and TV boxes are slower in proportion and are measured in T6. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), default and all-feature tests, release build, CLI signatures, 17 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, the test-set sweep | **not run**: no build, export or option change, and the output is bit-identical to `d261e77`, so the `tset2` results stand. |
 
 ### 2026-12-05 · Commercial re-comparison sweep (`tset2` vs `tset1`)
 

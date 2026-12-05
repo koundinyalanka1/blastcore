@@ -98,6 +98,9 @@ pub struct Hw {
     /// 93C46 EEPROM board; its words are the first 128 bytes of `sram`.
     eeprom: Option<Eeprom>,
     banks: [u8; 3],
+    /// ROM offset of the page each 16 KiB slot banks in, from `banks` and
+    /// `ram_ctrl` (derived; recomputed by `rebank`).
+    bank_base: [usize; 3],
     ram_ctrl: u8,
     io_ctrl: u8,
     /// Master System memory control (port $3E): bit 6 disables the
@@ -169,13 +172,21 @@ impl Device {
 }
 
 impl Hw {
-    fn bank(&self, bank: u8, off: u16) -> u8 {
+    /// The byte at `off` in the page slot `slot` banks in.
+    fn bank(&self, slot: usize, off: u16) -> u8 {
+        self.rom[self.bank_base[slot] + (off as usize & 0x3fff)]
+    }
+
+    /// Recompute `bank_base` after a change to `banks` or `ram_ctrl`.
+    fn rebank(&mut self) {
         let pages = (self.rom.len() / 0x4000).max(1);
-        let mut page = bank as usize % pages;
-        if self.mapper == Mapper::Sega && self.ram_ctrl & 3 != 0 {
-            page = (page + ((4 - (self.ram_ctrl as usize & 3)) << 3)) % pages;
+        for (base, &bank) in self.bank_base.iter_mut().zip(&self.banks) {
+            let mut page = bank as usize % pages;
+            if self.mapper == Mapper::Sega && self.ram_ctrl & 3 != 0 {
+                page = (page + ((4 - (self.ram_ctrl as usize & 3)) << 3)) % pages;
+            }
+            *base = page * 0x4000;
         }
-        self.rom[page * 0x4000 + (off as usize & 0x3fff)]
     }
 
     /// Index in `ram` of an SG-1000 cartridge RAM address (GPGX `sms_cart.c`).
@@ -432,7 +443,7 @@ impl Hw {
             (Mapper::Codemasters, 0xa000..0xc000) if self.banks[1] & 0x80 != 0 => {
                 return self.sram[addr as usize & 0x3fff];
             }
-            _ => self.bank(self.banks[addr as usize >> 14], addr),
+            _ => self.bank(addr as usize >> 14, addr),
         };
         if self.rom_patches.is_empty() {
             return rom;
@@ -469,6 +480,7 @@ impl Hw {
                         (0xfffc, None) => self.ram_ctrl = v,
                         _ => self.banks[(addr - 0xfffd) as usize] = v,
                     }
+                    self.rebank();
                 }
             }
             (Mapper::Sega, 0x8000..) if self.ram_ctrl & 8 != 0 => {
@@ -478,7 +490,10 @@ impl Hw {
             (Mapper::Codemasters, 0xa000..0xc000) if self.banks[1] & 0x80 != 0 => {
                 self.sram[addr as usize & 0x3fff] = v;
             }
-            (Mapper::Codemasters, 0x0000 | 0x4000 | 0x8000) => self.banks[addr as usize >> 14] = v,
+            (Mapper::Codemasters, 0x0000 | 0x4000 | 0x8000) => {
+                self.banks[addr as usize >> 14] = v;
+                self.rebank();
+            }
             _ => {}
         }
     }
@@ -911,6 +926,7 @@ impl Sms {
                 board,
                 eeprom: (board == Board::Eeprom).then(Eeprom::default),
                 banks: initial_banks,
+                bank_base: [0; 3],
                 ram_ctrl: 0,
                 io_ctrl: 0xff,
                 mem_ctrl: 0xa8,
@@ -986,6 +1002,7 @@ impl Sms {
             [0, 1, 2]
         };
         h.ram_ctrl = 0;
+        h.rebank();
         h.io_ctrl = 0xff;
         h.mem_ctrl = 0xa8;
         h.gg_io = GG_IO_RESET;
@@ -1388,6 +1405,7 @@ impl Sms {
         self.hw.ram.copy_from_slice(&next.hw.ram);
         self.hw.sram.copy_from_slice(&next.hw.sram);
         next.hw.rom = std::mem::take(&mut self.hw.rom);
+        next.hw.rebank();
         next.hw.ram = std::mem::take(&mut self.hw.ram);
         next.hw.sram = std::mem::take(&mut self.hw.sram);
         next.audio = std::mem::take(&mut self.audio);

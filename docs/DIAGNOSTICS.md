@@ -265,6 +265,42 @@ The script drops our entry just before an interrupt vector (`$0038`/`$0066`),
 because GPGX logs the PC after accepting the interrupt. It prints the
 surrounding instructions from both traces.
 
+## Exact comparison between builds (`scripts/check-exact.sh`)
+
+A change that should not alter the emulation, such as a speed-up or a
+refactor, is checked against the previous revision rather than against GPGX:
+
+```sh
+bash scripts/check-exact.sh ~/Downloads/retropal_test_roms/md 3000
+BASE=d261e77 REWIND=900,2700 bash scripts/check-exact.sh roms.txt 3000
+```
+
+The script builds this tree's release core and, once per revision, `BASE`
+(default `HEAD`) from a clean `git archive` export under `target/exact/`. Each
+ROM runs in both builds through `tests/core_hash.c`, which prints for every
+frame the hashes of the exact picture bytes, the audio samples, and the
+exposed memory (`SAVE_RAM`, `SYSTEM_RAM`, `VIDEO_RAM`) under `core_diff`'s
+controller script. The base build's hashes are cached, so a rerun only runs
+the new build. Any ROM whose files differ is listed with the first differing
+frame of each kind; the exit status is 1 if any differs.
+
+The first argument is a folder (searched like the sweeps), a `.txt` or `.list`
+file with one ROM path per line, or one ROM. `STATE_EVERY=n` saves and reloads
+a state every n frames in both builds, and `REWIND=a,b` saves after frame `a`
+and loads it back after frame `b`, which also checks that save states
+round-trip exactly. `CONTROLS`, `SEED` and `OPTS="key=value;..."` (core
+options) pass through.
+
+Speed is measured with `tests/core_bench.c`, which plays into the game and
+then reports the mean time of `retro_run` with video on and with video off
+(`GET_AUDIO_VIDEO_ENABLE`, as frameskip asks), and of a state save and load:
+
+```sh
+cc -std=gnu11 -O2 -o target/exact/core_bench tests/core_bench.c -ldl
+target/exact/core_bench target/exact/new.dylib rom.bin 3000
+target/exact/core_bench "$GPGX_CORE" rom.bin 3000
+```
+
 ## Typical workflow
 
 1. Sweep, then pick the ROM whose first differing frame is earliest, in RAM

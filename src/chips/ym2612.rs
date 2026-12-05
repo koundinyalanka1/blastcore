@@ -568,7 +568,7 @@ impl Ym2612 {
     fn update_ssg_eg(&mut self) {
         for c in 0..6 {
             for s in 0..4 {
-                let o = self.ch[c].ops[s];
+                let o = &self.ch[c].ops[s];
                 if o.ssg & 8 == 0 || o.att < 0x200 || !o.eg.active() {
                     continue;
                 }
@@ -672,7 +672,11 @@ impl Ym2612 {
     }
 
     pub(super) fn op_out(phase: u32, att: u32) -> i32 {
-        let t = tables();
+        Self::op_out_with(tables(), phase, att)
+    }
+
+    #[inline(always)]
+    fn op_out_with(t: &Tables, phase: u32, att: u32) -> i32 {
         let p = phase & 0x3ff;
         let mut q = (p & 0xff) as usize;
         if p & 0x100 != 0 {
@@ -782,7 +786,7 @@ impl Ym2612 {
                 return 0;
             }
             let phase_out = (o.phase >> 10).wrapping_add(phase_mod as u32);
-            let v = Self::op_out(phase_out, att);
+            let v = Self::op_out_with(t, phase_out, att);
             if carrier { v & CARRIER_MASK } else { v }
         };
 

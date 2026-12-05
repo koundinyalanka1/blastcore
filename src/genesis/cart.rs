@@ -895,6 +895,48 @@ impl Cart {
         }
     }
 
+    /// Whether the board decodes `a` itself (EEPROM or J-Cart registers), so
+    /// that [`Cart::read8_bus`] does not simply read ROM or SRAM there.
+    fn board_area(&self, a: u32) -> bool {
+        match self.board {
+            Board::Standard => false,
+            Board::Ea | Board::Sega | Board::Acclaim16M => (0x20_0000..=0x3f_ffff).contains(&a),
+            Board::Acclaim32M => self.acclaim_eeprom_mapped && (0x20_0000..=0x2f_ffff).contains(&a),
+            Board::Codemasters { .. } => (0x38_0000..=0x3f_ffff).contains(&a),
+        }
+    }
+
+    /// 16-bit read at even `a` in `$000000-$3FFFFF`: the same word as two
+    /// [`Cart::read8_bus`] calls, or `None` where the caller must make them
+    /// (an EEPROM register's open-bus byte).
+    #[inline]
+    pub fn read16(&self, a: u32, jcart_pads: [u16; 2]) -> Option<u16> {
+        if self.board_area(a) {
+            return self.read16_bus(a, jcart_pads);
+        }
+        // SRAM is decoded by 64 KiB bank and the ROM mask is 2^n - 1, so an
+        // even address and the next one resolve alike.
+        if self.sram_hit(a) {
+            let m = self.sram.len() - 1;
+            let i = (a - (self.sram_start & 0xff_0000)) as usize;
+            return Some(u16::from_be_bytes([
+                self.sram[i & m],
+                self.sram[(i + 1) & m],
+            ]));
+        }
+        let off = if self.banked {
+            (self.banks[(a >> 19) as usize & 7] as usize) << 19 | (a as usize & 0x7_ffff)
+        } else {
+            a as usize
+        };
+        let idx = off & self.rom_mask;
+        // The ROM has an even length.
+        Some(match self.rom.get(idx..idx + 2) {
+            Some(w) => u16::from_be_bytes([w[0], w[1]]),
+            None => 0xffff,
+        })
+    }
+
     pub fn read8(&self, a: u32) -> u8 {
         self.read8_bus(a, [0, 0]).unwrap_or(0xff)
     }

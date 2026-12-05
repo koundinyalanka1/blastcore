@@ -89,6 +89,8 @@ struct Session {
     settings: Settings,
     /// Previous output frame (packed rows), for the LCD ghosting filter.
     lcd: Vec<u32>,
+    /// Output pixels when the frame needs converting or filtering.
+    video: Vec<u8>,
     /// Frames skipped in a row by frameskip.
     skipped: u16,
     /// Minimum audio latency to report from the next `retro_run`.
@@ -745,6 +747,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 retired_mem: Vec::new(),
                 settings,
                 lcd: Vec::new(),
+                video: Vec::new(),
                 skipped: 0,
                 latency: Some(latency),
                 geometry: (0, 0, 0.0),
@@ -794,27 +797,40 @@ pub extern "C" fn retro_reset() {
     });
 }
 
-/// Pack `h` rows of `w` pixels, `stride` apart, into the negotiated format.
-fn convert(frame: &[u32], stride: usize, w: usize, h: usize, format: c_int) -> (Vec<u8>, usize) {
+/// Pack `h` rows of `w` pixels, `stride` apart, into `out` in the negotiated
+/// format and return the pitch. `out` is reused from frame to frame.
+fn convert(
+    frame: &[u32],
+    stride: usize,
+    w: usize,
+    h: usize,
+    format: c_int,
+    out: &mut Vec<u8>,
+) -> usize {
     let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
-    let mut out = Vec::with_capacity(w * h * bpp);
+    out.clear();
+    out.reserve(w * h * bpp);
     for row in frame.chunks(stride).take(h) {
-        for &p in &row[..w] {
-            let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
-            match format {
-                FORMAT_XRGB8888 => out.extend_from_slice(&p.to_ne_bytes()),
-                FORMAT_RGB565 => {
-                    let v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
-                    out.extend_from_slice(&(v as u16).to_ne_bytes());
+        let row = &row[..w];
+        match format {
+            FORMAT_XRGB8888 => out.extend(row.iter().flat_map(|p| p.to_ne_bytes())),
+            FORMAT_RGB565 => out.extend(row.iter().flat_map(|&p| {
+                {
+                    let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+                    ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) as u16
                 }
-                _ => {
-                    let v = (r >> 3) << 10 | (g >> 3) << 5 | b >> 3;
-                    out.extend_from_slice(&(v as u16).to_ne_bytes());
+                .to_ne_bytes()
+            })),
+            _ => out.extend(row.iter().flat_map(|&p| {
+                {
+                    let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+                    ((r >> 3) << 10 | (g >> 3) << 5 | b >> 3) as u16
                 }
-            }
+                .to_ne_bytes()
+            })),
         }
     }
-    (out, w * bpp)
+    w * bpp
 }
 
 #[unsafe(no_mangle)]
@@ -1119,7 +1135,15 @@ pub extern "C" fn retro_run() {
                     s.geometry = (output_w, h, ratio);
                     let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
                     let (video, pitch) = if skip {
-                        (Vec::new(), output_w * bpp)
+                        (ptr::null(), output_w * bpp)
+                    } else if format == FORMAT_XRGB8888
+                        && !s.settings.lcd
+                        && s.settings.ntsc == ntsc::Ntsc::Disabled
+                    {
+                        // The frame buffer already holds XRGB8888 pixels: pass it
+                        // as it is. `lifecycle` keeps the machine unchanged until
+                        // the callback returns.
+                        (frame.as_ptr().cast(), MAX_W * 4)
                     } else {
                         let ghosted;
                         let (source, stride) = if s.settings.lcd {
@@ -1128,12 +1152,13 @@ pub extern "C" fn retro_run() {
                         } else {
                             (frame, MAX_W)
                         };
-                        if s.settings.ntsc == ntsc::Ntsc::Disabled {
-                            convert(source, stride, w, h, format)
+                        let pitch = if s.settings.ntsc == ntsc::Ntsc::Disabled {
+                            convert(source, stride, w, h, format, &mut s.video)
                         } else {
                             let filtered = s.settings.ntsc.render(source, stride, w, h, output_w);
-                            convert(&filtered, output_w, output_w, h, format)
-                        }
+                            convert(&filtered, output_w, output_w, h, format, &mut s.video)
+                        };
+                        (s.video.as_ptr().cast(), pitch)
                     };
                     (video, pitch, output_w, h, audio, resized)
                 })
@@ -1146,14 +1171,13 @@ pub extern "C" fn retro_run() {
                 environment(callbacks.environment, SET_GEOMETRY, &mut info.geometry);
             }
             if let Some(video) = callbacks.video {
-                // A skipped frame passes no pixels: the frontend shows the last one.
-                let pixels = if skip {
-                    ptr::null()
-                } else {
-                    frame.as_ptr().cast()
-                };
-                // SAFETY: packed pixels in the negotiated format, callback-scoped.
-                unsafe { video(pixels, w as c_uint, h as c_uint, pitch) };
+                // A skipped frame passes no pixels (null): the frontend shows
+                // the last one.
+                // SAFETY: `h` rows of `w` pixels, `pitch` bytes apart, in the
+                // negotiated format, in the session's machine or output buffer;
+                // `lifecycle` rejects every call that could change them until
+                // this callback returns.
+                unsafe { video(frame, w as c_uint, h as c_uint, pitch) };
             }
             if let Some(batch) = callbacks.audio_batch {
                 let mut done = 0;

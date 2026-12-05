@@ -165,8 +165,9 @@ pub struct Hw {
     z80_dma_wait: bool,
     /// Frame-relative master clock at which the YM2612 BUSY flag clears.
     ym_busy: u32,
-    /// Frame master clock that sets the interrupt acknowledge wait states.
-    irq_mclk: u32,
+    /// Frame master clock that sets the interrupt acknowledge wait states
+    /// (its E-clock phase is only worked out when an interrupt is taken).
+    irq_mclk: i64,
     /// The 68000 opcode executing, for instruction-timed status reads.
     op: u16,
     /// Interrupt level the 68000 keeps seeing for one more instruction after
@@ -560,7 +561,7 @@ impl M68kBus for MainBus<'_> {
         }
         match a {
             0..=0x3f_ffff if hw.scd.is_none() => {
-                if let Some(w) = hw.cart.read16_bus(a, hw.io.jcart_pads) {
+                if let Some(w) = hw.cart.read16(a, hw.io.jcart_pads) {
                     w
                 } else {
                     (self.read8(a) as u16) << 8 | self.read8(a + 1) as u16
@@ -686,7 +687,8 @@ impl M68kBus for MainBus<'_> {
     fn irq_ack(&mut self, level: u8) -> Option<u8> {
         // GPGX: 44 cycles plus 6-15 wait cycles set by E-clock alignment.
         const WAIT: [u32; 10] = [6, 15, 14, 13, 12, 11, 10, 9, 8, 7];
-        self.hw.stall += WAIT[(self.hw.irq_mclk / 7 % 10) as usize] * 7;
+        let e_phase = self.hw.irq_mclk.div_euclid(7).rem_euclid(10);
+        self.hw.stall += WAIT[e_phase as usize] * 7;
         self.hw.vdp.ack(level);
         self.hw.irq_stale = None;
         None
@@ -975,10 +977,7 @@ impl Genesis {
                 start
             };
             // Avoid u32 wrap across frame_line == 0 when `prev_start` came from the previous line.
-            let e_phase = (self.frame_line as i64 * LINE_MCLK as i64 + at as i32 as i64)
-                .div_euclid(7)
-                .rem_euclid(10) as u32;
-            self.hw.irq_mclk = e_phase * 7;
+            self.hw.irq_mclk = self.frame_line as i64 * LINE_MCLK as i64 + at as i32 as i64;
             (self.prev_start, self.prev_ipl) = if fetch { (start, ipl) } else { (0, 0xff) };
             if held.is_some() && fetch {
                 // GPGX takes the delayed interrupt with the E-clock phase of
