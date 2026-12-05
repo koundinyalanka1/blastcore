@@ -124,6 +124,7 @@ fn tms9918_graphics_mode_1_and_sprites() {
     v.vram[0x3b00..0x3b05].copy_from_slice(&[15, 40, 0, 15, 0xd0]);
     v.vram[0x1800] = 0x80;
     v.render_line(0);
+    v.parse_sprites(15);
     v.render_line(16);
     assert_eq!(v.frame[0], 0xd4524d);
     assert_eq!(v.frame[4], 0x21b03b);
@@ -382,10 +383,10 @@ fn fm_port_decode_and_psg_mute_follow_the_board() {
                 m.hw.input(0xf2),
                 if japan { value } else { 0xf8 | value & 1 }
             );
-            // The first samples may still hold ticks from before the change.
-            m.clock_audio(160);
+            // Let the band-limited PSG impulse settle past the change.
+            m.clock_audio(SAMPLE_CYCLES * 40);
             m.audio.clear();
-            m.clock_audio(160);
+            m.clock_audio(SAMPLE_CYCLES * 4);
             assert_eq!(
                 m.audio.iter().all(|s| *s == 0),
                 japan && matches!(value, 1 | 2)
@@ -410,11 +411,9 @@ fn psg_mix_has_gpgx_level_and_no_dc() {
     m.audio.clear();
     m.clock_audio(SAMPLE_CYCLES * 4000);
     let left = |m: &Sms| m.audio.iter().step_by(2).copied().collect::<Vec<_>>();
-    let l = left(&m);
-    assert_eq!(
-        (*l.iter().min().unwrap(), *l.iter().max().unwrap()),
-        (0, 4200)
-    );
+    let mut l = left(&m);
+    l.sort_unstable();
+    assert_eq!((l[l.len() / 4], l[l.len() * 3 / 4]), (0, 4200));
     m.hp.bypass = false;
     m.audio.clear();
     m.clock_audio(SAMPLE_CYCLES * 40_000);
@@ -428,7 +427,35 @@ fn state_of_version_7_loads_without_the_output_filter() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     run(&mut m, 3);
     let mut old = m.save_state();
-    old.truncate(old.len() - 24 - 2); // no output filter or MEMPTR
+    // Strip the 2-byte Z80 MEMPTR now inside Z80::save().
+    let mut z = StateWriter::new();
+    m.z80.save(&mut z);
+    let wz_at = 8 + z.buf.len() - 2;
+    old.drain(wz_at..wz_at + 2);
+    // Replace the v11 VDP sprite block (2 slots of 8x4 + 2 counts + ovr + spr_col = 2*(8*(4+4))+6+1+2)
+    // with the v7 single-slot layout (8*(4+3) + 1 + 1) using exact Vdp::save() location.
+    let mut vw = StateWriter::new();
+    m.hw.vdp.save(&mut vw);
+    let vdp_at = old
+        .windows(vw.buf.len())
+        .position(|w| w == vw.buf.as_slice())
+        .expect("vdp bytes in state");
+    // In v11 Vdp::save, the tail after `line_pending` is:
+    //   16 * (4-byte len + 4-byte entry) = 128, 4+2 (obj_count), 1 (spr_ovr), 2 (spr_col), 2 (height) = 139 bytes.
+    // In v7..v10 Vdp::save, the tail after `line_pending` is:
+    //   8 * (4-byte len + 3-byte entry) = 56, 1 (obj_count), 1 (spr_ovr), 2 (height) = 60 bytes.
+    let tail_at = vdp_at + vw.buf.len() - 139;
+    let mut leg = StateWriter::new();
+    for i in 0..8 {
+        let e = &old[tail_at + i * 8 + 4..tail_at + i * 8 + 7];
+        leg.bytes(e);
+    }
+    leg.u8(old[tail_at + 128 + 4]); // obj_count[0]
+    leg.bool(old[tail_at + 134] != 0); // spr_ovr
+    leg.u16(u16::from_le_bytes([old[tail_at + 137], old[tail_at + 138]])); // height
+    old.splice(tail_at..tail_at + 139, leg.buf);
+    // Strip gg_io(4+6=10), fm_delay, psg_blip, and output filter(24).
+    old.truncate(old.len() - 10 - (blip::DELAY * 8 + 1) - (1 + 4 * 4 + blip::WIDTH * 8) - 24);
     // Versions 6-8 keep a first-frame flag before the frame count and FM.
     let mut fm = StateWriter::new();
     m.hw.fm.save(&mut fm);
@@ -438,7 +465,7 @@ fn state_of_version_7_loads_without_the_output_filter() {
     let mut n = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     assert!(n.load_state(&old));
     assert_eq!(n.hw.ram, m.hw.ram);
-    old[7] = 9;
+    old[7] = 11;
     assert!(!n.load_state(&old));
 }
 
@@ -550,6 +577,7 @@ fn database_sets_peripheral_region_and_console() {
     assert_eq!(m.hw.devices, [Device::Phaser, Device::Pad]);
     let force = Overrides {
         model: None,
+        console: None,
         japan: Some(true),
         pal: Some(false),
     };
@@ -671,4 +699,177 @@ fn original_master_system_has_the_315_5124_vdp_and_an_open_bus() {
     assert_eq!(v.active_lines(), 224);
     v.sms1 = true;
     assert_eq!(v.active_lines(), 192, "no 224-line mode");
+}
+
+#[test]
+fn mode4_height_fine_hscroll_scol_and_hblank_redraws() {
+    let mut v = Vdp::new(Kind::Sms, false);
+    // Both M1 and M3 set (0x1e) is 192 lines, not 224 (fixes Gemitas).
+    (v.regs[0], v.regs[1]) = (0x06, 0x18);
+    assert_eq!(v.active_lines(), 192);
+    (v.regs[0], v.regs[1]) = (0x06, 0x08);
+    assert_eq!(v.active_lines(), 240);
+    (v.regs[0], v.regs[1]) = (0x06, 0x10);
+    assert_eq!(v.active_lines(), 224);
+
+    // Fine HScroll: pixels 0..shift are palette 0, NOT wrapped from column 31.
+    let mut v = Vdp::new(Kind::Sms, false);
+    (v.regs[0], v.regs[1], v.regs[2], v.regs[8]) = (0x04, 0x40, 0x0e, 3);
+    v.cram[0] = 0x03; // palette 0 = red
+    v.cram[1] = 0x0c; // palette 1 = green
+    for row in 0..8 {
+        v.vram[32 + row * 4] = 0xff; // tile 1 = color 1 everywhere
+    }
+    for col in 0..32 {
+        v.vram[0x3800 + col * 2] = 1;
+    }
+    v.render_line(0);
+    assert_eq!(v.frame[0], 0xff0000, "pixels 0..3 use palette 0");
+    assert_eq!(v.frame[2], 0xff0000);
+    assert_eq!(v.frame[3], 0x00ff00, "tiles start at x = shift");
+
+    // Cycle-accurate Mode 4 SCOL deferral until collision H-counter.
+    let mut v = Vdp::new(Kind::Sms, false);
+    (v.regs[0], v.regs[1], v.regs[5], v.regs[6]) = (0x04, 0x40, 0x7f, 0x00);
+    for row in 0..8 {
+        v.vram[32 + row * 4] = 0xff;
+    }
+    // Two overlapping sprites at x = 80 -> collision at sx = 80, col_hc = (80 + 13) >> 1 = 46 (0x2e).
+    v.vram[0x3f00] = 0xff;
+    v.vram[0x3f01] = 0xff;
+    v.vram[0x3f02] = 0xd0;
+    v.vram[0x3f80..0x3f84].copy_from_slice(&[80, 1, 80, 1]);
+    v.parse_sprites(-1);
+    v.render_line(0);
+    assert_eq!(
+        v.read_status_at(0, 0x20) & 0x20,
+        0,
+        "SCOL deferred before pixel"
+    );
+    assert_ne!(
+        v.read_status_at(0, 0x2e) & 0x20,
+        0,
+        "SCOL visible at collision pixel"
+    );
+    assert_eq!(
+        v.read_status_at(0, 0x30) & 0x20,
+        0,
+        "SCOL cleared once read"
+    );
+
+    // Line-interrupt counter: does not decrement on line == active, reloads only on total - 1.
+    let mut v = Vdp::new(Kind::Sms, false);
+    v.regs[0] = 0x14;
+    v.regs[10] = 2;
+    v.start_line(261, false); // reload = 2
+    assert!(!v.start_line(0, false)); // 2 -> 1
+    assert!(!v.start_line(1, false)); // 1 -> 0
+    assert!(v.start_line(2, false)); // 0 -> IRQ, reload = 2
+    v.read_status();
+    // On line == active (192) when counter != 0, counter stays unchanged (not decremented).
+    v.start_line(192, false);
+    assert!(!v.start_line(193, false));
+}
+
+#[test]
+fn tms_transparent_sprites_and_4k_16k_swizzle() {
+    let mut v = Vdp::new(Kind::Tms, false);
+    (v.regs[1], v.regs[5], v.regs[6]) = (0xc0, 0x76, 0x03);
+    v.vram[0x1800] = 0xff;
+    // Sprite 0 is color 0 (transparent), Sprite 1 is color 15 (white) at same X=40.
+    v.vram[0x3b00..0x3b09].copy_from_slice(&[15, 40, 0, 0, 15, 40, 0, 15, 0xd0]);
+    v.parse_sprites(15);
+    v.render_line(16);
+    assert_eq!(v.frame[16 * MAX_W + 40], 0xffffff);
+    assert_eq!(v.read_status() & 0x20, 0, "color-0 sprite does not collide");
+
+    // 4K -> 16K -> 4K VRAM swizzle round-trip on R1 bit 7 toggle.
+    let mut v = Vdp::new(Kind::Tms, false);
+    for (i, b) in v.vram.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add((i >> 8) as u8);
+    }
+    let orig = v.vram.clone();
+    v.write_ctrl(0x80);
+    v.write_ctrl(0x81);
+    assert_ne!(v.vram, orig, "4K->16K rearranged VRAM");
+    v.write_ctrl(0x00);
+    v.write_ctrl(0x81);
+    assert_eq!(v.vram, orig, "16K->4K is exact inverse");
+}
+
+#[test]
+fn codemasters_ram_sega_c000_ram_mark3_ports_and_gg_io() {
+    // Codemasters starts at banks [0, 1, 0] and maps 8 KiB cart RAM at $A000-$BFFF when bank1 bit 7 is set.
+    let mut rom = vec![0u8; 0x20000];
+    for (bank, chunk) in rom.chunks_mut(0x4000).enumerate() {
+        chunk[0x100] = bank as u8;
+    }
+    rom[0x7fe6..0x7fea].copy_from_slice(&[0x34, 0x12, 0xcc, 0xed]);
+    let mut m = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    assert_eq!(m.hw.read(0x8100), 0, "Codemasters slot 2 starts at bank 0");
+    m.hw.write(0x4000, 0x81);
+    m.hw.write(0xa005, 0x5c);
+    assert_eq!(
+        m.hw.read(0xa005),
+        0x5c,
+        "Codemasters 8 KiB cart RAM at $A000-$BFFF"
+    );
+
+    // Sega $FFFC bit 4 maps lower 16 KiB cart RAM at $C000-$FFFF.
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    m.hw.ram[0x10] = 0x11;
+    m.hw.write(0xfffc, 0x10);
+    m.hw.write(0xc010, 0x22);
+    assert_eq!(m.hw.read(0xc010), 0x22);
+    assert_eq!(
+        m.hw.ram[0x10], 0x11,
+        "internal work RAM untouched while cart RAM mapped"
+    );
+    m.hw.write(0xfffc, 0x00);
+    assert_eq!(m.hw.read(0xc010), 0x11);
+
+    // Mark III: blank VDP regs, FM-70 auto-disables pads on read, ignores $3E/$3F.
+    let force = Overrides {
+        console: Some(Console::MarkIII),
+        ..Overrides::default()
+    };
+    let mut m3 = Sms::new_with(Model::MasterSystem, SMS, force).unwrap();
+    assert!(m3.hw.mark3 && m3.hw.vdp.sms1);
+    assert_eq!(m3.hw.vdp.regs[..7], [0; 7]);
+    m3.set_fm(Some(true));
+    m3.hw.buttons[0] = button::UP;
+    m3.hw.output(0xf2, 1);
+    m3.hw.apply_audio_write();
+    assert_eq!(m3.hw.input(0xf2), 0xf9, "FM-70 disables pads on read");
+    assert_eq!(m3.hw.input(0xdc), m3.hw.pad_dc());
+
+    // Game Gear writable I/O ports $01-$05 and SG-1000 unused $40-$7F.
+    let mut gg = Sms::new(Model::GameGear, GG, false).unwrap();
+    gg.hw.output(0x02, 0x00);
+    gg.hw.output(0x01, 0x5a);
+    gg.hw.output(0x03, 0xa5);
+    gg.hw.output(0x05, 0xff);
+    assert_eq!(
+        (
+            gg.hw.input(1),
+            gg.hw.input(2),
+            gg.hw.input(3),
+            gg.hw.input(5)
+        ),
+        (0x5a, 0x00, 0xa5, 0xf8)
+    );
+    let mut sg = Sms::new(Model::Sg1000, SG, false).unwrap();
+    assert_eq!(sg.hw.input(0x7e), 0xff, "SG-1000 has no V-counter port");
+
+    // SportsPad nibble counter survives save/load without % 3 corruption.
+    let mut sp = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    sp.hw.set_device(0, Device::SportsPad);
+    for _ in 0..3 {
+        sp.hw.output(0x3f, 0x00);
+        sp.hw.output(0x3f, 0x20);
+    }
+    let dev_before = sp.hw.dev;
+    let state = sp.save_state();
+    assert!(sp.load_state(&state));
+    assert_eq!(sp.hw.dev, dev_before);
 }

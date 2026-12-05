@@ -58,7 +58,9 @@ the tool measures the last 64 ms of each stereo channel in both cores:
 1. Both streams go through a 20 Hz high-pass filter, because real consoles
    are AC-coupled. The mean DC offset of each core is printed on stderr
    instead.
-2. It measures the level in dBFS.
+2. It measures the level in dBFS over the audible 50 Hz–16 kHz band (via
+   Parseval power on the windowed DFT), so ultrasonic PSG carrier energy above
+   GPGX's 22.05 kHz Nyquist does not skew level comparisons.
 3. It measures the spectrum, as the share of energy in overlapping
    triangular bands from 50 Hz to 16 kHz. The bands are 40 Hz apart up to
    about 330 Hz, then a sixth of an octave (about two semitones) apart.
@@ -274,3 +276,19 @@ surrounding instructions from both traces.
 3. Fix the first divergence and add a unit test in `src/<system>/tests.rs`.
    Rerun the sweep with `BASE=<previous tag>` to catch regressions, then
    record the numbers in `ROADMAP.md`.
+
+## Deliberate differences from GPGX (`51348f6`)
+
+Where the real Sega hardware and GPGX `51348f6` disagree and the cause is a
+documented omission or bug in GPGX, Blastcore keeps the hardware behaviour and
+records the case here so sweeps do not treat it as a regression:
+
+| Behaviour | Affected ROMs | Evidence in GPGX `51348f6` vs hardware | Regression test |
+| --- | --- | --- | --- |
+| 68000 Trace exception (SR bit 15) | `md/scorpionilluminati.bin` | ROM executes `ORI #$8000, SR` at `$03E4`; GPGX compiles Musashi with `M68K_EMULATE_TRACE OPT_OFF` (`m68kconf.h:56`). Real 68000 takes a vector-9 trace trap. | `cpu::m68000::tests::trace_clears_stop_takes_34_cycles_and_is_suppressed_by_aborted_traps` |
+| Z80 `R` increment on INT/NMI acknowledge | 12 SMS `LD A, R` RNG titles (`cix`, `2048sanqui`, `bocksbirthday2003`, `racerrebooted`, `versus`, `picross`, `cye`, `waimanu`, `bocksbirthday2011ii`, `astroswab`, `blockquest`, `smschip8`) and `Missile Defense 3-D` | Real Z80 increments `R` on every M1 cycle including INT/NMI acknowledge; GPGX's MAME Z80 (`z80.c:3235, 3463`) omits `R++`, leaving `LD A, R` off by 1 per interrupt (verified on `cix.sms` frame 15 RAM `$000F`: `0B` vs `0A`). | `cpu::z80::tests::z80_im1_interrupt_waits_one_instruction_after_ei` |
+| SMS ROM mirroring for non-power-of-two sizes | `sms/io.sms` (38,937 bytes) | GPGX `sms_cart.c:1094` computes `i % (slot.pages - 0x20)` instead of `(i - 0x20) % (slot.pages - 0x20)`, mis-mapping `$8000-$BFFF` (`37 % 7 = 2` instead of `5`) and crashing `io.sms` before clearing `$C000`. | `sms::tests::roms_without_a_mapper_mirror_like_gpgx` |
+| SMS 224-line mode switch in the same frame | `sms/gemitas.sms` | ROM writes `R0=$06` and `R1=$30` in frame 7; GPGX `libretro/libretro.c:3965` assigns `bitmap.viewport.changed = 9` instead of `|= 9`, clearing bit 1 and breaking the 224-line viewport switch. | `sms::tests::mode4_height_fine_hscroll_scol_and_hblank_redraws` |
+| YM2612 frame-boundary sample slip | Mega Drive FM audio-only titles (`Animaniacs (E)`, `Batman & Robin`, `Maou Renjishi`, `Lemmings (E)`, `Fatal Labyrinth`, etc.) | GPGX `core/sound/sound.c:477-520`: late-frame YM2612 accesses push `fm_cycles_start` past `frame_cycles`, and `sound_update()` discards the extra `fm_buffer[N]` sample and resets `fm_cycles_start = 0`, slipping 1 FM sample (~1,008 MCLK) every ~14 NTSC / ~28 PAL frames. Blastcore runs `SoundClock` continuously without dropping boundary samples. | `genesis::tests::sound_chips_run_to_each_access` |
+| Z80 `INI`/`IND`/`INIR`/`INDR` +4 T-state double-count | `King's Quest - Quest for the Crown (USA).sms` (`ram@240` on Button 2) | Real Z80 takes 16 T-states for `INI`/`IND` and 21/16 for repeating/final `INIR`/`INDR`. GPGX `core/z80/z80.c:281,356,1279,1342` sets `cc_ed[0xa2/0xaa/0xb2/0xba]` to `16*15` MCLK and also adds `CC(ex, 0xa2/0xaa)` (`+4*15`), charging 20/25 T-states. | `cpu::z80::tests::z80_zex` (`zexall` 67/67) |
+| 68000 odd-PC address error | Broken translations jumping to odd PCs (e.g. `Translations/Prince of Persia (U) [T+Rus].bin` at `$057E4B`) | Real 68000 traps vector 3 (Address Error) on an odd instruction fetch. GPGX `core/m68k/m68kconf.h:73` compiles Musashi with `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` and continues executing at an odd PC. | `tests::misaligned_and_unmapped_fetches_do_not_advance_pc` |

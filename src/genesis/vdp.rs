@@ -107,6 +107,10 @@ pub struct Vdp {
     pending: bool,
     code: u8,
     addr: u16,
+    /// Latched A15-A14 of `addr`, kept across first control words and register writes.
+    addr_latch: u16,
+    /// Second control word queued when a `MOVE.L` writes while 68k DMA is running.
+    cached_write: Option<u16>,
     fill_pending: bool,
     /// VRAM fill/copy in progress: units left, copy (else fill), copy source,
     /// fill data, the line-relative master clock its current chunk ends at,
@@ -139,6 +143,9 @@ pub struct Vdp {
     vblank_flag: bool,
     /// Active lines of the current frame, latched when its VBlank began.
     frame_active: u16,
+    /// Interlace flags latched at VBlank start (IM1/IM2 and IM2).
+    interlaced: bool,
+    im2: bool,
     sprite_ovf: bool,
     sprite_col: bool,
     odd: bool,
@@ -146,6 +153,10 @@ pub struct Vdp {
     pub pal: bool,
     pub line: u16,
     pub frame: Vec<u32>,
+    /// Last rendered active scanline's pre-CRAM pixel indices for palette-only
+    /// HBlank remapping (`bits 0..5` color, `bit 6` backdrop, `bits 7..8` intensity).
+    last_px: [u16; MAX_W],
+    last_px_line: u16,
     pub width: usize,
     pub height: usize,
     palette: Vec<u32>,
@@ -190,6 +201,8 @@ impl Vdp {
             pending: false,
             code: 0,
             addr: 0,
+            addr_latch: 0,
+            cached_write: None,
             fill_pending: false,
             dma_len: 0,
             dma_copy: false,
@@ -211,7 +224,9 @@ impl Vdp {
             vint_flag: false,
             vint_raised: false,
             vblank_flag: false,
-            frame_active: 0,
+            frame_active: 192,
+            interlaced: false,
+            im2: false,
             sprite_ovf: false,
             sprite_col: false,
             odd: false,
@@ -219,14 +234,22 @@ impl Vdp {
             pal,
             line: 0,
             frame: vec![0; MAX_W * MAX_H],
-            width: 320,
-            height: 224,
+            last_px: [0; MAX_W],
+            last_px_line: u16::MAX,
+            width: 256,
+            height: 192,
             palette,
         }
     }
 
     pub fn h40(&self) -> bool {
-        self.regs[12] & 0x81 != 0
+        self.regs[12] & 1 != 0
+    }
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+    pub fn frame_active(&self) -> u16 {
+        self.frame_active
     }
     pub fn v30(&self) -> bool {
         self.pal && self.regs[1] & 8 != 0
@@ -268,12 +291,17 @@ impl Vdp {
     /// Finds the sprites on line `line + 1` (GPGX `parse_satb_m5`).
     fn parse_sprites(&mut self, line: i32) {
         let h40 = self.h40();
-        let (max, total, mask) = if h40 {
+        let (max, default_total, mask) = if h40 {
             (20, 80, 0x3ff)
         } else {
             (16, 64, 0x1ff)
         };
-        let (l, ymask, rows) = if self.regs[12] & 6 == 6 {
+        let total = if self.sprite_pixels != 0 {
+            (self.sprite_pixels >> 2) as usize
+        } else {
+            default_total
+        };
+        let (l, ymask, rows) = if self.im2 {
             ((line + 0x81) * 2 + self.odd as i32, 0x3ff, 16)
         } else {
             (line + 0x81, 0x1ff, 8)
@@ -363,7 +391,7 @@ impl Vdp {
             (280, 860, 770)
         };
         let hblank = (start..end).contains(&line_cycle);
-        let early = self.line == self.active_lines() && line_cycle >= vint && !self.vint_raised;
+        let early = self.line == self.frame_active && line_cycle >= vint && !self.vint_raised;
         let fifo = if line_cycle >= self.fifo[(self.fifo_idx + 3) & 3] {
             0x200
         } else if line_cycle < self.fifo[self.fifo_idx] {
@@ -376,7 +404,7 @@ impl Vdp {
             | ((self.vint_flag || early) as u16) << 7
             | (self.sprite_ovf as u16) << 6
             | (self.sprite_col as u16) << 5
-            | ((self.odd && self.regs[12] & 2 != 0) as u16) << 4
+            | ((self.odd && self.interlaced) as u16) << 4
             | ((vblank || !self.display_on()) as u16) << 3
             | (hblank as u16) << 2
             | (self.dma_busy as u16) << 1
@@ -409,8 +437,10 @@ impl Vdp {
         } else {
             l
         };
-        let v = if self.regs[12] & 6 == 6 {
-            ((v << 1) | (self.odd as u16)) & 0xff
+        let v = if self.interlaced {
+            let mut vc = v << (self.im2 as u16);
+            vc = (vc & !1) | ((vc >> 8) & 1);
+            vc & 0xff
         } else {
             v & 0xff
         };
@@ -420,9 +450,18 @@ impl Vdp {
     /// Returns whether a 68000-memory DMA started; run it with `mem_dma`.
     pub fn write_ctrl(&mut self, v: u16, line_cycle: u32) -> bool {
         if !self.pending {
+            if self.dma_mem && self.dma_len > 0 {
+                // 68k is frozen during a bus DMA; apply the second control word once it completes.
+                self.cached_write = Some(v);
+                return false;
+            }
+            self.addr = self.addr_latch | (v & 0x3fff);
+            self.code = (self.code & 0x3c) | (v >> 14) as u8;
             if v & 0xc000 == 0x8000 {
                 let r = ((v >> 8) & 0x1f) as usize;
                 if self.mode5() || r <= 10 {
+                    let old_r0 = self.regs[0];
+                    let old_r12 = self.regs[12];
                     let mode5 = self.mode5();
                     let border = self.regs[7] & 0x3f;
                     let toggled = r == 1 && (self.regs[1] ^ v as u8) & 0x40 != 0;
@@ -430,8 +469,17 @@ impl Vdp {
                     if toggled && self.line < self.frame_active && !self.vblank_flag {
                         self.display_toggled(line_cycle);
                     }
+                    if matches!(r, 2..=4)
+                        && line_cycle <= 860
+                        && self.line < self.frame_active
+                        && !self.vblank_flag
+                        && self.display_on()
+                        && self.mode5()
+                    {
+                        self.draw_line(self.line);
+                    }
                     if r == 7 && v as u8 & 0x3f != border {
-                        self.redraw_in_hblank(line_cycle);
+                        self.remap_in_hblank(line_cycle);
                     }
                     // A table move within HBlank re-scans the next line (Madoh Monogatari I).
                     if r == 5
@@ -443,8 +491,19 @@ impl Vdp {
                     {
                         self.parse_sprites(self.line as i32);
                     }
-                    if r == 0 && mode5 {
-                        // Latch the counter, or let it run again.
+                    if r == 12 && (old_r12 ^ v as u8) & 1 != 0 {
+                        let new_w = if self.h40() { 320 } else { 256 };
+                        if self.vblank_flag {
+                            self.width = new_w;
+                        } else if self.line <= 2 {
+                            self.width = new_w;
+                            for y in 0..=self.line {
+                                self.draw_line(y);
+                            }
+                        }
+                    }
+                    if r == 0 && mode5 && (old_r0 ^ v as u8) & 2 != 0 {
+                        // Latch the counter, or let it run again (only on bit 1 edge).
                         self.hv_latch = 0;
                         if v & 2 != 0 {
                             self.hv_latch = self.hv_counter(line_cycle) as u32 | 0x10000;
@@ -462,15 +521,15 @@ impl Vdp {
                         }
                     }
                 }
-                return false;
+            } else {
+                self.pending = self.mode5();
             }
-            self.code = (self.code & 0x3c) | (v >> 14) as u8;
-            self.addr = (self.addr & 0xc000) | (v & 0x3fff);
-            self.pending = true;
+            self.fifo_byte = self.code & 6 == 0;
             return false;
         }
         self.pending = false;
-        self.addr = (self.addr & 0x3fff) | (v & 3) << 14;
+        self.addr_latch = (v & 3) << 14;
+        self.addr = self.addr_latch | (self.addr & 0x3fff);
         self.code = (self.code & 3) | ((v >> 2) & 0x3c) as u8;
         self.fifo_byte = self.code & 6 == 0;
         if self.code & 0x20 == 0 || self.regs[1] & 0x10 == 0 {
@@ -540,11 +599,30 @@ impl Vdp {
         self.addr = self.addr.wrapping_add(self.inc());
     }
 
+    /// Apply the 1-word Sega CD Word-RAM DMA startup latency (GPGX `vdp_ctrl.c`).
+    pub fn apply_scd_word_ram_dma_latency(&mut self) {
+        if self.dma_mem && self.dma_len > 0 {
+            self.addr = self.addr.wrapping_add(self.inc());
+            self.dma_len -= 1;
+        }
+    }
+
     /// One word of a 68000-to-VDP DMA.
-    pub fn dma_word(&mut self, v: u16) {
+    pub fn dma_word(&mut self, v: u16, line_cycle: u32) {
         self.fifo_data[self.fifo_idx] = v;
         self.fifo_idx = (self.fifo_idx + 1) & 3;
+        let i = ((self.addr >> 1) & 0x3f) as usize;
+        let cram = (self.code & 0xf == 3).then(|| self.cram[i]);
+        let vsram = self.code & 0xf == 5;
         self.store(v);
+        if cram.is_some_and(|c| c != self.cram[i])
+            && (self.display_on() || i == (self.regs[7] & 0x3f) as usize)
+        {
+            self.remap_in_hblank(line_cycle);
+        }
+        if vsram && self.regs[11] & 4 != 0 && self.display_on() {
+            self.redraw_in_hblank(line_cycle);
+        }
     }
 
     /// Returns the master clocks a 68000 write waits for a full FIFO.
@@ -573,7 +651,8 @@ impl Vdp {
                 + self.fifo_byte as u32;
             self.fifo[self.fifo_idx] = (line + slot / n) * LINE_MCLK + slots[(slot % n) as usize];
         }
-        self.fifo_data[self.fifo_idx] = if cpu { v } else { v & 0xff00 };
+        let cycle = line_cycle + stall;
+        self.fifo_data[self.fifo_idx] = v;
         self.fifo_idx = (self.fifo_idx + 1) & 3;
         let i = ((self.addr >> 1) & 0x3f) as usize;
         let cram = (self.code & 0xf == 3).then(|| self.cram[i]);
@@ -582,12 +661,12 @@ impl Vdp {
         if cram.is_some_and(|c| c != self.cram[i])
             && (self.display_on() || i == (self.regs[7] & 0x3f) as usize)
         {
-            self.redraw_in_hblank(line_cycle);
+            self.remap_in_hblank(cycle);
         }
         // With 2-cell vertical scroll, a VSRAM write within HBlank also redraws
         // the line, as GPGX `vdp_bus_w` does (Adventures of Batman & Robin).
         if vsram && self.regs[11] & 4 != 0 && self.display_on() {
-            self.redraw_in_hblank(line_cycle);
+            self.redraw_in_hblank(cycle);
         }
         if self.fill_pending {
             self.fill_pending = false;
@@ -597,7 +676,7 @@ impl Vdp {
             };
             self.dma_copy = false;
             self.fill_data = v;
-            self.dma_update(line_cycle, true);
+            self.dma_update(cycle, true);
         }
         stall
     }
@@ -621,11 +700,15 @@ impl Vdp {
         self.dma_mem
     }
 
-    pub fn dma_chunk_done(&mut self) {
+    pub fn dma_chunk_done(&mut self, line_cycle: u32) -> bool {
         if self.dma_mem && self.dma_len == 0 {
             self.dma_mem = false;
             self.finish_dma((self.regs[19] as u32) | (self.regs[20] as u32) << 8);
+            if let Some(w) = self.cached_write.take() {
+                return self.write_ctrl(w, line_cycle);
+            }
         }
+        false
     }
 
     /// Plans as much of the DMA as fits before the end of the current line
@@ -682,10 +765,13 @@ impl Vdp {
                 self.dma_src = self.dma_src.wrapping_add(1);
                 self.addr = self.addr.wrapping_add(self.inc());
             } else if self.code & 0xf == 1 {
-                self.vram_write((self.addr ^ 1) as usize, (self.fill_data >> 8) as u8);
+                let fill_hi = (self.fifo_data[(self.fifo_idx + 3) & 3] >> 8) as u8;
+                self.vram_write((self.addr ^ 1) as usize, fill_hi);
                 self.addr = self.addr.wrapping_add(self.inc());
             } else {
-                self.store(self.fill_data);
+                // CRAM/VSRAM DMA fill reads from the next available FIFO slot.
+                let next_fifo = self.fifo_data[self.fifo_idx];
+                self.store(next_fifo);
             }
         }
         if self.dma_len == 0 {
@@ -697,7 +783,7 @@ impl Vdp {
     pub fn read_data(&mut self) -> u16 {
         self.pending = false;
         let next = self.fifo_data[self.fifo_idx];
-        let v = match self.code & 0xf {
+        let v = match self.code & 0x1f {
             0 => self.word(self.addr as usize),
             4 => {
                 let i = ((self.addr >> 1) & 0x3f) as usize;
@@ -719,12 +805,13 @@ impl Vdp {
         vint
     }
 
-    /// Draws the current line if it is in active display. GPGX draws a line
-    /// after the line's DMA chunk, so a 68000-memory DMA chunk runs between
-    /// `begin_line` and this call.
+    /// Draws the current line if it is in active display, or parses line 0's
+    /// sprites on the final VBlank line (`total_lines() - 1`) after its DMA chunk.
     pub fn draw_active_line(&mut self) {
         if self.line < self.frame_active && !self.vblank_flag {
             self.draw_line(self.line);
+        } else if self.line == self.total_lines() - 1 && self.display_on() && self.mode5() {
+            self.parse_sprites(-1);
         }
     }
 
@@ -732,10 +819,21 @@ impl Vdp {
     pub fn begin_line(&mut self, line: u16, start: bool) -> bool {
         self.line = line;
         self.vint_raised = false;
-        // GPGX latches the frame height at VBlank; mode changes apply next frame.
+        // GPGX latches frame height and interlace state at VBlank start.
         if start {
             self.vblank_flag = true;
             self.frame_active = line;
+            let new_interlaced = self.regs[12] & 2 != 0;
+            self.im2 = self.regs[12] & 6 == 6;
+            if !self.interlaced && new_interlaced {
+                self.odd = true;
+            }
+            self.interlaced = new_interlaced;
+            if self.interlaced {
+                self.odd = !self.odd;
+            } else {
+                self.odd = false;
+            }
         } else if line == self.total_lines() - 1 {
             self.vblank_flag = false;
         }
@@ -757,12 +855,8 @@ impl Vdp {
             self.dma_update(0, false);
         }
         if line == 0 {
-            self.odd = !self.odd;
             self.width = if self.h40() { 320 } else { 256 };
             self.height = self.frame_active as usize;
-            if self.display_on() && self.mode5() {
-                self.parse_sprites(-1);
-            }
         }
         start
     }
@@ -811,9 +905,37 @@ impl Vdp {
             } else {
                 (x, self.width)
             };
-            let row = line as usize * MAX_W;
-            let bg = self.palette[rgb(self.cram[(self.regs[7] & 0x3f) as usize])];
-            self.frame[row + from..row + to].fill(bg);
+            if self.last_px_line == line {
+                self.last_px[from..to].fill(0x200);
+                self.remap_line_pixels(line);
+            } else {
+                let row = line as usize * MAX_W;
+                let bg =
+                    self.palette[rgb(self.cram[(self.regs[7] & 0x3f) as usize] & self.cram_mask())];
+                self.frame[row + from..row + to].fill(bg);
+            }
+        }
+    }
+
+    /// Re-evaluates `frame` pixels on `line` from `last_px` tags using current CRAM/R7.
+    fn remap_line_pixels(&mut self, line: u16) {
+        let row = line as usize * MAX_W;
+        let mask = self.cram_mask();
+        let bgc = self.cram[(self.regs[7] & 0x3f) as usize] & mask;
+        let bg = self.palette[rgb(bgc)];
+        for x in 0..self.width {
+            let tag = self.last_px[x];
+            if tag & 0x200 != 0 {
+                self.frame[row + x] = bg;
+            } else {
+                let c = if tag & 0x40 != 0 {
+                    bgc
+                } else {
+                    self.cram[(tag & 0x3f) as usize] & mask
+                };
+                let mode = ((tag >> 7) & 3) as usize;
+                self.frame[row + x] = self.palette[mode * 512 + rgb(c)];
+            }
         }
     }
 
@@ -825,26 +947,53 @@ impl Vdp {
         }
     }
 
-    /// GPGX redraws the current line when a colour changes within 860
-    /// master clocks of its start (Road Rash, Striker).
+    /// Palette-only HBlank remap for CRAM / R7 changes (GPGX `remap_line`).
+    fn remap_in_hblank(&mut self, line_cycle: u32) {
+        if line_cycle <= 860 && self.line < self.frame_active && !self.vblank_flag {
+            if self.last_px_line == self.line {
+                if !self.display_on() || !self.mode5() {
+                    let row = self.line as usize * MAX_W;
+                    let bg = self.palette
+                        [rgb(self.cram[(self.regs[7] & 0x3f) as usize] & self.cram_mask())];
+                    self.frame[row..row + MAX_W].fill(bg);
+                } else {
+                    self.remap_line_pixels(self.line);
+                }
+            } else {
+                let flags = (self.sprite_col, self.spr_mask);
+                self.render(self.line);
+                (self.sprite_col, self.spr_mask) = flags;
+            }
+        }
+    }
+
+    /// GPGX redraws the current line when VSRAM changes within 860 master clocks.
     fn redraw_in_hblank(&mut self, line_cycle: u32) {
         if line_cycle <= 860 && self.line < self.frame_active && !self.vblank_flag {
             let flags = (self.sprite_col, self.spr_mask);
-            self.render(self.line);
+            self.draw_line(self.line);
             (self.sprite_col, self.spr_mask) = flags;
         }
+    }
+
+    /// R0 bit 2 selects full 9-bit CRAM vs 3-bit LSB palette (GPGX `color_update_m5`).
+    fn cram_mask(&self) -> u16 {
+        if self.regs[0] & 4 != 0 { 0xeee } else { 0x222 }
     }
 
     fn render(&mut self, line: u16) {
         let w = self.width;
         let row = line as usize * MAX_W;
-        let bg = self.palette[rgb(self.cram[(self.regs[7] & 0x3f) as usize])];
-        let bgc = self.cram[(self.regs[7] & 0x3f) as usize];
+        let mask = self.cram_mask();
+        let bgc = self.cram[(self.regs[7] & 0x3f) as usize] & mask;
+        let bg = self.palette[rgb(bgc)];
+        self.last_px_line = line;
         if !self.display_on() || !self.mode5() {
+            self.last_px[..MAX_W].fill(0x200);
             self.frame[row..row + MAX_W].fill(bg);
             return;
         }
-        let im2 = self.regs[12] & 6 == 6;
+        let im2 = self.im2;
         let vline = if im2 {
             line as u32 * 2 + self.odd as u32
         } else {
@@ -853,8 +1002,8 @@ impl Vdp {
         let mut a = [0u8; MAX_W];
         let mut b = [0u8; MAX_W];
         let mut s = [0u8; MAX_W];
-        self.plane(1, vline, im2, &mut b);
-        self.plane(0, vline, im2, &mut a);
+        self.plane(1, line as u32, vline, im2, &mut b);
+        self.plane(0, line as u32, vline, im2, &mut a);
         self.window(line as u32, vline, im2, &mut a);
         let masked = self.spr_mask;
         self.sprites(line, im2, &mut s);
@@ -887,16 +1036,26 @@ impl Vdp {
                 if p == 0 {
                     bgc
                 } else {
-                    self.cram[(p & 0x3f) as usize]
+                    self.cram[(p & 0x3f) as usize] & mask
                 }
             };
-            let px = if !sh {
-                self.palette[rgb(col_of(top))]
+            let (px, tag) = if !sh {
+                let t = if top == 0 { 0x40 } else { (top & 0x3f) as u16 };
+                (self.palette[rgb(col_of(top))], t)
             } else {
                 let c = sh_merge(sh_bg(pb, pa), ps);
-                self.palette[[1, 0, 2][(c >> 6) as usize] * 512 + rgb(col_of(c & 0x3f))]
+                let mode = [1usize, 0, 2][(c >> 6) as usize];
+                let idx = c & 0x3f;
+                let t = ((mode as u16) << 7) | if idx == 0 { 0x40 } else { idx as u16 };
+                (self.palette[mode * 512 + rgb(col_of(idx))], t)
             };
-            self.frame[row + x] = if blank_left && x < 8 { bg } else { px };
+            if blank_left && x < 8 {
+                self.last_px[x] = 0x200;
+                self.frame[row + x] = bg;
+            } else {
+                self.last_px[x] = tag;
+                self.frame[row + x] = px;
+            }
         }
     }
 
@@ -931,7 +1090,7 @@ impl Vdp {
         pri | if c == 0 { 0 } else { pal << 4 | c }
     }
 
-    fn plane(&self, which: usize, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
+    fn plane(&self, which: usize, screen_line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
         let (cells, shift, hmask) = self.plane_layout(im2);
         let base = if which == 0 {
             ((self.regs[2] as usize) & 0x38) << 10
@@ -939,7 +1098,7 @@ impl Vdp {
             ((self.regs[4] as usize) & 7) << 13
         };
         let hs_base = ((self.regs[13] as usize) & 0x3f) << 10;
-        let line = if im2 { vline >> 1 } else { vline } as usize;
+        let line = screen_line as usize;
         let hs_off = match self.regs[11] & 3 {
             0 => 0,
             1 => (line & 7) * 4,
@@ -947,16 +1106,59 @@ impl Vdp {
             _ => line * 4,
         };
         let hs = self.word(hs_base + hs_off + which * 2) as u32 & 0x3ff;
+        let fine = hs & 15;
         let rows = if im2 { 16 } else { 8 };
         let wmask = cells * 8 - 1;
         let per_col = self.regs[11] & 4 != 0;
-        for x in 0..self.width as u32 {
-            let vs = if per_col {
-                self.vsram[(((x >> 4) as usize) * 2 + which).min(39)]
+        // Left-most partial column vertical scroll in 2-cell mode: 0 in H32,
+        // VSRAM[38] & VSRAM[39] for both planes in H40 (GPGX `render_bg_m5_vs`).
+        let left_vs = if self.h40() {
+            (self.vsram[38] & self.vsram[39]) as u32
+        } else {
+            0
+        };
+        // Window bug on Plane A: when the Window sits on the left (`start > 0`)
+        // and Plane A has fine HScroll (`fine != 0`), the first `fine` pixels
+        // of Plane A repeat the next 2-cell column (offset +16 pixels).
+        let (win_start, win_bug) = if which == 0 {
+            let r18 = self.regs[18];
+            let vp = (r18 & 0x1f) as u32 * 8;
+            let in_v = if r18 & 0x80 != 0 {
+                screen_line >= vp
             } else {
-                self.vsram[which]
-            } as u32;
-            let px = x.wrapping_sub(hs) & wmask;
+                screen_line < vp
+            };
+            let r17 = self.regs[17];
+            let hp = ((r17 & 0x1f) as u32 * 16).min(self.width as u32);
+            if !in_v && r17 & 0x80 == 0 && hp > 0 && fine != 0 {
+                (hp, true)
+            } else {
+                (0, false)
+            }
+        } else {
+            (0, false)
+        };
+        for x in 0..self.width as u32 {
+            let in_partial = if win_bug {
+                x >= win_start && x < win_start + fine
+            } else {
+                x < fine
+            };
+            let vs = if per_col {
+                if in_partial {
+                    left_vs
+                } else {
+                    let col = ((x.saturating_sub(fine)) >> 4) as usize;
+                    self.vsram[(col * 2 + which).min(39)] as u32
+                }
+            } else {
+                self.vsram[which] as u32
+            };
+            let px = if win_bug && in_partial {
+                x.wrapping_add(16).wrapping_sub(hs) & wmask
+            } else {
+                x.wrapping_sub(hs) & wmask
+            };
             let py = (vline + vs) & hmask;
             let row = (((py / rows) << shift) & 0x1fc0) as usize;
             let entry = self.word(base + row + (px / 8) as usize * 2);
@@ -1152,9 +1354,24 @@ impl Vdp {
             }
         }
         w.bool(self.spr_mask);
+        w.u16(self.addr_latch);
+        w.bool(self.cached_write.is_some());
+        w.u16(self.cached_write.unwrap_or(0));
+        w.bool(self.interlaced);
+        w.bool(self.im2);
     }
 
     pub fn load(&mut self, r: &mut StateReader) {
+        self.load_legacy(r);
+        self.addr_latch = r.u16() & 0xc000;
+        let has_cached = r.bool();
+        let cached = r.u16();
+        self.cached_write = has_cached.then_some(cached);
+        self.interlaced = r.bool();
+        self.im2 = r.bool();
+    }
+
+    pub fn load_legacy(&mut self, r: &mut StateReader) {
         r.bytes_into(&mut self.vram);
         r.u16s_into(&mut self.cram);
         r.u16s_into(&mut self.vsram);
@@ -1169,8 +1386,14 @@ impl Vdp {
         self.odd = r.bool();
         self.code = r.u8();
         self.addr = r.u16();
+        self.addr_latch = self.addr & 0xc000;
+        self.cached_write = None;
         self.hint_counter = r.i32() as i16;
         self.line = r.u16();
+        if self.line >= self.total_lines() {
+            r.bad = true;
+            self.line = 0;
+        }
         self.ext_pending = r.bool();
         self.hv_latch = r.u32() & 0x3ffff;
         self.dma_len = r.u32().min(0x10000);
@@ -1191,6 +1414,10 @@ impl Vdp {
         }
         self.vblank_flag = r.bool();
         self.frame_active = r.u16();
+        if !matches!(self.frame_active, 0 | 192 | 224 | 240) {
+            r.bad = true;
+            self.frame_active = self.active_lines();
+        }
         r.bytes_into(&mut self.sat);
         for (list, n) in self.obj.iter_mut().zip(&mut self.obj_count) {
             *n = r.u8().min(20);
@@ -1202,11 +1429,18 @@ impl Vdp {
             }
         }
         self.spr_mask = r.bool();
+        self.interlaced = self.regs[12] & 2 != 0;
+        self.im2 = self.regs[12] & 6 == 6;
         // Sprites past the hardware limit are not saved: drop any parsed
         // before the load, so a loaded state draws the same as a replay.
         self.extra_count = [0; 2];
+        self.last_px_line = u16::MAX;
         self.width = if self.h40() { 320 } else { 256 };
-        self.height = self.active_lines() as usize;
+        self.height = if self.frame_active == 0 {
+            self.active_lines() as usize
+        } else {
+            self.frame_active as usize
+        };
     }
 }
 

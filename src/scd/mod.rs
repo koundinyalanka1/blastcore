@@ -34,9 +34,11 @@ pub struct SubHw {
     ctrl: u8,
     wp: u8,
     bank: u8,
-    mode1m: bool,
-    ret: bool,
+    pub(crate) mode1m: bool,
+    pub(crate) ret: bool,
     dmna: bool,
+    /// Pending 2M DMNA state across 1M↔2M switches (GPGX `scd.dmna`).
+    dmna_2m: bool,
     pm: u8,
     pub main_flag: u8,
     pub sub_flag: u8,
@@ -64,12 +66,32 @@ fn wm1(b: bool, x: u32) -> usize {
     (((x & 0x1fffe) << 1) | (b as u32) << 1 | (x & 1)) as usize
 }
 
+/// 1M-mode Main-CPU cell image offset (`$220000-$23FFFF` -> linear offset within 128 KiB bank).
+fn cell_offset(a: u32) -> u32 {
+    let i = (a >> 2) & 0x7fff;
+    let vline = (i & 7) << 8;
+    let body = match i {
+        0x0000..0x4000 => (((i >> 8) & 0x3f) << 2) | (((i >> 3) & 0x1f) << 11),
+        0x4000..0x6000 => (((i >> 7) & 0x3f) << 2) | (((i >> 3) & 0x0f) << 11),
+        0x6000..0x7000 => (((i >> 6) & 0x3f) << 2) | (((i >> 3) & 0x07) << 11) | 0x8000,
+        0x7000..0x7800 => (((i >> 5) & 0x3f) << 2) | (((i >> 3) & 0x03) << 11) | 0xc000,
+        _ => (((i >> 5) & 0x3f) << 2) | (((i >> 3) & 0x03) << 11) | 0xe000,
+    };
+    vline | body | (a & 0x1_0003)
+}
+
 impl SubHw {
-    fn word_main(&self, a: u32) -> Option<usize> {
+    /// Translate a Main-CPU Word RAM address (`$200000-$23FFFF`) into `self.word`.
+    pub(crate) fn word_main(&self, a: u32) -> Option<usize> {
         if self.mode1m {
-            Some(wm1(self.ret, a & 0x1ffff))
+            let off = if a & 0x2_0000 != 0 {
+                cell_offset(a)
+            } else {
+                a & 0x1_ffff
+            };
+            Some(wm1(self.ret, off))
         } else if self.ret {
-            Some((a & 0x3ffff) as usize)
+            Some((a & 0x3_ffff) as usize)
         } else {
             None
         }
@@ -79,10 +101,8 @@ impl SubHw {
         (self.ctrl & 2 != 0).then_some((self.bank as usize) << 17 | (a & 0x1ffff) as usize)
     }
 
-    pub fn main_read8(&mut self, a: u32) -> u8 {
+    pub fn main_peek8(&self, a: u32) -> u8 {
         match a {
-            0xa1_2008 => (self.cd.host_read(cd::MAIN_ACCESS) >> 8) as u8,
-            0xa1_2009 => self.cd.out as u8,
             0x20_0000..=0x23_ffff => self.word_main(a).map_or(0xff, |i| self.word[i]),
             0..=0x1f_ffff => match a & 0x3ffff {
                 0x72 => (self.hint >> 8) as u8,
@@ -90,7 +110,28 @@ impl SubHw {
                 o @ 0..=0x1ffff => self.bios.get(o as usize).copied().unwrap_or(0xff),
                 o => self.prg_main(o).map_or(0xff, |i| self.prg[i]),
             },
-            0xa1_2000..=0xa1_20ff => self.main_reg(a & 0x3f),
+            _ => 0xff,
+        }
+    }
+
+    pub fn main_read8(&mut self, a: u32) -> u8 {
+        match a {
+            0x20_0000..=0x23_ffff => self.word_main(a).map_or(0xff, |i| self.word[i]),
+            0..=0x1f_ffff => match a & 0x3ffff {
+                0x72 => (self.hint >> 8) as u8,
+                0x73 => self.hint as u8,
+                o @ 0..=0x1ffff => self.bios.get(o as usize).copied().unwrap_or(0xff),
+                o => self.prg_main(o).map_or(0xff, |i| self.prg[i]),
+            },
+            0xa1_2000..=0xa1_20ff => match a & 0x3f {
+                0x08 => {
+                    let v = (self.cd.host_read(cd::MAIN_ACCESS) >> 8) as u8;
+                    self.cd_irq();
+                    v
+                }
+                0x09 => self.cd.out as u8,
+                r => self.main_reg(r),
+            },
             _ => 0xff,
         }
     }
@@ -131,8 +172,8 @@ impl SubHw {
             0x01 => self.ctrl,
             0x02 => self.wp,
             0x03 => self.bank << 6 | self.mem_mode(),
-            0x04 => self.cd.dd,
-            0x05 => self.cd.ar,
+            0x04 => self.cd.dd & 0xc7,
+            0x05 => 0,
             0x06 => (self.hint >> 8) as u8,
             0x07 => self.hint as u8,
             0x0c => (self.stopwatch >> 8) as u8,
@@ -167,6 +208,7 @@ impl SubHw {
                 if v & 2 != 0 {
                     // 2M: DMNA hands word RAM to the sub-CPU. 1M: requests a swap.
                     self.dmna = true;
+                    self.dmna_2m = true;
                     if !self.mode1m {
                         self.ret = false;
                     }
@@ -174,6 +216,10 @@ impl SubHw {
             }
             0x06 => self.hint = (self.hint & 0xff) | (v as u16) << 8,
             0x07 => self.hint = (self.hint & 0xff00) | v as u16,
+            0x08 => {
+                self.cd.host_read(cd::MAIN_ACCESS);
+                self.cd_irq();
+            }
             0x0e | 0x0f => self.main_flag = v,
             0x10..=0x1f => {
                 let w = &mut self.cmd[(r as usize - 0x10) >> 1];
@@ -196,11 +242,13 @@ impl SubHw {
             0x0e => self.main_flag,
             0x0f => self.sub_flag,
             0x10..=0x2f => self.comm(r),
-            0x04 => self.cd.dd,
-            0x05 => self.cd.ar,
+            0x04 => self.cd.dd & 0xc7,
+            0x05 => 0,
             0x09 => self.cd.out as u8,
             0x0a => (self.cd.dma_addr >> 8) as u8,
             0x0b => self.cd.dma_addr as u8,
+            0x0c => (self.stopwatch >> 8) as u8,
+            0x0d => self.stopwatch as u8,
             0x31 => self.timer_reg,
             0x36 => self.cd.dm,
             0x33 => self.mask,
@@ -237,17 +285,43 @@ impl SubHw {
     fn sub_reg_write(&mut self, r: u32, v: u8) {
         match r {
             0x00 => self.led = v,
-            0x02 => self.wp = v,
+            0x01 => {
+                if v & 1 == 0 {
+                    self.cd.cdc_reset();
+                    self.pcm = Pcm::new();
+                    self.cdd_ctrl = 0;
+                    self.pending &= !0x30;
+                }
+            }
+            // Sub $FF8002 is read-only (`wp` is Main-CPU only); ignore writes so
+            // 16-bit writes to $FF8002 do not wipe Main's write-protect register.
+            0x02 => {}
             0x03 => {
-                self.mode1m = v & 4 != 0;
+                let was_1m = self.mode1m;
+                let want_1m = v & 4 != 0;
                 self.pm = (v >> 3) & 3;
-                if self.mode1m {
-                    // 1M: RET selects which bank the main CPU sees; the swap completes.
+                if want_1m {
+                    self.mode1m = true;
                     self.ret = v & 1 != 0;
                     self.dmna = false;
-                } else if v & 1 != 0 {
-                    self.ret = true;
-                    self.dmna = false;
+                    if self.ret {
+                        self.dmna_2m = false;
+                    }
+                } else {
+                    self.mode1m = false;
+                    let ret = if was_1m {
+                        (v & 1 != 0) || !self.dmna_2m
+                    } else {
+                        self.ret || (v & 1 != 0)
+                    };
+                    if ret {
+                        self.ret = true;
+                        self.dmna = false;
+                        self.dmna_2m = false;
+                    } else {
+                        self.ret = false;
+                        self.dmna = true;
+                    }
                 }
             }
             0x0e | 0x0f => self.sub_flag = v,
@@ -255,8 +329,9 @@ impl SubHw {
                 self.cd.dd = v & 7;
                 self.cd.dma_addr = 0;
                 self.cd.dma_init();
+                self.cd_irq();
             }
-            0x05 => self.cd.ar = v & 0x1f,
+            0x05 => self.cd.ar = v & cd::AR_MASK,
             0x07 => {
                 self.cd.reg_write(v);
                 self.cd_irq();
@@ -267,6 +342,7 @@ impl SubHw {
             }
             0x0a => self.cd.dma_addr = (self.cd.dma_addr & 0xff) | (v as u16) << 8,
             0x0b => self.cd.dma_addr = (self.cd.dma_addr & 0xff00) | v as u16,
+            0x0c | 0x0d => self.stopwatch = 0,
             0x20..=0x2f => {
                 let w = &mut self.stat[(r as usize - 0x20) >> 1];
                 *w = if r & 1 == 0 {
@@ -281,10 +357,8 @@ impl SubHw {
             }
             0x33 => {
                 self.mask = v;
-                if v & 4 == 0 {
-                    self.ifl2 = false;
-                }
-                self.pending &= v;
+                // Only Level 1 (GFX) is cleared when disabled (GPGX `scd.c`).
+                self.pending &= 0xfd | (v & 2);
             }
             0x37 => self.cdd_ctrl = v & 7,
             0x34 | 0x35 => self.cd.fader_write(r == 0x34, v),
@@ -328,6 +402,10 @@ impl SubHw {
         let Some(dest) = self.cd.dma_dest() else {
             return;
         };
+        // Halt DMA while Main-CPU owns the target memory (GPGX `cdc.c`).
+        if (dest == 5 && self.ctrl & 2 != 0) || (dest == 7 && !self.mode1m && self.ret) {
+            return;
+        }
         let (src, n) = self.cd.dma_due(c);
         let base = self.cd.dma_addr as u32;
         for i in 0..n as u32 {
@@ -370,9 +448,14 @@ impl M68kBus for SubBus<'_> {
         let h = &*self.0;
         match a {
             0..=0x7_ffff => h.prg[a as usize],
-            0x8_0000..=0xb_ffff if !h.mode1m && !h.ret => h.word[(a & 0x3ffff) as usize],
+            0x8_0000..=0xb_ffff if h.mode1m => {
+                let b = h.word[wm1(!h.ret, (a >> 1) & 0x1_ffff)];
+                if a & 1 != 0 { b & 0x0f } else { b >> 4 }
+            }
+            0x8_0000..=0xb_ffff if !h.ret => h.word[(a & 0x3_ffff) as usize],
             0xc_0000..=0xd_ffff if h.mode1m => h.word[wm1(!h.ret, a)],
             0xfe_0000..=0xfe_ffff if a & 1 != 0 => h.bram[((a >> 1) & 0x1fff) as usize],
+            0xfe_0000..=0xfe_ffff => 0xff,
             0xff_0000..=0xff_7fff if a & 1 != 0 => h.pcm.read((a >> 1) & 0x1fff),
             0xff_8000..=0xff_ffff => h.sub_reg(a & 0x1ff),
             _ => 0,
@@ -392,7 +475,17 @@ impl M68kBus for SubBus<'_> {
                     h.prg[a as usize] = v;
                 }
             }
-            0x8_0000..=0xb_ffff if !h.mode1m && !h.ret => h.word[(a & 0x3ffff) as usize] = v,
+            0x8_0000..=0xb_ffff if h.mode1m => {
+                let idx = wm1(!h.ret, (a >> 1) & 0x1_ffff);
+                let prev = h.word[idx];
+                let new = if a & 1 != 0 {
+                    (prev & 0xf0) | (v & 0x0f)
+                } else {
+                    (prev & 0x0f) | (v << 4)
+                };
+                h.word[idx] = gfx::prio(h.pm, prev, new);
+            }
+            0x8_0000..=0xb_ffff if !h.ret => h.word[(a & 0x3_ffff) as usize] = v,
             0xc_0000..=0xd_ffff if h.mode1m => h.word[wm1(!h.ret, a)] = v,
             0xfe_0000..=0xfe_ffff if a & 1 != 0 => h.bram[((a >> 1) & 0x1fff) as usize] = v,
             0xff_0000..=0xff_7fff if a & 1 != 0 => h.pcm.write((a >> 1) & 0x1fff, v),
@@ -447,14 +540,15 @@ impl Scd {
                 mode1m: false,
                 ret: true,
                 dmna: false,
+                dmna_2m: false,
                 pm: 0,
                 main_flag: 0,
                 sub_flag: 0,
                 cmd: [0; 8],
                 stat: [0; 8],
                 hint: u16::from_be_bytes([
-                    *bios.get(0x72).unwrap_or(&0),
-                    *bios.get(0x73).unwrap_or(&0),
+                    *bios.get(0x72).unwrap_or(&0xff),
+                    *bios.get(0x73).unwrap_or(&0xff),
                 ]),
                 led: 0,
                 timer_reg: 0,
@@ -557,7 +651,7 @@ impl Scd {
             self.cdd -= CDD_PERIOD;
             h.cd.update(&h.cdd_cmd);
             h.cd_irq();
-            if h.cdd_ctrl & 4 != 0 && h.mask & 0x10 != 0 {
+            if h.cdd_ctrl & 4 != 0 {
                 h.pending |= 0x10;
             }
         }
@@ -570,7 +664,7 @@ impl Scd {
         w.bytes(&h.word);
         w.bytes(&h.bram);
         h.pcm.save(w);
-        for b in [h.ifl2, h.mode1m, h.ret, h.dmna, h.reset_pulse] {
+        for b in [h.ifl2, h.mode1m, h.ret, h.dmna, h.dmna_2m, h.reset_pulse] {
             w.bool(b);
         }
         let bytes = [
@@ -618,8 +712,20 @@ impl Scd {
 
     /// Restore into `self`; RAM is copied in place so frontend pointers stay valid.
     pub fn load(&mut self, r: &mut StateReader) -> bool {
+        self.load_with(r, false)
+    }
+
+    pub fn load_legacy(&mut self, r: &mut StateReader) -> bool {
+        self.load_with(r, true)
+    }
+
+    fn load_with(&mut self, r: &mut StateReader, legacy_cpu: bool) -> bool {
         let mut cpu = self.cpu.clone();
-        cpu.load(r);
+        if legacy_cpu {
+            cpu.load_legacy(r);
+        } else {
+            cpu.load(r);
+        }
         let mut n = SubHw {
             bios: Vec::new(),
             ..self.hw.clone()
@@ -628,8 +734,9 @@ impl Scd {
         r.bytes_into(&mut n.word);
         r.bytes_into(&mut n.bram);
         n.pcm.load(r);
-        [n.ifl2, n.mode1m, n.ret, n.dmna, n.reset_pulse] =
-            [r.bool(), r.bool(), r.bool(), r.bool(), r.bool()];
+        [n.ifl2, n.mode1m, n.ret, n.dmna] = [r.bool(), r.bool(), r.bool(), r.bool()];
+        n.dmna_2m = if legacy_cpu { !n.ret } else { r.bool() };
+        n.reset_pulse = r.bool();
         let mut b = [0u8; 12];
         r.bytes_into(&mut b);
         [

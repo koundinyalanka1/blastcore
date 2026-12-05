@@ -9,7 +9,7 @@ use super::Device;
 
 /// Console the cartridge runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Console {
+pub enum Console {
     MasterSystem,
     MasterSystem2,
     MarkIII,

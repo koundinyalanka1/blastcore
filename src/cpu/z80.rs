@@ -57,6 +57,8 @@ pub fn base_cycles(code: [u8; 4]) -> u32 {
     let i = match code {
         [0xcb, op, ..] => 256 + op as usize,
         [0xed, op, ..] => 512 + op as usize,
+        [0xdd | 0xfd, 0xdd | 0xfd, ..] => return 4,
+        [0xdd | 0xfd, 0xed, op, ..] => return 4 + t[512 + op as usize] as u32,
         [0xdd | 0xfd, 0xcb, _, op] => 1024 + op as usize,
         [0xdd | 0xfd, op, ..] => 768 + op as usize,
         [op, ..] => op as usize,
@@ -490,7 +492,7 @@ impl Z80 {
     }
 
     fn step_inner<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
-        if self.nmi_pending {
+        if self.nmi_pending && !self.ei_delay {
             self.nmi_pending = false;
             self.halted = false;
             self.iff1 = false;
@@ -539,23 +541,22 @@ impl Z80 {
     }
 
     fn exec<B: Z80Bus>(&mut self, bus: &mut B, _prev_q: u8) -> u32 {
+        self.inc_r();
+        let mut op = self.fetch(bus);
         let mut x = Idx::Hl;
         let mut t = 0;
-        let mut op;
-        loop {
-            self.inc_r();
+        if op == 0xdd || op == 0xfd {
+            x = if op == 0xdd { Idx::Ix } else { Idx::Iy };
+            t = 4;
             op = self.fetch(bus);
-            match op {
-                0xdd => {
-                    x = Idx::Ix;
-                    t += 4;
-                }
-                0xfd => {
-                    x = Idx::Iy;
-                    t += 4;
-                }
-                _ => break,
+            if op == 0xdd || op == 0xfd {
+                // Chained DD/FD prefix: act as a 4 T-state NOP and defer interrupts
+                // so an unbounded stream of prefixes cannot hang `step()`.
+                self.pc = self.pc.wrapping_sub(1);
+                self.ei_delay = true;
+                return 4;
             }
+            self.inc_r();
         }
         match op {
             0xcb => t + self.exec_cb(bus, x),
@@ -718,11 +719,11 @@ impl Z80 {
                             self.f = (self.f & (SF | ZF | PF | CF)) | HF | NF | (self.a & XY);
                         }
                         6 => {
-                            self.f = keep | (self.a & XY) | CF;
+                            self.f = keep | ((self.f | self.a) & XY) | CF;
                         }
                         _ => {
                             let c = self.f & CF;
-                            self.f = keep | (self.a & XY) | if c != 0 { HF } else { CF };
+                            self.f = keep | ((self.f | self.a) & XY) | if c != 0 { HF } else { CF };
                         }
                     }
                     4
@@ -1172,9 +1173,15 @@ impl Z80 {
         w.bool(self.ei_delay);
         w.u8(self.q);
         w.u64(self.cycles);
+        w.u16(self.wz);
     }
 
     pub fn load(&mut self, r: &mut StateReader) {
+        self.load_legacy(r);
+        self.wz = r.u16();
+    }
+
+    pub fn load_legacy(&mut self, r: &mut StateReader) {
         self.a = r.u8();
         self.f = r.u8();
         self.b = r.u8();
@@ -1199,6 +1206,7 @@ impl Z80 {
         self.ei_delay = r.bool();
         self.q = r.u8();
         self.cycles = r.u64();
+        self.wz = 0;
     }
 }
 

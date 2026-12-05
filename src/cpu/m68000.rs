@@ -67,6 +67,7 @@ struct AddressError {
     addr: u32,
     write: bool,
     program: bool,
+    not_inst: bool,
 }
 
 type R<T> = Result<T, AddressError>;
@@ -182,9 +183,12 @@ impl M68000 {
         self.a[7] = u32::from(bus.read16(0)) << 16 | u32::from(bus.read16(2));
         self.pc = u32::from(bus.read16(4)) << 16 | u32::from(bus.read16(6));
         self.stopped = false;
-        self.halted = false;
+        self.halted = self.pc & 1 != 0;
+        self.ipl = 0;
         self.ipl_prev = 0;
-        self.total_cycles += 132;
+        self.ir = 0;
+        self.trace_pending = false;
+        self.total_cycles += 40;
     }
 
     // ---------------------------------------------------------------- bus
@@ -230,6 +234,7 @@ impl M68000 {
                 addr,
                 write,
                 program: false,
+                not_inst: false,
             })
         } else {
             Ok(())
@@ -242,6 +247,7 @@ impl M68000 {
                 addr: self.pc,
                 write: false,
                 program: true,
+                not_inst: false,
             });
         }
         let v = bus.read16(self.pc & 0xff_ffff);
@@ -481,13 +487,19 @@ impl M68000 {
     // ---------------------------------------------------------- exceptions
 
     fn exception<B: M68kBus>(&mut self, bus: &mut B, vector: u32) -> R<()> {
+        self.trace_pending = false;
         let old = self.sr;
         self.set_sr((old | 0x2000) & !0x8000);
-        self.push(bus, 4, self.pc)?;
-        self.push(bus, 2, u32::from(old))?;
-        let new_pc = self.rd(bus, vector * 4, 4)?;
-        self.pc = new_pc;
-        Ok(())
+        let r = (|| -> R<()> {
+            self.push(bus, 4, self.pc)?;
+            self.push(bus, 2, u32::from(old))?;
+            let new_pc = self.rd(bus, vector * 4, 4)?;
+            self.jump(new_pc)
+        })();
+        r.map_err(|mut e| {
+            e.not_inst = true;
+            e
+        })
     }
 
     fn trap<B: M68kBus>(&mut self, bus: &mut B, vector: u32, cycles: u32) {
@@ -498,19 +510,23 @@ impl M68000 {
     }
 
     fn address_error<B: M68kBus>(&mut self, bus: &mut B, e: AddressError) {
-        self.cycles += 50;
+        self.trace_pending = false;
+        self.cycles = 50;
         let old = self.sr;
         self.set_sr((old | 0x2000) & !0x8000);
         let fc = if old & 0x2000 != 0 { 4 } else { 0 } | if e.program { 2 } else { 1 };
-        let status = (self.ir & 0xffe0) | if e.write { 0 } else { 0x10 } | fc;
+        let status = (self.ir & 0xffe0)
+            | if e.write { 0 } else { 0x10 }
+            | if e.not_inst { 0x08 } else { 0 }
+            | fc;
         let frame = (|| -> R<()> {
             self.push(bus, 4, self.pc)?;
             self.push(bus, 2, u32::from(old))?;
             self.push(bus, 2, u32::from(self.ir))?;
             self.push(bus, 4, e.addr)?;
             self.push(bus, 2, u32::from(status))?;
-            self.pc = self.rd(bus, 12, 4)?;
-            Ok(())
+            let new_pc = self.rd(bus, 12, 4)?;
+            self.jump(new_pc)
         })();
         if frame.is_err() {
             self.halted = true;
@@ -524,6 +540,7 @@ impl M68000 {
                 addr: pc,
                 write: false,
                 program: true,
+                not_inst: false,
             });
         }
         self.pc = pc;
@@ -546,6 +563,20 @@ impl M68000 {
             && !(level > ((self.sr >> 8) & 7) as u8 || edge7)
             && !self.stopped
     }
+
+    /// Whether `step` would only idle for 4 cycles (halted, or stopped with no
+    /// pending trace or unmasked interrupt).
+    pub fn is_idle(&self) -> bool {
+        if self.halted {
+            return true;
+        }
+        if self.trace_pending {
+            return false;
+        }
+        let level = self.ipl & 7;
+        let edge7 = level == 7 && self.ipl_prev != 7;
+        self.stopped && !(level > ((self.sr >> 8) & 7) as u8 || edge7)
+    }
     /// The opcode the last `step` decoded.
     pub fn opcode(&self) -> u16 {
         self.ir
@@ -558,7 +589,8 @@ impl M68000 {
             self.cycles = 4;
         } else if self.trace_pending {
             self.trace_pending = false;
-            self.trap(bus, 9, 30);
+            self.stopped = false;
+            self.trap(bus, 9, 34);
         } else {
             let level = self.ipl & 7;
             let edge7 = level == 7 && self.ipl_prev != 7;
@@ -570,7 +602,10 @@ impl M68000 {
             } else if self.stopped {
                 self.cycles = 4;
             } else {
-                let trace = self.sr & 0x8000 != 0;
+                // Capture T before execution; any exception raised during the
+                // instruction (illegal, privilege, trap, address error) clears
+                // `trace_pending` via `exception()` / `address_error()`.
+                self.trace_pending = self.sr & 0x8000 != 0;
                 self.inst_pc = self.pc;
                 let result = self.fetch(bus).and_then(|op| {
                     self.ir = op as u16;
@@ -580,8 +615,8 @@ impl M68000 {
                 });
                 if let Err(e) = result {
                     self.address_error(bus, e);
-                } else if trace && !self.halted {
-                    self.trace_pending = true;
+                } else if self.halted {
+                    self.trace_pending = false;
                 }
             }
         }
@@ -590,6 +625,7 @@ impl M68000 {
     }
 
     fn interrupt<B: M68kBus>(&mut self, bus: &mut B, level: u8) {
+        self.trace_pending = false;
         self.cycles += 44;
         let old = self.sr;
         let vector = bus.irq_ack(level).map_or(24 + u32::from(level), u32::from);
@@ -597,10 +633,11 @@ impl M68000 {
         let r = (|| -> R<()> {
             self.push(bus, 4, self.pc)?;
             self.push(bus, 2, u32::from(old))?;
-            self.pc = self.rd(bus, vector * 4, 4)?;
-            Ok(())
+            let new_pc = self.rd(bus, vector * 4, 4)?;
+            self.jump(new_pc)
         })();
-        if let Err(e) = r {
+        if let Err(mut e) = r {
+            e.not_inst = true;
             self.address_error(bus, e);
         }
     }
@@ -702,7 +739,7 @@ impl M68000 {
         if kind == 7 || mode == 1 || !Self::ea_valid(mode, reg) {
             return self.illegal(bus);
         }
-        if mode == 7 && reg >= 2 && !(kind == 6 && reg < 4) {
+        if mode == 7 && reg >= 2 {
             return self.illegal(bus);
         }
         let imm = if sz == 4 {
@@ -842,6 +879,7 @@ impl M68000 {
                 bus.write8(addr.wrapping_add(2 * i) & 0xff_ffff, byte);
             }
         } else {
+            bus.data_pc(self.pc);
             let mut v = 0u32;
             for i in 0..n {
                 v = v << 8 | u32::from(bus.read8(addr.wrapping_add(2 * i) & 0xff_ffff));
@@ -891,6 +929,11 @@ impl M68000 {
         self.set_nz(v, sz);
         self.sr |= x;
         let dst = self.ea(bus, dmode, dreg, sz)?;
+        if sz == 4 && dmode == 4 {
+            let Op::M(addr) = dst else { unreachable!() };
+            self.wr(bus, addr.wrapping_add(2), 2, v & 0xffff)?;
+            return self.wr(bus, addr, 2, v >> 16);
+        }
         self.write_op(bus, dst, sz, v)
     }
 
@@ -1157,7 +1200,7 @@ impl M68000 {
                     return Ok(());
                 }
                 let sz = size_bits(size).unwrap();
-                if !Self::ea_valid(mode, reg) || (mode == 1 && sz == 1) {
+                if mode == 1 || !Self::alterable(mode, reg) {
                     return self.illegal(bus);
                 }
                 let v = self.read_ea(bus, mode, reg, sz)?;
@@ -1210,7 +1253,7 @@ impl M68000 {
             return self.illegal(bus);
         }
         let bound = self.read_ea(bus, mode, reg, 2)? as u16 as i16;
-        self.cycles += 4 + Self::ea_time(mode, reg, false);
+        self.cycles += 6 + Self::ea_time(mode, reg, false);
         let v = self.d[rx] as u16 as i16;
         self.sr &= !(Z | V | C | N);
         if v == 0 {
@@ -1265,7 +1308,7 @@ impl M68000 {
             }
             // The 68000 performs one extra word read after the transfer.
             self.rd(bus, addr, 2)?;
-            if mode == 3 {
+            if mode == 3 && list & (1 << (8 + r)) == 0 {
                 self.a[r] = addr;
             }
         } else {
@@ -1934,9 +1977,17 @@ impl M68000 {
         w.u8(self.ipl);
         w.u8(self.ipl_prev);
         w.u64(self.total_cycles);
+        w.bool(self.trace_pending);
+        w.u16(self.ir);
     }
 
     pub fn load(&mut self, r: &mut StateReader) {
+        self.load_legacy(r);
+        self.trace_pending = r.bool();
+        self.ir = r.u16();
+    }
+
+    pub fn load_legacy(&mut self, r: &mut StateReader) {
         for d in &mut self.d {
             *d = r.u32();
         }
@@ -1951,6 +2002,8 @@ impl M68000 {
         self.ipl = r.u8();
         self.ipl_prev = r.u8();
         self.total_cycles = r.u64();
+        self.trace_pending = false;
+        self.ir = 0;
     }
 }
 

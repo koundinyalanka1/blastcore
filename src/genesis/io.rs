@@ -80,11 +80,16 @@ pub struct Io {
     pub tap: [Tap; 2],
     /// Multitap pads (6-button): Team Player port A = 0-3, port B = 4-7; 4-Way Play = 0-3.
     pub tap_pads: [u16; 8],
+    /// Extra 3-button pads plugged into a Codemasters J-Cart cartridge.
+    pub jcart_pads: [u16; 2],
     /// Team Player TH/TR state and read counter per port (GPGX `teamplayer.c`).
     team: [(u8, u8); 2],
-    /// 4-Way Play TH/TR/TL latch from port B and per-pad 6-button counters.
+    /// 4-Way Play TH/TR/TL latch from port B and per-pad 6-button state.
     latch: u8,
     way_count: [u8; 4],
+    way_timeout: [u8; 4],
+    way_th: [bool; 4],
+    way_latency: [u32; 4],
     /// Sega Activator per port: `buttons` holds the 16 IR sensors; (TH/D0 state, step).
     pub activator: [bool; 2],
     act: [(u8, u8); 2],
@@ -101,6 +106,8 @@ pub struct Io {
     gun_state: u8,
     pub export: bool,
     pub pal: bool,
+    /// Sega CD attached: clears the `!DISK` bit (bit 5) of the version register.
+    pub scd: bool,
 }
 
 /// Power-on serial registers: TxData $FF/$FF/$FB, the rest 0 (GPGX `io_reset`).
@@ -112,21 +119,41 @@ impl Io {
             data: [0; 3],
             serial: SERIAL_RESET,
             th: [true; 2],
+            way_th: [true; 4],
             six_button: [true; 2],
             mice: [Mouse::RESET; 2],
             gun_state: 0x40,
             export,
             pal,
+            scd: false,
             ..Self::default()
         }
     }
 
-    pub fn frame(&mut self) {
+    pub fn reset(&mut self) {
+        self.data = [0; 3];
+        self.ctrl = [0; 3];
+        self.serial = SERIAL_RESET;
+        self.count = [0; 2];
+        self.timeout = [0; 2];
+        self.th = [true; 2];
+        self.latency = [0; 2];
+        self.mice = [Mouse::RESET; 2];
+        self.team = [(0x60, 0); 2];
+        self.latch = 0;
         self.way_count = [0; 4];
+        self.way_timeout = [0; 4];
+        self.way_th = [true; 4];
+        self.way_latency = [0; 4];
+        self.act = [(0x40, 0); 2];
+        self.xe_state = [(0x40, 11, 0); 2];
+        self.gun_state = 0x40;
     }
 
+    pub fn frame(&mut self) {}
+
     pub fn end_frame(&mut self, mclk: u32) {
-        for l in &mut self.latency {
+        for l in self.latency.iter_mut().chain(&mut self.way_latency) {
             *l = l.saturating_sub(mclk);
         }
     }
@@ -160,7 +187,12 @@ impl Io {
     /// Once per line, like GPGX `gamepad_refresh`: the 6-button counter
     /// times out about 1.6 ms after the last TH rise.
     pub fn line(&mut self) {
-        for (n, t) in self.count.iter_mut().zip(&mut self.timeout) {
+        for (n, t) in self
+            .count
+            .iter_mut()
+            .zip(&mut self.timeout)
+            .chain(self.way_count.iter_mut().zip(&mut self.way_timeout))
+        {
             *t += 1;
             if *t > 26 {
                 (*n, *t) = (0, 0);
@@ -177,6 +209,9 @@ impl Io {
         self.team = [(0x60, 0); 2];
         self.latch = 0;
         self.way_count = [0; 4];
+        self.way_timeout = [0; 4];
+        self.way_th = [true; 4];
+        self.way_latency = [0; 4];
     }
 
     pub fn set_activator(&mut self, p: usize, on: bool) {
@@ -288,7 +323,24 @@ impl Io {
 
     fn pad(&self, p: usize) -> u8 {
         let (b, six, n) = (self.buttons[p], self.six_button[p], self.count[p]);
-        self.pad_lines(p, b, six, n)
+        self.pad_lines(self.th[p], self.latency[p], b, six, n)
+    }
+
+    fn way_write(&mut self, i: usize, v: u8, mask: u8) {
+        if mask & 0x40 != 0 {
+            self.way_latency[i] = 0;
+            let hi = v & 0x40 != 0;
+            if hi && !self.way_th[i] && self.way_count[i] < 4 {
+                self.way_count[i] += 1;
+                self.way_timeout[i] = 0;
+            }
+            self.way_th[i] = hi;
+        } else {
+            if !self.way_th[i] {
+                self.way_latency[i] = self.now + 172;
+            }
+            self.way_th[i] = true;
+        }
     }
 
     /// Team Player sequence: handshake, four pad IDs (6B), then RLDU/SACB/MXYZ per pad.
@@ -319,13 +371,8 @@ impl Io {
         *old = state;
     }
 
-    fn pad_lines(&self, p: usize, b: u16, six: bool, n: u8) -> u8 {
-        let line = if self.ctrl[p] & 0x40 != 0 {
-            self.data[p] & 0x40 != 0
-        } else {
-            true
-        };
-        let th = line && self.now >= self.latency[p & 1];
+    fn pad_lines(&self, line: bool, latency: u32, b: u16, six: bool, n: u8) -> u8 {
+        let th = line && self.now >= latency;
         let bit = |m: u16, s: u8| if b & m != 0 { 1u8 << s } else { 0 };
         let pressed = if th {
             let low = if six && n == 3 {
@@ -395,7 +442,7 @@ impl Io {
     }
 
     pub fn version(&self) -> u8 {
-        (self.export as u8) << 7 | (self.pal as u8) << 6 | 0x20
+        (self.export as u8) << 7 | (self.pal as u8) << 6 | if self.scd { 0 } else { 0x20 }
     }
 
     /// Register index = (address >> 1) & 15.
@@ -409,7 +456,13 @@ impl Io {
                     0 if self.tap[0] == Tap::WayPlay && self.latch & 4 != 0 => 0x7c,
                     0 if self.tap[0] == Tap::WayPlay => {
                         let i = self.latch as usize & 3;
-                        self.pad_lines(0, self.tap_pads[i], true, self.way_count[i])
+                        self.pad_lines(
+                            self.way_th[i],
+                            self.way_latency[i],
+                            self.tap_pads[i],
+                            true,
+                            self.way_count[i],
+                        )
                     }
                     1 if self.tap[1] == Tap::WayPlay => 0x7f,
                     1 if self.gun != Gun::None => self.gun_read(),
@@ -432,9 +485,7 @@ impl Io {
         match reg {
             1..=3 => {
                 let p = reg as usize - 1;
-                let old_th = self.data[p] & 0x40;
                 self.data[p] = v;
-                let rise = self.ctrl[p] & 0x40 != 0 && old_th == 0 && v & 0x40 != 0;
                 match p {
                     1 if self.gun == Gun::Justifiers => self.gun_state = v & self.ctrl[1],
                     0 | 1 if self.tap[p] != Tap::None => self.tap_write(p),
@@ -450,10 +501,6 @@ impl Io {
                 }
                 if p < 2 {
                     self.th_update(p);
-                }
-                if p == 0 && rise && self.tap[0] == Tap::WayPlay {
-                    let i = self.latch as usize & 3;
-                    self.way_count[i] = (self.way_count[i] + 1) & 3;
                 }
             }
             7 | 10 | 13 => self.serial[reg as usize - 7] = v,
@@ -492,6 +539,7 @@ impl Io {
         let (v, mask) = (self.data[p], self.ctrl[p]);
         match self.tap[p] {
             Tap::TeamPlayer => self.team_write(p, v, mask),
+            Tap::WayPlay if p == 0 => self.way_write(self.latch as usize & 3, v, mask),
             // Undriven lines float high; UP and DOWN both low latch TH/TR/TL.
             Tap::WayPlay if p == 1 && (v | !mask) & 3 == 0 => self.latch = (v >> 4) & 7,
             _ => {}
@@ -522,9 +570,23 @@ impl Io {
             w.u32(self.latency[p]);
         }
         w.bytes(&self.serial);
+        w.bytes(&self.way_timeout);
+        for i in 0..4 {
+            w.bool(self.way_th[i]);
+            w.u32(self.way_latency[i]);
+        }
     }
 
     pub fn load(&mut self, r: &mut StateReader) {
+        self.load_legacy(r);
+        r.bytes_into(&mut self.way_timeout);
+        for i in 0..4 {
+            self.way_th[i] = r.bool();
+            self.way_latency[i] = r.u32();
+        }
+    }
+
+    pub fn load_legacy(&mut self, r: &mut StateReader) {
         r.bytes_into(&mut self.data);
         r.bytes_into(&mut self.ctrl);
         r.bytes_into(&mut self.count);
@@ -544,7 +606,7 @@ impl Io {
         r.bytes_into(&mut b);
         self.latch = b[0] & 7;
         r.bytes_into(&mut self.way_count);
-        self.way_count = self.way_count.map(|n| n & 3);
+        self.way_count = self.way_count.map(|n| n.min(4));
         r.bytes_into(&mut b);
         self.gun_state = b[0];
         let mut a = [0; 4];
@@ -560,6 +622,9 @@ impl Io {
             self.latency[p] = r.u32();
         }
         r.bytes_into(&mut self.serial);
+        self.way_timeout = [0; 4];
+        self.way_th = [true; 4];
+        self.way_latency = [0; 4];
     }
 }
 

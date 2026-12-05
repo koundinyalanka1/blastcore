@@ -906,3 +906,105 @@ fn ntsc_option_updates_video_pitch_and_preserves_display_aspect() {
         assert_eq!((g.base_width, g.aspect_ratio), (width, aspect));
     }
 }
+
+#[test]
+fn phase5_retired_mem_devices_reset_and_padded_legacy_state() {
+    let _t = Test::new();
+    callbacks();
+    retro_init();
+
+    // 1) Switching SMS -> SG-1000 shrinks RAM and drops SRAM, parking old buffers safely.
+    let sms_rom = include_bytes!("../../tests/roms/sms_smoke.bin");
+    assert!(load_path(sms_rom, Some(c"smoke.sms")));
+    let old_ram = retro_get_memory_data(SYSTEM_RAM) as *const u8;
+    let old_sram = retro_get_memory_data(SAVE_RAM) as *const u8;
+    assert_eq!(retro_get_memory_size(SYSTEM_RAM), 0x2000);
+    assert_eq!(retro_get_memory_size(SAVE_RAM), 0x8000);
+    set_option("blastcore_system_hw", "sg-1000");
+    retro_run();
+    assert_eq!(retro_get_memory_size(SYSTEM_RAM), 0x400);
+    assert_eq!(retro_get_memory_size(SAVE_RAM), 0);
+    // SAFETY: retired buffers stay alive until unload/deinit.
+    let _ = unsafe { (*old_ram, *old_sram) };
+    assert_eq!(core().session.as_ref().unwrap().retired_mem.len(), 2);
+
+    // 2) SMS Master Tap on Port A + Pad on Port B reads Port B from user 4 (not user 1).
+    set_option("blastcore_system_hw", "master system");
+    retro_run();
+    unsafe extern "C" fn tap_input(port: c_uint, device: c_uint, _: c_uint, id: c_uint) -> i16 {
+        if device == DEVICE_JOYPAD {
+            if port == 1 && id == 0 {
+                return 1; // user 1 = Master Tap slot 1 (Port A), NOT Port B
+            }
+            if port == 4 && id == 8 {
+                return 1; // user 4 = Port B Pad button C
+            }
+        }
+        0
+    }
+    retro_set_input_state(Some(tap_input));
+    retro_set_controller_port_device(0, DEVICE_MASTER_TAP);
+    retro_set_controller_port_device(1, DEVICE_JOYPAD);
+    retro_run();
+    {
+        let core = core();
+        let Some(Machine::Ms(m)) = core.session.as_ref().map(|s| &s.machine) else {
+            panic!("SMS session");
+        };
+        assert_eq!(m.hw.tap_pads[1], button::B);
+        assert_eq!(m.hw.buttons[1], button::C);
+    }
+
+    // 3) Mega Mouse clamps motion to -255..=255, maps wheeldown->A / middle->Start,
+    //    and uses Port B's user slot (4) after Port A's Team Player; 4-Way Play survives
+    //    Port B DEVICE_JOYPAD.
+    assert!(load(SMOKE));
+    unsafe extern "C" fn mouse_input(port: c_uint, device: c_uint, _: c_uint, id: c_uint) -> i16 {
+        if port == 4 && device == DEVICE_MOUSE {
+            return match id {
+                0 => 500, // clamped to 255
+                1 => 400, // negated & clamped to -255
+                5 => 1,   // WHEELDOWN -> A
+                6 => 1,   // MIDDLE -> START
+                _ => 0,
+            };
+        }
+        0
+    }
+    retro_set_input_state(Some(mouse_input));
+    retro_set_controller_port_device(0, DEVICE_TEAM_PLAYER);
+    retro_set_controller_port_device(1, DEVICE_MEGA_MOUSE);
+    retro_run();
+    {
+        let core = core();
+        let Some(Machine::Md(g)) = core.session.as_ref().map(|s| &s.machine) else {
+            panic!("MD session");
+        };
+        assert_eq!(g.hw.io.mouse_xy[1], (255, -255));
+        assert_eq!(g.hw.io.buttons[1], button::A | button::START);
+    }
+    retro_set_controller_port_device(0, DEVICE_WAYPLAY);
+    retro_set_controller_port_device(1, DEVICE_JOYPAD);
+    {
+        let core = core();
+        let Some(Machine::Md(g)) = core.session.as_ref().map(|s| &s.machine) else {
+            panic!("MD session");
+        };
+        assert_eq!(g.hw.io.tap, [Tap::WayPlay; 2]);
+    }
+
+    // 4) retro_reset clears LCD buffer; retro_unserialize accepts zero-padded shorter buffers.
+    set_option("blastcore_lcd_filter", "enabled");
+    retro_run();
+    assert!(!core().session.as_ref().unwrap().lcd.is_empty());
+    retro_reset();
+    assert!(core().session.as_ref().unwrap().lcd.is_empty());
+    let size = retro_serialize_size();
+    let mut padded = vec![0u8; size + 64];
+    assert!(retro_serialize(padded.as_mut_ptr().cast(), padded.len()));
+    assert!(retro_unserialize(padded.as_ptr().cast(), padded.len()));
+    // Shorter zero-padded legacy buffer (pretend state_size grew by 64 bytes).
+    core().session.as_mut().unwrap().state_size = size + 64;
+    assert!(retro_unserialize(padded.as_ptr().cast(), size + 64));
+    retro_unload_game();
+}

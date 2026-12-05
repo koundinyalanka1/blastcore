@@ -231,33 +231,39 @@ impl Cheats {
             Machine::Md(g) => {
                 let cd = g.hw.scd.is_some();
                 for c in self.active().filter(|c| Self::is_ram(c, cd)) {
-                    let (ram, index): (&mut Vec<u8>, fn(u32) -> usize) = match c.address {
-                        0xff_0000.. => (&mut g.hw.ram, |a| ((a & 0xffff) ^ 1) as usize),
-                        0x20_0000.. => match g.hw.scd.as_mut() {
-                            Some(s) => (&mut s.hw.word, |a| (a & 0x3_ffff) as usize),
-                            None => continue,
-                        },
-                        _ => match g.hw.scd.as_mut() {
-                            Some(s) => (&mut s.hw.prg, |a| (a & 0x7_ffff) as usize),
-                            None => continue,
-                        },
-                    };
-                    let mut put = |a: u32, v: u8| {
-                        if let Some(b) = ram.get_mut(index(a)) {
-                            *b = v;
+                    let write_byte = |g: &mut crate::genesis::Genesis, a: u32, v: u8| match a {
+                        0xff_0000.. => {
+                            if let Some(b) = g.hw.ram.get_mut(((a & 0xffff) ^ 1) as usize) {
+                                *b = v;
+                            }
+                        }
+                        0x20_0000.. => {
+                            if let Some(s) = g.hw.scd.as_mut() {
+                                let i = s.hw.word_main(a).unwrap_or((a & 0x3_ffff) as usize);
+                                if let Some(b) = s.hw.word.get_mut(i) {
+                                    *b = v;
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(s) = g.hw.scd.as_mut()
+                                && let Some(b) = s.hw.prg.get_mut((a & 0x7_ffff) as usize)
+                            {
+                                *b = v;
+                            }
                         }
                     };
                     if c.data > 0xff {
                         let [hi, lo] = c.data.to_be_bytes();
-                        put(c.address & !1, hi);
-                        put(c.address | 1, lo);
+                        write_byte(g, c.address & !1, hi);
+                        write_byte(g, c.address | 1, lo);
                     } else {
-                        put(c.address, c.data as u8);
+                        write_byte(g, c.address, c.data as u8);
                     }
                 }
             }
             Machine::Ms(m) => {
-                let mask = m.hw.ram.len() - 1;
+                let mask = m.hw.ram_mask;
                 for c in self.active().filter(|c| c.address >= 0xff_0000) {
                     m.hw.ram[c.address as usize & mask] = c.data as u8;
                 }
@@ -454,5 +460,44 @@ mod tests {
         assert!(!c.list.contains_key(&1));
         c.clear();
         assert!(c.list.is_empty());
+    }
+
+    #[test]
+    fn sms_ram_mask_last_rom_patch_and_scd_1m_word_ram_cheats() {
+        // SG-1000 has 1 KiB work RAM (ram_mask = 0x3ff); codes above $C3FF wrap safely.
+        let sg = include_bytes!("../tests/roms/sg_smoke.bin");
+        let mut m = Machine::load(sg, Some("smoke.sg")).unwrap();
+        let mut c = Cheats::default();
+        c.set(0, true, "C405:77", false);
+        c.apply_ram(&mut m);
+        let Machine::Ms(s) = &m else { unreachable!() };
+        assert_eq!(s.hw.ram[5], 0x77);
+
+        // Overlapping SMS ROM codes: later index wins (matching Mega Drive).
+        let mut m = Machine::load(SMS, Some("smoke.sms")).unwrap();
+        let mut c = Cheats::default();
+        c.set(0, true, "111-00F", false);
+        c.set(1, true, "221-00F", false);
+        c.apply_rom(&mut m);
+        let Machine::Ms(s) = &mut m else {
+            unreachable!()
+        };
+        assert_eq!(s.hw.read(0x100), 0x22);
+
+        // Sega CD 1M Word RAM cheat writes through word_main(a), not flat 2M index.
+        let boot = include_bytes!("../tests/roms/scd_boot.bin");
+        let mut g = crate::genesis::Genesis::new_cd(boot, None).unwrap();
+        {
+            let scd = g.hw.scd.as_mut().unwrap();
+            scd.hw.mode1m = true;
+            scd.hw.ret = true;
+        }
+        let mut m = Machine::Md(Box::new(g));
+        let mut c = Cheats::default();
+        c.set(0, true, "200002:00AB", true);
+        c.apply_ram(&mut m);
+        let Machine::Md(g) = &m else { unreachable!() };
+        let scd = g.hw.scd.as_ref().unwrap();
+        assert_eq!(scd.hw.main_peek8(0x20_0002), 0xab);
     }
 }

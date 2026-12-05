@@ -1,4 +1,4 @@
-//! Yamaha OPLL. Each sample advances nine pairs of operators at clock / 72.
+//! Yamaha OPLL (YM2413). Each sample advances nine pairs of operators at clock / 72.
 use super::ym2612::Ym2612;
 use crate::state::{StateReader, StateWriter};
 
@@ -30,7 +30,112 @@ const KSL: [i32; 16] = [
     0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64,
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+/// Hardware cosine LFO PM table indexed by `[fnum >> 6][pm_step]`.
+const LFO_PM: [[i32; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 0, 0, 0, -1, 0, 0, 0],
+    [2, 1, 0, -1, -2, -1, 0, 1],
+    [3, 1, 0, -1, -3, -1, 0, 1],
+    [4, 2, 0, -2, -4, -2, 0, 2],
+    [5, 2, 0, -2, -5, -2, 0, 2],
+    [6, 3, 0, -3, -6, -3, 0, 3],
+    [7, 3, 0, -3, -7, -3, 0, 3],
+];
+
+/// Envelope increment rows (16 beats) for decay/sustain/release/damp.
+const EG_INC: [[u8; 16]; 13] = [
+    // rates 1..12 (sub 0..3)
+    [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+    [0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1],
+    [0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1],
+    // rate 13 (sub 0..3)
+    [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+    [0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+    [0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1],
+    [0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    // rate 14 (sub 0..3)
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2],
+    [1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+    // rate 15
+    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+];
+
+/// Envelope multiplier rows (16 beats) for attack.
+const EG_MUL: [[u8; 16]; 16] = [
+    // rates 1..11 (sub 0..3)
+    [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+    [0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1],
+    [0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1],
+    // rate 12 (sub 0..3)
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2],
+    [1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+    // rate 13 (sub 0..3)
+    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+    [2, 2, 2, 2, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2],
+    [2, 2, 2, 2, 4, 4, 4, 4, 2, 2, 2, 2, 4, 4, 4, 4],
+    [2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+    // rate 14 (sub 0..3)
+    [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+    [4, 4, 4, 4, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4],
+    [4, 4, 4, 4, 8, 8, 8, 8, 4, 4, 4, 4, 8, 8, 8, 8],
+    [4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+];
+
+fn decay_step(rate: u8, ksr: u8, time: u32) -> u8 {
+    if rate == 0 {
+        return 0;
+    }
+    let scaled = ((rate << 2) + ksr).min(63);
+    let shift = 13u32.saturating_sub(u32::from(scaled >> 2));
+    if time & ((1 << shift) - 1) != 0 {
+        return 0;
+    }
+    let row = match scaled {
+        0..=3 => return 0,
+        4..=51 => (scaled & 3) as usize,
+        52..=55 => 4 + (scaled & 3) as usize,
+        56..=59 => 8 + (scaled & 3) as usize,
+        _ => 12,
+    };
+    EG_INC[row][((time >> shift) & 15) as usize]
+}
+
+fn attack_mul(rate: u8, ksr: u8, time: u32) -> u8 {
+    if rate == 0 {
+        return 0;
+    }
+    let scaled = ((rate << 2) + ksr).min(63);
+    if scaled >= 60 {
+        // Rates 15.0..15.3 snap on Damp->Attack and are blocked mid-Attack.
+        return 0;
+    }
+    let shift = if scaled >= 48 {
+        0
+    } else {
+        13u32.saturating_sub(u32::from(scaled >> 2))
+    };
+    // Attack updates on four consecutive ticks per period (`& ~3`).
+    let mask = ((1u32 << shift) - 1) & !3;
+    if time & mask != 0 {
+        return 0;
+    }
+    let row = match scaled {
+        0..=3 => return 0,
+        4..=47 => (scaled & 3) as usize,
+        48..=51 => 4 + (scaled & 3) as usize,
+        52..=55 => 8 + (scaled & 3) as usize,
+        _ => 12 + (scaled & 3) as usize,
+    };
+    EG_MUL[row][((time >> shift) & 15) as usize]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Envelope {
     Off,
     Damp,
@@ -60,79 +165,109 @@ impl Default for Operator {
 }
 
 impl Operator {
-    fn key(&mut self, on: bool, carrier: bool) {
+    fn key(&mut self, on: bool) {
         if on && !self.keyed {
             self.envelope = Envelope::Damp;
         }
-        if !on && self.keyed && carrier {
-            self.envelope = Envelope::Release;
+        if !on && self.keyed {
+            self.envelope = if self.attenuation >= 124 {
+                Envelope::Off
+            } else {
+                Envelope::Release
+            };
         }
         self.keyed = on;
     }
 
+    /// Advance the envelope by one sample. Returns `true` if Damp completed
+    /// (carrier resets both slots' phases).
     fn envelope(
         &mut self,
         patch: &[u8; 8],
         slot: usize,
         pitch: u8,
         sustain: bool,
+        releases: bool,
         time: u32,
-        free_phase: bool,
-    ) {
+    ) -> bool {
         use Envelope::*;
         let flags = patch[slot];
         let ar_dr = patch[4 + slot];
         let sl_rr = patch[6 + slot];
         let held = flags & 32 != 0;
-        let rate = match self.envelope {
-            Off => return,
-            Damp => 12,
-            Attack => ar_dr >> 4,
-            Decay => ar_dr & 15,
-            Sustain if held => 0,
-            Sustain => sl_rr & 15,
-            Release if sustain => 5,
-            Release if held => sl_rr & 15,
-            Release => 7,
-        };
-        let scaled = ((rate << 2) + if flags & 16 != 0 { pitch } else { pitch >> 2 }).min(63);
-        let shift = 13u32.saturating_sub(u32::from(scaled / 4));
-        let step = if rate == 0 || time & ((1 << shift) - 1) != 0 {
-            0
-        } else {
-            // Fractional rates insert extra steps in an eight-tick period.
-            let beat = (time >> shift) & 7;
-            let mask = [0x55u8, 0x57, 0x77, 0x7f][(scaled & 3) as usize];
-            ((mask >> beat) & 1) << (scaled / 4).saturating_sub(13)
-        };
-        if self.envelope == Attack {
-            if scaled >= 60 {
-                self.attenuation = 0;
-            } else if step > 0 {
-                self.attenuation = self.attenuation.saturating_sub(
-                    ((u16::from(self.attenuation) + 1) * u16::from(step)).div_ceil(8) as u8,
-                );
+        let ksr = if flags & 16 != 0 { pitch } else { pitch >> 2 };
+
+        match self.envelope {
+            Off => {
+                self.attenuation = 127;
             }
-            if self.attenuation == 0 {
-                self.envelope = Decay;
-            }
-        } else {
-            self.attenuation = self.attenuation.saturating_add(step).min(127);
-            if self.envelope == Damp && self.attenuation >= 124 {
-                self.envelope = Attack;
-                if !free_phase {
-                    self.phase = 0;
+            Damp => {
+                if self.attenuation >= 124 {
+                    self.envelope = Attack;
+                    let ar = ar_dr >> 4;
+                    if ar != 0 && ((ar << 2) + ksr) >= 60 {
+                        self.attenuation = 0;
+                    }
+                    return true;
                 }
-            } else if self.envelope == Decay && self.attenuation >= (sl_rr >> 4) * 8 {
-                self.envelope = Sustain;
-            } else if self.envelope == Release && self.attenuation == 127 {
-                self.envelope = Off;
+                let step = decay_step(12, ksr, time);
+                self.attenuation = self.attenuation.saturating_add(step).min(127);
+            }
+            Attack => {
+                if self.attenuation == 0 {
+                    self.envelope = Decay;
+                } else {
+                    let mul = attack_mul(ar_dr >> 4, ksr, time);
+                    if mul > 0 {
+                        let a = self.attenuation as i32;
+                        self.attenuation = (a + ((!a * mul as i32) >> 4)).max(0) as u8;
+                    }
+                }
+            }
+            Decay => {
+                let sl = (sl_rr >> 4) * 8;
+                if (self.attenuation & !7) == sl {
+                    self.envelope = Sustain;
+                } else {
+                    let step = decay_step(ar_dr & 15, ksr, time);
+                    self.attenuation = self.attenuation.saturating_add(step).min(127);
+                    if self.attenuation >= 124 {
+                        self.envelope = Off;
+                    }
+                }
+            }
+            Sustain => {
+                if !held {
+                    let step = decay_step(sl_rr & 15, ksr, time);
+                    self.attenuation = self.attenuation.saturating_add(step).min(127);
+                    if self.attenuation >= 124 {
+                        self.envelope = Off;
+                    }
+                }
+            }
+            Release => {
+                // Melody modulators hold their attenuation frozen in Release.
+                if releases {
+                    let rate = if sustain {
+                        5
+                    } else if held {
+                        sl_rr & 15
+                    } else {
+                        7
+                    };
+                    let step = decay_step(rate, ksr, time);
+                    self.attenuation = self.attenuation.saturating_add(step).min(127);
+                    if self.attenuation >= 124 {
+                        self.envelope = Off;
+                    }
+                }
             }
         }
+        false
     }
 
     fn wave(&self, phase: i32, level: u32, half: bool) -> i32 {
-        if self.attenuation >= 124 || (half && phase & 512 != 0) {
+        if self.envelope == Envelope::Off || self.attenuation >= 124 || (half && phase & 512 != 0) {
             return 0;
         }
         // OPLL attenuation steps are four times the size of the OPN steps.
@@ -165,7 +300,10 @@ impl Default for Ym2413 {
 
 impl Ym2413 {
     pub fn write(&mut self, value: u8) {
-        let mut addr = usize::from(self.address & 63);
+        if self.address >= 64 {
+            return;
+        }
+        let mut addr = usize::from(self.address);
         if addr >= 16 && addr & 15 >= 9 {
             addr -= 9;
         }
@@ -178,22 +316,35 @@ impl Ym2413 {
                     let drums = rhythm & 32 != 0 && ch >= 6;
                     let drum_key = drums
                         && rhythm & [[16, 16], [1, 8], [4, 2]][ch.saturating_sub(6)][slot] != 0;
-                    op.key(key || drum_key, slot == 1 || (drums && ch >= 7));
+                    op.key(key || drum_key);
                 }
             }
         }
     }
 
     pub fn clock(&mut self) -> i32 {
-        self.time = self.time.wrapping_add(1);
-        let am_step = (self.time / 64) % 210;
-        let am = am_step.min(210 - am_step) >> 3;
-        let vibrato = [0, 1, 2, 1, 0, -1, -2, -1][(self.time as usize / 1024) & 7];
+        // Advance LFO, evaluate channel outputs, then advance envelopes, phases
+        // and noise (hardware / OPLL sample order).
+        let lfo_t = self.time.wrapping_add(1);
+        let am_idx = (lfo_t / 64) % 210;
+        let am_raw = if am_idx < 7 {
+            0
+        } else if am_idx < 107 {
+            (am_idx - 7) / 4 + 1
+        } else if am_idx < 110 {
+            26
+        } else {
+            25 - (am_idx - 110) / 4
+        };
+        let am = am_raw >> 1;
+        let pm_step = (lfo_t as usize / 1024) & 7;
         let rhythm = self.regs[14] & 32 != 0;
         let mut mix = 0;
-        let hat = self.ops[7][0].phase >> 9;
-        let cym = self.ops[8][1].phase >> 9;
+
+        let hat = self.ops[7][0].phase >> 16;
+        let cym = self.ops[8][1].phase >> 16;
         let metal = ((hat >> 2 ^ hat >> 7) | (hat >> 3 ^ cym >> 5) | (cym >> 3 ^ cym >> 5)) & 1;
+
         for ch in 0..9 {
             let hi = self.regs[32 + ch];
             let fnum = u32::from(self.regs[16 + ch]) + (u32::from(hi & 1) << 8);
@@ -208,29 +359,12 @@ impl Ym2413 {
             } else {
                 self.regs[..8].try_into().unwrap()
             };
-            let mut modulation = 0;
+            // 1-sample modulator delay: carrier sees previous sample's modulator output.
+            let prev_mod = self.feedback[ch][1];
             for slot in 0..2 {
-                let op = &mut self.ops[ch][slot];
+                let op = &self.ops[ch][slot];
                 let flags = patch[slot];
-                let pitch = block * 2 + (fnum >> 8);
-                let free_phase = split && ((ch == 7 && slot == 0) || (ch == 8 && slot == 1));
-                op.envelope(
-                    &patch,
-                    slot,
-                    pitch as u8,
-                    hi & 32 != 0,
-                    self.time,
-                    free_phase,
-                );
-                let pm = if flags & 64 != 0 {
-                    vibrato * (fnum as i32 >> 6) / 2
-                } else {
-                    0
-                };
-                let delta =
-                    (((fnum as i32 * 2 + pm) as u32 * MULT[(flags & 15) as usize]) << block) >> 2;
-                op.phase = (op.phase + delta) & 0x7ffff;
-                let pg = (op.phase >> 9) as i32;
+                let pg = (op.phase >> 16) as i32;
                 let ksl = patch[2 + slot] >> 6;
                 let key_level = if ksl == 0 {
                     0
@@ -256,24 +390,81 @@ impl Ym2413 {
                                 0x34
                             }
                     }
+                    // Snare drum phase derives from hi-hat (ch 7 slot 0), not slot 1.
                     (7, 1) if split => {
-                        (pg & 256) * 2 + (((pg >> 8) & 1) ^ (self.noise as i32 & 1)) * 256
+                        let bit8 = ((hat >> 8) & 1) as i32;
+                        let base = if bit8 != 0 { 0x200 } else { 0x100 };
+                        base ^ ((self.noise as i32 & 1) << 8)
                     }
                     (8, 1) if split => 256 + metal as i32 * 512,
                     (_, 0) if fb != 0 && !split => {
                         pg + (self.feedback[ch].iter().sum::<i32>() >> (9 - fb))
                     }
-                    (_, 1) if !split => pg + 2 * (modulation >> 1),
+                    (_, 1) if !split => pg + 2 * (prev_mod >> 1),
                     _ => pg,
                 };
                 let out = op.wave(phase, level, patch[3] & (8 << slot) != 0);
                 if slot == 0 {
                     self.feedback[ch] = [self.feedback[ch][1], out];
-                    modulation = out;
                 }
                 if slot == 1 || split {
                     mix += if drums { 2 * out } else { out };
                 }
+            }
+        }
+
+        self.time = lfo_t;
+        for ch in 0..9 {
+            let hi = self.regs[32 + ch];
+            let fnum = u32::from(self.regs[16 + ch]) + (u32::from(hi & 1) << 8);
+            let block = u32::from((hi >> 1) & 7);
+            let inst = self.regs[48 + ch];
+            let drums = rhythm && ch >= 6;
+            let patch = if drums {
+                PATCHES[15 + ch - 6]
+            } else if inst >> 4 != 0 {
+                PATCHES[usize::from(inst >> 4) - 1]
+            } else {
+                self.regs[..8].try_into().unwrap()
+            };
+            let pitch = (block * 2 + (fnum >> 8)) as u8;
+            let mut reset_phase = false;
+            for slot in 0..2 {
+                let releases = slot == 1 || drums;
+                let done = self.ops[ch][slot].envelope(
+                    &patch,
+                    slot,
+                    pitch,
+                    hi & 32 != 0,
+                    releases,
+                    self.time,
+                );
+                if done && slot == 1 {
+                    reset_phase = true;
+                }
+            }
+            if reset_phase {
+                self.ops[ch][0].phase = 0;
+                self.ops[ch][1].phase = 0;
+            }
+            for slot in 0..2 {
+                let flags = patch[slot];
+                let mul = MULT[(flags & 15) as usize];
+                let pm = if flags & 64 != 0 {
+                    LFO_PM[((fnum >> 6) & 7) as usize][pm_step]
+                } else {
+                    0
+                };
+                let delta = if pm != 0 {
+                    let bf = ((block << 9) | fnum) as i32 * 2 + pm;
+                    let b = ((bf >> 10) & 7) as u32;
+                    let f = (bf & 0x3ff) as u32;
+                    (f * mul) << (b + 5)
+                } else {
+                    (fnum * mul) << (block + 6)
+                };
+                self.ops[ch][slot].phase =
+                    self.ops[ch][slot].phase.wrapping_add(delta) & 0x03ff_ffff;
             }
         }
         for _ in 0..18 {
@@ -326,7 +517,7 @@ impl Ym2413 {
                     }
                 };
                 op.keyed = r.bool();
-                r.bad |= op.phase > 0x7ffff || op.attenuation > 127;
+                r.bad |= op.phase > 0x03ff_ffff || op.attenuation > 127;
             }
             for sample in feedback {
                 *sample = r.i32();
@@ -344,6 +535,7 @@ mod tests {
         chip.address = reg;
         chip.write(value);
     }
+
     #[test]
     fn user_patch_mirrors_pitch_and_key_release() {
         let mut chip = Ym2413::default();
@@ -373,5 +565,54 @@ mod tests {
             write(&mut chip, 14, 32 | key);
             assert!((0..2048).any(|_| chip.clock() != 0), "rhythm {key}");
         }
+    }
+
+    #[test]
+    fn out_of_range_addresses_are_ignored_and_modulator_freezes_on_release() {
+        let mut chip = Ym2413::default();
+        write(&mut chip, 0x10, 0x55);
+        write(&mut chip, 0x50, 0xaa); // >= 0x40 must not alias onto 0x10
+        assert_eq!(chip.regs[0x10], 0x55);
+
+        // Key on Violin (inst 1), run briefly, then key off: modulator enters
+        // Release and freezes its attenuation.
+        write(&mut chip, 0x30, 0x10);
+        write(&mut chip, 0x10, 0xa3);
+        write(&mut chip, 0x20, 0x19);
+        for _ in 0..200 {
+            chip.clock();
+        }
+        write(&mut chip, 0x20, 0x09);
+        let att_at_off = chip.ops[0][0].attenuation;
+        assert_eq!(chip.ops[0][0].envelope, Envelope::Release);
+        for _ in 0..500 {
+            chip.clock();
+        }
+        assert_eq!(chip.ops[0][0].attenuation, att_at_off);
+    }
+
+    #[test]
+    fn low_octave_odd_fnum_and_vibrato_preserve_fractional_phase() {
+        // Block 0 with ML=0 (0.5x) and odd fnum=1 must still advance phase
+        // without truncating to zero (16-bit fractional accumulator).
+        let mut chip = Ym2413::default();
+        for (r, v) in [0x00, 0x00, 0x3f, 0, 0xf0, 0xf0, 0x0f, 0x0f]
+            .into_iter()
+            .enumerate()
+        {
+            write(&mut chip, r as u8, v);
+        }
+        write(&mut chip, 0x10, 0x01); // fnum = 1, block = 0
+        write(&mut chip, 0x20, 0x10); // key on
+        chip.clock(); // Damp -> Attack, resets phase
+        let p0 = chip.ops[0][1].phase;
+        chip.clock();
+        assert_eq!(chip.ops[0][1].phase.wrapping_sub(p0), 1 << 6);
+
+        // Key-off while already at max attenuation transitions directly to Off.
+        let mut c2 = Ym2413::default();
+        write(&mut c2, 0x20, 0x10);
+        write(&mut c2, 0x20, 0x00);
+        assert_eq!(c2.ops[0][1].envelope, Envelope::Off);
     }
 }

@@ -96,6 +96,7 @@ fn z80_state_round_trip() {
     cpu.ix = 0x1111;
     cpu.alt = [1, 2, 3, 4, 5, 6, 7, 8];
     cpu.im = 2;
+    cpu.wz = 0x4321;
     let mut w = StateWriter::new();
     cpu.save(&mut w);
     let mut back = Z80::new();
@@ -103,6 +104,29 @@ fn z80_state_round_trip() {
     back.load(&mut r);
     assert!(!r.bad && r.at_end());
     assert_eq!(format!("{back:?}"), format!("{cpu:?}"));
+}
+
+#[test]
+fn z80_scf_ccf_and_bounded_dd_prefix_stream() {
+    // SCF preserves prior F & XY OR'd with A & XY.
+    let mut bus = Ram::new(&[0x37, 0x3f, 0xdd, 0xdd, 0xdd, 0xdd], 0);
+    let mut cpu = Z80::new();
+    cpu.a = 0x08;
+    cpu.f = 0x20;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.f, 0x29, "SCF: (F|A)&XY | CF");
+    cpu.a = 0x00;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.f, 0x38, "CCF: keeps F&XY, sets HF from old CF");
+
+    // An unbounded stream of DD prefixes advances 1 byte / 4 T-states per step without hanging.
+    let mut mem = Ram::new(&[], 0);
+    mem.mem.fill(0xdd);
+    let mut cpu = Z80::new();
+    assert_eq!(cpu.step(&mut mem), 4);
+    assert_eq!(cpu.pc, 1);
+    assert_eq!(super::base_cycles([0xdd, 0xdd, 0, 0]), 4);
+    assert_eq!(super::base_cycles([0xdd, 0xed, 0xb0, 0]), 20);
 }
 
 /// Runs a CP/M exerciser (zexdoc/zexall) with a minimal BDOS.

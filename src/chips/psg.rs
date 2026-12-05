@@ -189,9 +189,12 @@ impl Psg {
 
     pub fn load(&mut self, r: &mut StateReader) {
         r.u16s_into(&mut self.tone);
-        self.noise = r.u8();
+        self.noise = r.u8() & 7;
         r.bytes_into(&mut self.vol);
-        self.latch = r.u8();
+        for v in &mut self.vol {
+            *v &= 15;
+        }
+        self.latch = r.u8() & 7;
         r.u16s_into(&mut self.counter);
         for o in self.out.iter_mut() {
             *o = r.bool();

@@ -8,7 +8,7 @@ use super::abi::*;
 use super::environment;
 use super::ntsc::Ntsc;
 use crate::machine::Setup;
-use crate::sms::Model;
+use crate::sms::Console;
 use std::ffi::{CStr, CString, c_uint, c_void};
 use std::ptr;
 use std::sync::OnceLock;
@@ -431,10 +431,13 @@ impl Settings {
         let mut s = Self::default();
         let on = |key| get(key).as_deref() == Some("enabled");
         let hw = get(c"blastcore_system_hw");
-        s.setup.model = match hw.as_deref() {
-            Some("sg-1000" | "sg-1000 II") => Some(Model::Sg1000),
-            Some("mark-III" | "master system" | "master system II") => Some(Model::MasterSystem),
-            Some("game gear") => Some(Model::GameGear),
+        s.setup.console = match hw.as_deref() {
+            Some("sg-1000") => Some(Console::Sg1000),
+            Some("sg-1000 II") => Some(Console::Sg1000II),
+            Some("mark-III") => Some(Console::MarkIII),
+            Some("master system") => Some(Console::MasterSystem),
+            Some("master system II") => Some(Console::MasterSystem2),
+            Some("game gear") => Some(Console::GameGear),
             _ => None,
         };
         let (japan, pal) = match get(c"blastcore_region_detect").as_deref() {

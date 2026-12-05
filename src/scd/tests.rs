@@ -148,7 +148,7 @@ fn cdd_plays_mode1_sectors_into_cdc_for_host_reads_and_prg_dma() {
     assert_eq!(s.hw.pending & 0x20, 0x20, "transfer-end interrupt");
     cdc_w(&mut s, 7, &[0]);
 
-    // DMA to PRG-RAM $1000.
+    // DMA to PRG-RAM $1000: halted while Main-CPU holds BUSREQ (ctrl bit 1).
     s.hw.pending = 0;
     wreg(&mut s, 4, 5);
     wreg(&mut s, 0x0a, 0x02);
@@ -156,6 +156,11 @@ fn cdd_plays_mode1_sectors_into_cdc_for_host_reads_and_prg_dma() {
     cdc_w(&mut s, 2, &[0xff, 0x07]);
     cdc_w(&mut s, 4, &dac.to_le_bytes());
     cdc_w(&mut s, 6, &[0]);
+    s.clock_devices(2048 * 16);
+    assert_eq!(s.hw.cd.dd & 0x80, 0, "PRG DMA halted under Main BUSREQ");
+    assert!(s.hw.prg[0x1000..0x1800].iter().all(|&b| b == 0));
+    // Release Sub-CPU BUSREQ so PRG-RAM DMA proceeds.
+    s.hw.main_write8(0xa1_2001, 1);
     s.clock_devices(1000);
     assert_eq!(s.hw.cd.dd & 0x80, 0, "DMA still running");
     s.clock_devices(2048 * 16);
@@ -296,4 +301,91 @@ fn graphics_asic_draws_a_stamp_line_per_trace_vector() {
         "dots past the stamp"
     );
     assert!(img[0x60..].iter().all(|&b| b == 0xff), "untouched");
+}
+
+#[test]
+fn scd_1m_views_registers_cd_scan_cue_bom_and_constant_state_size() {
+    let mut s = Scd::new(&[0; 0x200], 53_693_175);
+    // Main writes WP ($A12002); Sub 16-bit write to $FF8002 must preserve WP.
+    s.hw.main_write8(0xa1_2002, 0x55);
+    SubBus(&mut s.hw).write16(0xff_8002, 0x0005); // mode1m=1, ret=1
+    assert_eq!(s.hw.wp, 0x55, "Sub write to $FF8002 does not clobber WP");
+    assert!(s.hw.mode1m && s.hw.ret);
+
+    // Main 1M Cell view ($220000-$23FFFF) and Sub 1M Dot view ($080000-$0BFFFF).
+    s.hw.main_write8(0x22_0004, 0xab);
+    assert_eq!(s.hw.main_read8(0x22_0004), 0xab);
+    assert_eq!(s.hw.word[wm1(true, cell_offset(0x22_0004))], 0xab);
+    // Sub owns bank 0 (!ret): dot view writes low nibble with PM priority modes.
+    wreg(&mut s, 3, 0x05); // PM = 0 (replace), mode1m=1, ret=1
+    SubBus(&mut s.hw).write8(0x08_0000, 0x03);
+    SubBus(&mut s.hw).write8(0x08_0001, 0x04);
+    assert_eq!(SubBus(&mut s.hw).read8(0x08_0000), 0x03);
+    assert_eq!(SubBus(&mut s.hw).read8(0x08_0001), 0x04);
+    assert_eq!(s.hw.word[wm1(false, 0)], 0x34);
+    // PM = 1 (underwrite: only writes into pixel 0).
+    wreg(&mut s, 3, 0x0d);
+    SubBus(&mut s.hw).write8(0x08_0000, 0x09); // non-zero destination -> ignored
+    assert_eq!(SubBus(&mut s.hw).read8(0x08_0000), 0x03);
+    // PM = 2 (overwrite: only non-zero source overwrites).
+    wreg(&mut s, 3, 0x15);
+    SubBus(&mut s.hw).write8(0x08_0000, 0x00); // zero source -> ignored
+    assert_eq!(SubBus(&mut s.hw).read8(0x08_0000), 0x03);
+    SubBus(&mut s.hw).write8(0x08_0000, 0x07);
+    assert_eq!(SubBus(&mut s.hw).read8(0x08_0000), 0x07);
+
+    // Stopwatch increments every 384 sub clocks and resets on Sub write.
+    s.clock_devices(TICK * 5);
+    assert_eq!(
+        u16::from_be_bytes([reg(&mut s, 0x0c), reg(&mut s, 0x0d)]),
+        5
+    );
+    wreg(&mut s, 0x0d, 0x99);
+    assert_eq!(
+        u16::from_be_bytes([reg(&mut s, 0x0c), reg(&mut s, 0x0d)]),
+        0
+    );
+
+    // $FF8033 mask write clears only Level 1 pending and preserves Level 2 (ifl2) & Level 3-6.
+    s.hw.pending = 0x3e; // L1..L5 pending
+    s.hw.ifl2 = true;
+    wreg(&mut s, 0x33, 0x00);
+    assert_eq!(s.hw.pending, 0x3c, "only Level 1 cleared");
+    assert!(s.hw.ifl2, "IFL2 preserved");
+
+    // Constant save-state size before and after CD-DA starts, plus CUE BOM/blank lines & CD_SCAN.
+    let cue = "\u{feff}\nFILE a.bin BINARY\n\n  TRACK 01 AUDIO\n    INDEX 0 00:00:00\n    INDEX 1 00:00:02\n";
+    let mut audio = vec![0u8; 40 * 2352];
+    audio[2 * 2352..2 * 2352 + 4].copy_from_slice(&[0x34, 0x12, 0x78, 0x56]);
+    let disc = cd::Disc::cue(cue, |_| Some(audio.clone())).unwrap();
+    let mut out = [0xffu8; 2352];
+    disc.audio(0, 40, &mut out);
+    assert!(out.iter().all(|&b| b == 0), "past track end yields silence");
+    s.insert(Some(disc));
+    let size_before = {
+        let mut w = crate::state::StateWriter::new();
+        s.save(&mut w);
+        w.buf.len()
+    };
+    cdd(&mut s, [3, 0, 0, 0, 0, 2, 0, 2, 0, 0]);
+    for _ in 0..40 {
+        s.clock_devices(CDD_PERIOD);
+        if s.hw.cd.dm == 0 {
+            break;
+        }
+    }
+    assert_eq!(s.hw.cd.dm, 0);
+    let size_after = {
+        let mut w = crate::state::StateWriter::new();
+        s.save(&mut w);
+        w.buf.len()
+    };
+    assert_eq!(size_before, size_after, "constant CD-DA state size");
+    // Fast-forward scan sets dm = 1 and advances LBA.
+    let lba_before = s.hw.cd.lba;
+    let scan_st = cdd(&mut s, [8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(scan_st[0], cd::CD_SCAN);
+    assert_eq!(s.hw.cd.dm, 1);
+    s.clock_devices(CDD_PERIOD);
+    assert!(s.hw.cd.lba > lba_before);
 }

@@ -7,11 +7,20 @@ mod eeprom;
 mod tests;
 pub mod vdp;
 
-use crate::chips::{dc_block::DcBlock, psg, psg::Psg, ym2413::Ym2413};
+#[cfg(test)]
+use crate::chips::blip;
+use crate::chips::{
+    blip::{Blip, Delay},
+    dc_block::DcBlock,
+    psg,
+    psg::Psg,
+    ym2413::Ym2413,
+};
 use crate::cpu::z80::{Z80, Z80Bus};
 use crate::genesis::{NTSC_MCLK, PAL_MCLK, io::button};
 use crate::state::{StateReader, StateWriter};
-use carts::{Board, Console, Region};
+pub use carts::Console;
+use carts::{Board, Region};
 use eeprom::Eeprom;
 use vdp::{Kind, Vdp};
 
@@ -27,8 +36,11 @@ pub(crate) fn power_on_mclk(total_lines: u16, pal: bool) -> u32 {
     (lines * 3420 + 1004) / 7 * 7
 }
 /// Version 6 had no FM, version 7 no output filter, version 8 no EEPROM or
-/// Z80 MEMPTR.
-const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x09";
+/// Z80 MEMPTR, version 9 no band-limited PSG, version 10 single-slot VDP
+/// sprites and no Game Gear I/O registers.
+const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0b";
+
+const GG_IO_RESET: [u8; 6] = [0x00, 0x7f, 0xff, 0x00, 0xff, 0x00];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
@@ -56,6 +68,8 @@ enum AudioWrite {
 #[derive(Clone)]
 pub struct Hw {
     pub model: Model,
+    /// Sega Mark III (Japanese 315-5124 console with FM-70 port decoding).
+    pub mark3: bool,
     /// Game Gear running a cartridge in Master System mode.
     pub gg_sms: bool,
     /// 3-D glasses game: like GPGX, frames for the left lens are not drawn,
@@ -74,7 +88,7 @@ pub struct Hw {
     /// RAM from $2000.
     pub ram: Vec<u8>,
     /// Console RAM mirror mask at $C000-$FFFF.
-    ram_mask: usize,
+    pub(crate) ram_mask: usize,
     pub sram: Vec<u8>,
     rom: Vec<u8>,
     /// ROM size in 1 KiB pages, for the mirrors of boards without a mapper.
@@ -89,6 +103,8 @@ pub struct Hw {
     /// Master System memory control (port $3E): bit 6 disables the
     /// cartridge slot, bit 2 the I/O chip. $A8 is the value the BIOS leaves.
     mem_ctrl: u8,
+    /// Game Gear I/O ports $00-$05 (`io_reg[0..6]`).
+    gg_io: [u8; 6],
     japan: bool,
     pub vdp: Vdp,
     pub psg: Psg,
@@ -154,8 +170,12 @@ impl Device {
 
 impl Hw {
     fn bank(&self, bank: u8, off: u16) -> u8 {
-        let a = bank as usize * 0x4000 + (off as usize & 0x3fff);
-        self.rom[a % self.rom.len()]
+        let pages = (self.rom.len() / 0x4000).max(1);
+        let mut page = bank as usize % pages;
+        if self.mapper == Mapper::Sega && self.ram_ctrl & 3 != 0 {
+            page = (page + ((4 - (self.ram_ctrl as usize & 3)) << 3)) % pages;
+        }
+        self.rom[page * 0x4000 + (off as usize & 0x3fff)]
     }
 
     /// Index in `ram` of an SG-1000 cartridge RAM address (GPGX `sms_cart.c`).
@@ -188,17 +208,25 @@ impl Hw {
         self.dev[p] = d.reset_state();
     }
 
-    /// H counter at the current access, as the TH latch and the Light
-    /// Phaser sample it: GPGX's `cycle2hc32` table, one step per 20 master
+    /// H counter at cycle `cyc` from line start, as the TH latch, SCOL and the
+    /// Light Phaser sample it: GPGX's `cycle2hc32` table, one step per 20 master
     /// clocks counting $85-$93, $E9-$FF, $00-$84 from the line start, read
     /// 530 clocks after the Z80's count (`SMS_CYCLE_OFFSET`).
-    fn h_counter(&self) -> u8 {
-        let k = ((self.access * 15 + 530) % (LINE_CYCLES * 15) / 20) as u8;
+    fn h_counter_at(&self, cyc: u32) -> u8 {
+        let k = ((cyc * 15 + 530) % (LINE_CYCLES * 15) / 20) as u8;
         match k {
             0..=14 => 0x85 + k,
             15..=37 => 0xe9 + (k - 15),
             _ => k - 38,
         }
+    }
+
+    fn h_counter(&self) -> u8 {
+        self.h_counter_at(self.access)
+    }
+
+    fn effective_line(&self) -> u16 {
+        self.early.unwrap_or(self.line)
     }
 
     /// Port pins, active low: UP, DOWN, LEFT, RIGHT, TL, TR, TH.
@@ -390,6 +418,9 @@ impl Hw {
         }
         let rom = match (self.mapper, addr) {
             (_, 0x8000 | 0xa000) if self.tablet.is_some() => return self.tablet_read(addr),
+            (Mapper::Sega, 0xc000..) if self.ram_ctrl & 0x10 != 0 && self.eeprom.is_none() => {
+                return self.sram[addr as usize & 0x3fff];
+            }
             (_, 0xc000..) => return self.ram[addr as usize & self.ram_mask],
             _ if self.mem_ctrl & 0x40 != 0 => return 0xff,
             (Mapper::None, _) => self.plain_rom(addr),
@@ -398,6 +429,9 @@ impl Hw {
                 return self.sram
                     [((self.ram_ctrl as usize >> 2) & 1) * 0x4000 + (addr as usize & 0x3fff)];
             }
+            (Mapper::Codemasters, 0xa000..0xc000) if self.banks[1] & 0x80 != 0 => {
+                return self.sram[addr as usize & 0x3fff];
+            }
             _ => self.bank(self.banks[addr as usize >> 14], addr),
         };
         if self.rom_patches.is_empty() {
@@ -405,6 +439,7 @@ impl Hw {
         }
         self.rom_patches
             .iter()
+            .rev()
             .find(|&&(a, _, compare)| a == addr && compare.is_none_or(|c| c == rom))
             .map_or(rom, |&(_, data, _)| data)
     }
@@ -421,7 +456,12 @@ impl Hw {
         match (self.mapper, addr) {
             (_, 0x6000) if self.tablet.is_some() => self.tablet = Some(((v & 1) ^ 1, true)),
             (_, 0xc000..) => {
-                self.ram[addr as usize & self.ram_mask] = v;
+                if self.mapper == Mapper::Sega && self.ram_ctrl & 0x10 != 0 && self.eeprom.is_none()
+                {
+                    self.sram[addr as usize & 0x3fff] = v;
+                } else {
+                    self.ram[addr as usize & self.ram_mask] = v;
+                }
                 if self.mapper == Mapper::Sega && addr >= 0xfffc {
                     match (addr, &mut self.eeprom) {
                         // EEPROM boards have no cartridge RAM.
@@ -435,6 +475,9 @@ impl Hw {
                 self.sram[((self.ram_ctrl as usize >> 2) & 1) * 0x4000 + (addr as usize & 0x3fff)] =
                     v
             }
+            (Mapper::Codemasters, 0xa000..0xc000) if self.banks[1] & 0x80 != 0 => {
+                self.sram[addr as usize & 0x3fff] = v;
+            }
             (Mapper::Codemasters, 0x0000 | 0x4000 | 0x8000) => self.banks[addr as usize >> 14] = v,
             _ => {}
         }
@@ -444,6 +487,19 @@ impl Hw {
     /// GPGX does not draw.
     fn left_lens(&self) -> bool {
         self.glasses && self.ram.get(0x1ffb).is_some_and(|v| v & 1 != 0)
+    }
+
+    /// Render the next line early when an access occurs at/past the line
+    /// boundary (GPGX `vdp_z80_data_w_ms`, `vdp_z80_data_w_gg`, `vdp_reg_w(8)`).
+    fn late_render(&mut self) {
+        let next = (self.line + 1) % self.vdp.total_lines();
+        if self.early == Some(next) {
+            return;
+        }
+        if next < self.vdp.height() && !self.left_lens() {
+            self.vdp.render_line(next as usize);
+            self.early = Some(next);
+        }
     }
 
     /// GPGX `vdp_z80_ctrl_r`: a status read at the end of a line sees the
@@ -465,6 +521,54 @@ impl Hw {
         self.early = Some(next);
     }
 
+    fn vdp_status_read(&mut self) -> u8 {
+        if self.access >= LINE_CYCLES {
+            self.late_status();
+        }
+        let line = self.effective_line();
+        let hc = self.h_counter_at(self.access + 1);
+        self.vdp.read_status_at(line, hc)
+    }
+
+    fn vdp_data_write(&mut self, v: u8) {
+        if self.vdp.kind != Kind::Tms && self.vdp.code() < 3 && self.access >= LINE_CYCLES {
+            self.late_render();
+        }
+        self.vdp.write_data(v);
+    }
+
+    fn vdp_ctrl_write(&mut self, v: u8) {
+        if self.vdp.kind != Kind::Tms
+            && self.vdp.peek_ctrl_reg(v) == Some(8)
+            && self.access + 1 >= LINE_CYCLES
+        {
+            self.late_render();
+        }
+        let written = self.vdp.write_ctrl(v);
+        if let Some((r, old, d)) = written
+            && self.line < self.vdp.height()
+            && self.access * 15 <= 860
+            && !self.left_lens()
+        {
+            match r {
+                1 if (old ^ d) & 0x40 != 0 => self.vdp.render_line(self.line as usize),
+                2..=4 if self.vdp.regs[1] & 0x40 != 0 => self.vdp.render_line(self.line as usize),
+                5 if self.vdp.regs[1] & 0x40 != 0 => self.vdp.parse_sprites(self.line as i32),
+                7 if (old ^ d) & 0x3f != 0 => self.vdp.remap_line(self.line as usize),
+                _ => {}
+            }
+        }
+    }
+
+    fn v_counter_read(&self) -> u8 {
+        if self.access >= LINE_CYCLES {
+            let next = (self.line + 1) % self.vdp.total_lines();
+            self.vdp.v_counter(next)
+        } else {
+            self.vdp.v_counter(self.line)
+        }
+    }
+
     /// What an unused port reads: the open bus on the original Master
     /// System, $FF elsewhere (GPGX `z80_unused_port_r`).
     fn unused_port(&self) -> u8 {
@@ -472,17 +576,38 @@ impl Hw {
     }
 
     fn read_port(&mut self, port: u8) -> u8 {
+        if self.model == Model::Sg1000 {
+            return match port & 0xc1 {
+                0x80 => self.vdp.read_data(),
+                0x81 => self.vdp_status_read(),
+                0xc0 => self.pad_dc(),
+                0xc1 => self.pad_dd(),
+                _ => 0xff,
+            };
+        }
         if self.model == Model::GameGear && !self.gg_sms && port < 7 {
             return match port {
                 0 => {
                     let start = self.buttons[0] & button::START != 0;
                     (!start as u8) << 7 | (!self.japan as u8) << 6
                 }
-                1..=5 => [0x7f, 0xff, 0x00, 0xff, 0x00][port as usize - 1],
+                1 => (self.gg_io[1] & !(self.gg_io[2] & 0x7f)) | (self.gg_io[2] & 0x7f),
+                2..=5 => self.gg_io[port as usize],
                 _ => 0xff,
             };
         }
-        if self.model == Model::MasterSystem && port >= 0xc0 {
+        if self.mark3 && port >= 0xc0 {
+            if self.fm_enabled && port & 4 == 0 {
+                // FM-70 automatically disables the I/O ports on read (GPGX `z80_m3_port_r`).
+                return 0xf8 | (self.audio_control & 1);
+            }
+            return if port & 1 == 0 {
+                self.pad_dc()
+            } else {
+                self.pad_dd()
+            };
+        }
+        if self.model == Model::MasterSystem && !self.mark3 && port >= 0xc0 {
             if self.japan {
                 if port == 0xf2 {
                     return self.audio_control & 3;
@@ -510,19 +635,10 @@ impl Hw {
         let gg = self.model == Model::GameGear;
         match port & 0xc1 {
             0xc0 | 0xc1 if gg && !matches!(port, 0xc0 | 0xc1 | 0xdc | 0xdd) => 0xff,
-            0x40 if self.access >= LINE_CYCLES => {
-                let next = (self.line + 1) % self.vdp.total_lines();
-                self.vdp.v_counter(next)
-            }
-            0x40 => self.vdp.v_counter(self.line),
+            0x40 => self.v_counter_read(),
             0x41 => self.h_latch.unwrap_or_else(|| self.h_counter()),
             0x80 => self.vdp.read_data(),
-            0x81 => {
-                if self.access >= LINE_CYCLES {
-                    self.late_status();
-                }
-                self.vdp.read_status()
-            }
+            0x81 => self.vdp_status_read(),
             0xc0 | 0xc1 if self.mem_ctrl & 4 != 0 => 0xff,
             0xc0 => self.pad_dc(),
             0xc1 => self.pad_dd(),
@@ -531,18 +647,34 @@ impl Hw {
     }
 
     fn write_port(&mut self, port: u8, v: u8) {
+        if self.model == Model::Sg1000 {
+            match port & 0xc1 {
+                0x40 | 0x41 => {
+                    self.audio_write = Some(AudioWrite::Psg(v));
+                    // SG-1000: the SN76489AN READY pin holds Z80 WAIT for 32 clocks.
+                    self.line_cycle += 32;
+                }
+                0x80 => self.vdp_data_write(v),
+                0x81 => self.vdp_ctrl_write(v),
+                _ => {}
+            }
+            return;
+        }
         if self.model == Model::GameGear && !self.gg_sms && port < 7 {
-            if port == 6 {
-                self.audio_write = Some(AudioWrite::Stereo(v));
+            match port {
+                1..=3 => self.gg_io[port as usize] = v,
+                5 => self.gg_io[5] = v & 0xf8,
+                6 => self.audio_write = Some(AudioWrite::Stereo(v)),
+                _ => {}
             }
             return;
         }
         if self.fm_enabled
             && port >= 0xc0
-            && (if self.japan {
-                (0xf0..=0xf2).contains(&port)
-            } else {
+            && (if self.mark3 || !self.japan {
                 port & 4 == 0
+            } else {
+                (0xf0..=0xf2).contains(&port)
             })
         {
             match port & 3 {
@@ -553,6 +685,11 @@ impl Hw {
             return;
         }
         match port & 0xc1 {
+            // Mark III has no memory/I/O control ports at $00-$3F.
+            0x00 | 0x01 if self.mark3 => {}
+            // Japanese SMS (315-5297) decodes only $3E/$3F in $00-$3F (GPGX `z80_ms_port_w`).
+            0x00 | 0x01
+                if self.model == Model::MasterSystem && self.japan && (port & 0xfe) != 0x3e => {}
             0x00 if self.model == Model::MasterSystem => self.mem_ctrl = v,
             // The Game Gear I/O chip decodes only $3F (G-LOC writes others).
             0x01 if self.model == Model::GameGear && port != 0x3f => {}
@@ -583,15 +720,9 @@ impl Hw {
                     s.0 = next;
                 }
             }
-            0x40 | 0x41 => {
-                self.audio_write = Some(AudioWrite::Psg(v));
-                // SG-1000: the SN76489AN READY pin holds Z80 WAIT for 32 clocks.
-                if self.model == Model::Sg1000 {
-                    self.line_cycle += 32;
-                }
-            }
-            0x80 => self.vdp.write_data(v),
-            0x81 => self.vdp.write_ctrl(v),
+            0x40 | 0x41 => self.audio_write = Some(AudioWrite::Psg(v)),
+            0x80 => self.vdp_data_write(v),
+            0x81 => self.vdp_ctrl_write(v),
             _ => {}
         }
     }
@@ -604,7 +735,10 @@ pub struct Sms {
     pal: bool,
     debt: u32,
     psg_acc: u32,
-    mix: (i32, i32, u32),
+    sample_cyc: u32,
+    fm_sum: i32,
+    psg_blip: Blip,
+    fm_delay: Delay,
     pause: bool,
     /// The AC-coupled output stage.
     pub hp: DcBlock,
@@ -617,6 +751,8 @@ pub struct Sms {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub model: Option<Model>,
+    /// Specific console hardware; takes precedence over `model` when set.
+    pub console: Option<Console>,
     /// Japanese (`true`) or export (`false`) console.
     pub japan: Option<bool>,
     /// 50 Hz (`true`) or 60 Hz video timing.
@@ -673,13 +809,17 @@ impl Sms {
             },
             |c| c.console,
         );
-        let console = match force.model {
-            None => auto,
-            Some(Model::GameGear) if auto == Console::GameGear => auto,
-            Some(Model::GameGear) => Console::GameGearSms,
-            Some(Model::MasterSystem) => Console::MasterSystem2,
-            Some(Model::Sg1000) => Console::Sg1000,
+        let console = match (force.console, force.model) {
+            (Some(Console::GameGear), _) if auto == Console::GameGear => auto,
+            (Some(Console::GameGear), _) => Console::GameGearSms,
+            (Some(c), _) => c,
+            (None, None) => auto,
+            (None, Some(Model::GameGear)) if auto == Console::GameGear => auto,
+            (None, Some(Model::GameGear)) => Console::GameGearSms,
+            (None, Some(Model::MasterSystem)) => Console::MasterSystem2,
+            (None, Some(Model::Sg1000)) => Console::Sg1000,
         };
+        let mark3 = console == Console::MarkIII;
         let (model, ram_size) = match console {
             Console::Sg1000 => (Model::Sg1000, 0x400),
             Console::Sg1000II => (Model::Sg1000, 0x800),
@@ -725,7 +865,9 @@ impl Sms {
         let japan = force.japan.unwrap_or(match region {
             Some(r) => r == Region::Japan,
             None => {
-                model == Model::Sg1000 || header.is_none_or(|o| matches!(data[o + 15] >> 4, 3 | 5))
+                mark3
+                    || model == Model::Sg1000
+                    || header.is_none_or(|o| matches!(data[o + 15] >> 4, 3 | 5))
             }
         });
         let pal = force.pal.unwrap_or(region == Some(Region::Europe));
@@ -737,10 +879,23 @@ impl Sms {
             Model::GameGear if gg_sms => Kind::GgSms,
             Model::GameGear => Kind::Gg,
         };
+        let initial_banks = if mapper == Mapper::Codemasters {
+            [0, 1, 0]
+        } else {
+            [0, 1, 2]
+        };
+        let mut vdp = if mark3 {
+            Vdp::new_mark3(pal)
+        } else {
+            Vdp::new(kind, pal)
+        };
+        // The original Master System and the Mark III have the 315-5124 VDP.
+        vdp.sms1 = matches!(console, Console::MasterSystem | Console::MarkIII);
         let mut sms = Self {
             z80: Z80::new(),
             hw: Hw {
                 model,
+                mark3,
                 gg_sms,
                 glasses: cart.is_some_and(|c| c.glasses),
                 open_bus: console == Console::MasterSystem,
@@ -755,12 +910,13 @@ impl Sms {
                 mapper,
                 board,
                 eeprom: (board == Board::Eeprom).then(Eeprom::default),
-                banks: [0, 1, 2],
+                banks: initial_banks,
                 ram_ctrl: 0,
                 io_ctrl: 0xff,
                 mem_ctrl: 0xa8,
+                gg_io: GG_IO_RESET,
                 japan,
-                vdp: Vdp::new(kind, pal),
+                vdp,
                 psg: Psg::new(),
                 fm: Ym2413::default(),
                 fm_auto,
@@ -798,26 +954,23 @@ impl Sms {
             pal,
             debt: 0,
             psg_acc: 0,
-            mix: (0, 0, 0),
+            sample_cyc: 0,
+            fm_sum: 0,
+            psg_blip: Blip::new(),
+            fm_delay: Delay::new(),
             pause: false,
             hp: DcBlock::new(0),
             audio: Vec::new(),
             frames: 0,
         };
-        // The original Master System and the Mark III have the 315-5124 VDP.
-        sms.hw.vdp.sms1 = matches!(console, Console::MasterSystem | Console::MarkIII);
+        // Japanese SMS/Mark III RAM powers up with $F0, which some Korean games rely on.
+        if model == Model::MasterSystem && japan {
+            sms.hw.ram.fill(0xf0);
+        }
         sms.reset();
         // GPGX powers the Z80 on with every register pair cleared except F,
         // which holds the zero flag, and SP at $DFF0 as the BIOS leaves it.
         (sms.z80.a, sms.z80.f, sms.z80.sp) = (0, 0x40, 0xdff0);
-        if model == Model::MasterSystem {
-            // Japanese RAM powers up with $F0, which some Korean games rely on.
-            if japan {
-                sms.hw.ram.fill(0xf0);
-            }
-            // Without a BIOS, mirror the port $3E value the BIOS leaves at $C000.
-            sms.hw.ram[0] = 0xa8;
-        }
         Ok(sms)
     }
 
@@ -827,24 +980,49 @@ impl Sms {
         self.z80.reset();
         (self.z80.a, self.z80.f, self.z80.sp) = (a, f, sp);
         let h = &mut self.hw;
-        h.banks = [0, 1, 2];
+        h.banks = if h.mapper == Mapper::Codemasters {
+            [0, 1, 0]
+        } else {
+            [0, 1, 2]
+        };
         h.ram_ctrl = 0;
         h.io_ctrl = 0xff;
         h.mem_ctrl = 0xa8;
+        h.gg_io = GG_IO_RESET;
+        if h.model == Model::MasterSystem && !h.mark3 {
+            // Without a BIOS, mirror the port $3E value the BIOS leaves at $C000.
+            h.ram[0] = 0xa8;
+        }
+        if let Some(e) = &mut h.eeprom {
+            *e = Eeprom::default();
+        }
         // Port $7F reads the latched H counter, 0 until TH or the gun latch
         // it (GPGX `vdp_reset`).
         // The Phaser's first hit latches (GPGX `lightgun_reset`).
         (h.dev, h.phaser, h.h_latch) = (h.devices.map(Device::reset_state), 1, Some(0));
         h.early = None;
+        h.bus = 0xff;
+        h.line = 0;
+        h.line_cycle = 0;
+        h.access = 0;
+        h.audio_write = None;
         if h.tablet.is_some() {
             (h.tablet, h.analog[0]) = (Some(TABLET_RESET), (128, 128));
         }
         let (sprite_limit, sms1) = (h.vdp.sprite_limit, h.vdp.sms1);
-        h.vdp = Vdp::new(h.vdp.kind, self.pal);
+        h.vdp = if h.mark3 {
+            Vdp::new_mark3(self.pal)
+        } else {
+            Vdp::new(h.vdp.kind, self.pal)
+        };
         (h.vdp.sprite_limit, h.vdp.sms1) = (sprite_limit, sms1);
         // The PSG's first tick falls at time 0 (`Psg::new`).
         self.psg_acc = 16;
-        self.mix = (0, 0, 0);
+        self.sample_cyc = 0;
+        self.fm_sum = 0;
+        self.psg_blip.clear();
+        self.fm_delay.clear();
+        self.pause = false;
         self.audio.clear();
         h.psg = if h.model == Model::Sg1000 {
             Psg::new_discrete()
@@ -955,6 +1133,9 @@ impl Sms {
                         let at = (self.hw.access - start).clamp(1, c) - 1;
                         self.clock_audio(at);
                         self.hw.write_sound(w);
+                        if matches!(w, AudioWrite::Psg(_) | AudioWrite::Stereo(_)) {
+                            self.push_psg();
+                        }
                         self.clock_audio(c - at + wait);
                     }
                     None => self.clock_audio(c + wait),
@@ -980,38 +1161,73 @@ impl Sms {
         crate::cpu::z80::base_cycles(code)
     }
 
-    fn clock_audio(&mut self, cycles: u32) {
-        self.psg_acc += cycles;
-        while self.psg_acc >= 16 {
+    fn push_psg(&mut self) {
+        let (l, r) = self.hw.psg.output();
+        self.psg_blip.set(
+            psg::to_mix(l),
+            psg::to_mix(r),
+            self.sample_cyc,
+            SAMPLE_CYCLES,
+        );
+    }
+
+    fn clock_audio(&mut self, mut cycles: u32) {
+        if self.psg_acc >= 16 {
             self.psg_acc -= 16;
             self.hw.psg.tick();
-            let h = &mut self.hw;
-            let (mut l, mut r) = h.psg.output();
-            if h.fm_enabled {
-                h.fm_cycles += 16;
-                if h.fm_cycles >= 72 {
-                    h.fm_cycles -= 72;
-                    h.fm_sample = h.fm.clock();
-                }
-                if h.japan && h.audio_control.wrapping_add(1) & 2 != 0 {
-                    (l, r) = (0, 0);
-                }
-                if h.audio_control & 1 != 0 {
-                    l += h.fm_sample;
-                    r += h.fm_sample;
+            self.push_psg();
+        }
+        while cycles > 0 {
+            let to_psg = 16 - self.psg_acc;
+            let to_sample = SAMPLE_CYCLES - self.sample_cyc;
+            let to_fm = if self.hw.fm_enabled {
+                72 - self.hw.fm_cycles as u32
+            } else {
+                u32::MAX
+            };
+            let step = cycles.min(to_psg).min(to_sample).min(to_fm);
+            cycles -= step;
+            self.psg_acc += step;
+            self.sample_cyc += step;
+            if self.hw.fm_enabled {
+                self.fm_sum += self.hw.fm_sample * step as i32;
+                self.hw.fm_cycles += step as u8;
+                if self.hw.fm_cycles >= 72 {
+                    self.hw.fm_cycles -= 72;
+                    self.hw.fm_sample = self.hw.fm.clock();
                 }
             }
-            self.mix = (self.mix.0 + l, self.mix.1 + r, self.mix.2 + 1);
-            if self.mix.2 == SAMPLE_CYCLES / 16 {
-                // GPGX's level, measured: 4,200 per PSG channel at full volume;
-                // the YM2413 keeps its level relative to the PSG.
-                let n = self.mix.2 as i32;
-                let (l, r) = self
-                    .hp
-                    .output(psg::to_mix(self.mix.0 / n), psg::to_mix(self.mix.1 / n));
-                self.audio.push(l);
-                self.audio.push(r);
-                self.mix = (0, 0, 0);
+            if self.sample_cyc >= SAMPLE_CYCLES {
+                self.sample_cyc -= SAMPLE_CYCLES;
+                let (mut l, mut r) = self.psg_blip.step();
+                let h = &self.hw;
+                let fm_in = if h.fm_enabled && h.audio_control & 1 != 0 {
+                    psg::to_mix(self.fm_sum / SAMPLE_CYCLES as i32)
+                } else {
+                    0
+                };
+                let (fm, _) = self.fm_delay.push((fm_in, 0));
+                if h.fm_enabled {
+                    let mute_psg = if h.mark3 {
+                        h.audio_control & 1 != 0
+                    } else {
+                        h.japan && h.audio_control.wrapping_add(1) & 2 != 0
+                    };
+                    if mute_psg {
+                        (l, r) = (0, 0);
+                    }
+                    l += fm;
+                    r += fm;
+                }
+                self.fm_sum = 0;
+                let (ol, or) = self.hp.output(l, r);
+                self.audio.push(ol);
+                self.audio.push(or);
+            }
+            if self.psg_acc >= 16 {
+                self.psg_acc -= 16;
+                self.hw.psg.tick();
+                self.push_psg();
             }
         }
     }
@@ -1034,11 +1250,11 @@ impl Sms {
         w.bytes(&[axis, busy as u8]);
         h.vdp.save(&mut w);
         h.psg.save(&mut w);
-        for v in [self.debt, self.psg_acc, self.mix.2] {
+        for v in [self.debt, self.psg_acc, self.sample_cyc] {
             w.u32(v);
         }
-        w.i32(self.mix.0);
-        w.i32(self.mix.1);
+        w.i32(self.fm_sum);
+        w.i32(0);
         w.bool(self.pause);
         w.u64(self.frames);
         w.u8(h.audio_control);
@@ -1046,26 +1262,45 @@ impl Sms {
         w.i32(h.fm_sample);
         h.fm.save(&mut w);
         self.hp.save(&mut w);
-        w.u16(self.z80.wz);
         if let Some(e) = &h.eeprom {
             e.save(&mut w);
         }
+        self.psg_blip.save(&mut w);
+        self.fm_delay.save(&mut w);
+        w.bytes(&h.gg_io);
         w.buf
     }
 
     /// Restore a state; RAM allocations keep their addresses for frontends.
     pub fn load_state(&mut self, data: &[u8]) -> bool {
+        self.load_state_inner(data, false)
+    }
+
+    /// Restore a state that may carry trailing zero padding (e.g. a legacy
+    /// state stored in a fixed-size frontend buffer).
+    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
+    pub(crate) fn load_state_padded(&mut self, data: &[u8]) -> bool {
+        self.load_state_inner(data, true)
+    }
+
+    fn load_state_inner(&mut self, data: &[u8], allow_zero_pad: bool) -> bool {
         let version = match data.get(..8) {
             Some(m) if m[..7] == STATE_MAGIC[..7] => m[7],
             _ => return false,
         };
-        if !(6..=9).contains(&version) {
+        if !(6..=11).contains(&version) {
             return false;
         }
         let legacy = version == 6;
         let mut r = StateReader::new(&data[8..]);
+        let rom = std::mem::take(&mut self.hw.rom);
         let mut next = self.clone();
-        next.z80.load(&mut r);
+        self.hw.rom = rom;
+        if version >= 10 {
+            next.z80.load(&mut r);
+        } else {
+            next.z80.load_legacy(&mut r);
+        }
         let h = &mut next.hw;
         r.bytes_into(&mut h.ram);
         r.bytes_into(&mut h.sram);
@@ -1075,7 +1310,7 @@ impl Sms {
         h.mem_ctrl = r.u8();
         let mut b = [0; 7];
         r.bytes_into(&mut b);
-        h.dev = [(b[0], b[1] % 3), (b[2], b[3])];
+        h.dev = [(b[0], b[1]), (b[2], b[3])];
         h.phaser = b[4] & 1;
         h.h_latch = (b[6] != 0).then_some(b[5]);
         let mut t = [0; 2];
@@ -1083,13 +1318,24 @@ impl Sms {
         if h.tablet.is_some() {
             h.tablet = Some((t[0] & 1, t[1] != 0));
         }
-        h.vdp.load(&mut r);
+        if version >= 11 {
+            h.vdp.load(&mut r);
+        } else {
+            h.vdp.load_legacy(&mut r);
+        }
         h.psg.load(&mut r);
         next.debt = r.u32();
         next.psg_acc = r.u32();
-        next.mix.2 = r.u32();
-        next.mix.0 = r.i32();
-        next.mix.1 = r.i32();
+        let third = r.u32();
+        let a = r.i32();
+        let _ = r.i32();
+        if version >= 10 {
+            next.sample_cyc = third;
+            next.fm_sum = a;
+        } else {
+            next.sample_cyc = (third.min(4)) * 16;
+            next.fm_sum = 0;
+        }
         next.pause = r.bool();
         if version < 9 {
             r.bool(); // the first-frame flag
@@ -1111,7 +1357,9 @@ impl Sms {
         if version >= 8 {
             next.hp.load(&mut r);
         }
-        next.z80.wz = if version >= 9 { r.u16() } else { 0 };
+        if version == 9 {
+            next.z80.wz = r.u16();
+        }
         let h = &mut next.hw;
         if let Some(e) = &mut h.eeprom {
             *e = Eeprom::default();
@@ -1119,16 +1367,27 @@ impl Sms {
                 e.load(&mut r);
             }
         }
+        next.psg_blip.clear();
+        next.fm_delay.clear();
+        if version >= 10 {
+            next.psg_blip.load(&mut r);
+            next.fm_delay.load(&mut r);
+        }
+        next.hw.gg_io = GG_IO_RESET;
+        if version >= 11 {
+            r.bytes_into(&mut next.hw.gg_io);
+        }
         if r.bad
-            || !r.at_end()
+            || (!r.at_end() && !(allow_zero_pad && r.trailing_zero()))
             || next.debt > 313 * LINE_CYCLES
             || next.psg_acc > 16
-            || next.mix.2 >= SAMPLE_CYCLES / 16
+            || next.sample_cyc >= SAMPLE_CYCLES
         {
             return false;
         }
         self.hw.ram.copy_from_slice(&next.hw.ram);
         self.hw.sram.copy_from_slice(&next.hw.sram);
+        next.hw.rom = std::mem::take(&mut self.hw.rom);
         next.hw.ram = std::mem::take(&mut self.hw.ram);
         next.hw.sram = std::mem::take(&mut self.hw.sram);
         next.audio = std::mem::take(&mut self.audio);

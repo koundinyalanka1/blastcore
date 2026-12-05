@@ -131,7 +131,7 @@ static void video(const void *data, unsigned w, unsigned h, size_t pitch) {
                 uint32_t p; memcpy(&p, row + x * 4, 4);
                 r = p >> 16 & 255; g = p >> 8 & 255; b = p & 255;
                 if (cur->md_levels) { r = (r * 14 + 127) / 255; g = (g * 14 + 127) / 255; b = (b * 14 + 127) / 255; }
-                else { r >>= 4; g >>= 4; b >>= 4; }
+                else { r = ((r * 31 + 127) / 255) >> 1; g = ((g * 63 + 127) / 255) >> 2; b = ((b * 31 + 127) / 255) >> 1; }
             } else {
                 uint16_t p; memcpy(&p, row + x * 2, 2);
                 if (cur->format == 2) { r = p >> 12; g = p >> 7 & 15; b = p >> 1 & 15; } /* RGB565 */
@@ -231,7 +231,7 @@ static void fft(double *re, double *im, unsigned n) {
 static bool measure(const struct core *c, struct measure *m) {
     static double re[NFFT_MAX], im[NFFT_MAX];
     if (c->total < c->win) return false;
-    double mean[2] = {0, 0}, sw = 0, ms[2] = {0, 0};
+    double mean[2] = {0, 0}, sw = 0;
     unsigned long long start = c->total - c->win;
     for (unsigned i = 0; i < c->win; ++i)
         for (int ch = 0; ch < 2; ++ch) mean[ch] += c->hist[(start + i) & (HIST - 1)][ch];
@@ -240,10 +240,11 @@ static bool measure(const struct core *c, struct measure *m) {
         if (i >= c->win) { re[i] = im[i] = 0; continue; }
         const float *s = c->hist[(start + i) & (HIST - 1)];
         double w = c->hann[i], l = (s[0] - mean[0]) * w, r = (s[1] - mean[1]) * w;
-        re[i] = l; im[i] = r; ms[0] += l * l; ms[1] += r * r; sw += w * w;
+        re[i] = l; im[i] = r; sw += w * w;
     }
     fft(re, im, c->nfft); /* left in the real part, right in the imaginary part */
     memset(m->band, 0, sizeof m->band);
+    double bp[2] = {0, 0};
     for (unsigned k = 1; k < c->nfft / 2; ++k) {
         int b = c->band_of[k];
         if (b < 0) continue;
@@ -251,10 +252,14 @@ static bool measure(const struct core *c, struct measure *m) {
         double lr = (re[k] + re[j]) / 2, li = (im[k] - im[j]) / 2;
         double rr = (im[k] + im[j]) / 2, ri = (re[j] - re[k]) / 2;
         double pl = lr * lr + li * li, pr = rr * rr + ri * ri, u = c->band_t[k];
+        bp[0] += pl; bp[1] += pr;
         m->band[0][b] += pl * (1 - u); m->band[0][b + 1] += pl * u;
         m->band[1][b] += pr * (1 - u); m->band[1][b + 1] += pr * u;
     }
-    for (int ch = 0; ch < 2; ++ch) m->level[ch] = 10 * log10(ms[ch] / sw / (32768.0 * 32768.0) + 1e-12);
+    /* Audible-band (50 Hz..16 kHz) RMS via Parseval's theorem, so ultrasonic
+     * energy above 16 kHz does not skew level comparisons across sample rates. */
+    for (int ch = 0; ch < 2; ++ch)
+        m->level[ch] = 10 * log10((2.0 * bp[ch] / c->nfft) / sw / (32768.0 * 32768.0) + 1e-12);
     return true;
 }
 /* Total variation distance between two band-energy distributions (0..1);

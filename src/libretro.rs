@@ -81,6 +81,11 @@ struct Session {
     /// region option changes (empty for Sega CD).
     rom: Vec<u8>,
     path: Option<String>,
+    /// Frontend system directory captured when loading Sega CD, for option rebuilds.
+    sys_dir: Option<std::path::PathBuf>,
+    /// Previous RAM buffers whose size changed during an option rebuild, kept
+    /// alive until unload/deinit so frontend-cached memory pointers stay valid.
+    retired_mem: Vec<Vec<u8>>,
     settings: Settings,
     /// Previous output frame (packed rows), for the LCD ghosting filter.
     lcd: Vec<u32>,
@@ -491,6 +496,9 @@ pub extern "C" fn retro_deinit() {
     boundary(|| {
         lifecycle(|| {
             *core() = Core::default();
+            AUDIO_ACTIVE.store(false, Ordering::Relaxed);
+            AUDIO_OCCUPANCY.store(0, Ordering::Relaxed);
+            AUDIO_UNDERRUN.store(false, Ordering::Relaxed);
         })
     });
 }
@@ -591,10 +599,16 @@ fn update_options(callback: Option<Environment>) {
         };
         let old = std::mem::replace(&mut s.settings, settings);
         let mut rebuilt = false;
-        if settings.setup != old.setup && !s.rom.is_empty() {
-            if let Some(mut machine) = Machine::load_with(&s.rom, s.path.as_deref(), settings.setup)
-            {
-                machine.adopt(&mut s.machine);
+        if settings.setup != old.setup {
+            let next = if !s.rom.is_empty() {
+                Machine::load_with(&s.rom, s.path.as_deref(), settings.setup)
+            } else if let (Some(path), Some(sys_dir)) = (s.path.as_deref(), s.sys_dir.as_deref()) {
+                Machine::load_cd_with(path, sys_dir, settings.setup)
+            } else {
+                None
+            };
+            if let Some(mut machine) = next {
+                machine.adopt(&mut s.machine, &mut s.retired_mem);
                 for (port, device) in ports.iter().enumerate() {
                     if let Some(device) = *device {
                         port_device(&mut machine, port, device);
@@ -602,11 +616,17 @@ fn update_options(callback: Option<Environment>) {
                 }
                 s.state_size = machine.save_state().len();
                 s.machine = machine;
+                if let Some(m) = &mut s.cd {
+                    m.refresh(&s.machine);
+                }
                 s.cheats.apply_rom(&mut s.machine);
                 s.halted = false;
                 s.lcd.clear();
                 rebuilt = true;
             }
+        }
+        if !settings.lcd {
+            s.lcd.clear();
         }
         if let Machine::Ms(m) = &mut s.machine {
             m.set_fm(settings.fm);
@@ -676,8 +696,12 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
             let callback = core().callbacks.environment;
             let settings = Settings::read(callback);
             let mut rom = Vec::new();
+            let mut sys_dir = None;
             let machine = if let Some(path) = path.filter(|p| is_cd_image(p)) {
-                sega_cd(callback, path)
+                sega_cd(callback, path, settings.setup).map(|(m, dir)| {
+                    sys_dir = Some(dir);
+                    m
+                })
             } else {
                 if info.data.is_null() || !(0x200..=MAX_ROM_BYTES + 512).contains(&info.size) {
                     return false;
@@ -717,6 +741,8 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 cd,
                 rom,
                 path: path.map(str::to_owned),
+                sys_dir,
+                retired_mem: Vec::new(),
                 settings,
                 lcd: Vec::new(),
                 skipped: 0,
@@ -731,14 +757,19 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
 
 /// Sega CD: read the CUE/ISO image from `path` and boot the user's BIOS for
 /// the disc region from the frontend system directory (GPGX file names).
-fn sega_cd(callback: Option<Environment>, path: &str) -> Option<Machine> {
+fn sega_cd(
+    callback: Option<Environment>,
+    path: &str,
+    setup: crate::machine::Setup,
+) -> Option<(Machine, std::path::PathBuf)> {
     let mut dir: *const std::ffi::c_char = ptr::null();
     if !environment(callback, GET_SYSTEM_DIRECTORY, &mut dir) || dir.is_null() {
         return None;
     }
     // SAFETY: the frontend returns a NUL-terminated path valid during the call.
     let dir = unsafe { std::ffi::CStr::from_ptr(dir) }.to_str().ok()?;
-    Machine::load_cd(path, std::path::Path::new(dir))
+    let dir = std::path::PathBuf::from(dir);
+    Some((Machine::load_cd_with(path, &dir, setup)?, dir))
 }
 
 #[unsafe(no_mangle)]
@@ -752,6 +783,11 @@ pub extern "C" fn retro_reset() {
         lifecycle(|| {
             if let Some(s) = core().session.as_mut() {
                 s.machine.reset();
+                if let Some(m) = &mut s.cd {
+                    m.refresh(&s.machine);
+                }
+                s.lcd.clear();
+                s.skipped = 0;
                 s.halted = false;
             }
         })
@@ -799,10 +835,18 @@ pub extern "C" fn retro_run() {
                 // SAFETY: registered callback, no state lock is held.
                 unsafe { poll() };
             }
-            let (taps, gun, sms, act, xe) = match core().session.as_ref().map(|s| &s.machine) {
+            let (taps, gun, sms, act, xe, jcart) = match core().session.as_ref().map(|s| &s.machine)
+            {
                 Some(Machine::Md(g)) => {
                     let io = &g.hw.io;
-                    (io.tap, io.gun, None, io.activator, io.xe)
+                    (
+                        io.tap,
+                        io.gun,
+                        None,
+                        io.activator,
+                        io.xe,
+                        g.hw.cart.has_jcart(),
+                    )
                 }
                 Some(Machine::Ms(m)) => (
                     [Tap::None; 2],
@@ -810,46 +854,72 @@ pub extern "C" fn retro_run() {
                     Some(m.hw.devices),
                     [false; 2],
                     [false; 2],
+                    false,
                 ),
-                None => ([Tap::None; 2], Gun::None, None, [false; 2], [false; 2]),
+                None => (
+                    [Tap::None; 2],
+                    Gun::None,
+                    None,
+                    [false; 2],
+                    [false; 2],
+                    false,
+                ),
             };
             let mut xe_axes = [(128u8, 128u8, 128u8); 2];
-            let mut sms_tap = [0u16; 8];
             // SMS per port: analog X/Y, phaser off-screen, raw aim X/Y, trigger, board buttons.
             // Paddle/pad X and Y, gun off screen, gun X and Y, and the buttons of a
             // port the joypad does not drive (light gun, graphic board).
             let mut sms_in = [(128u8, 128u8, true, 0i16, 0i16, 0u16); 2];
             // Frontend users in order: (multitap pad?, pad index).
             let mut users = Vec::new();
-            for (p, &t) in taps.iter().enumerate() {
-                match t {
-                    Tap::None => users.push((false, p)),
-                    Tap::TeamPlayer => users.extend((0..4).map(|i| (true, p * 4 + i))),
-                    Tap::WayPlay if p == 0 => users.extend((0..4).map(|i| (true, i))),
-                    Tap::WayPlay => {}
+            if let Some(devs) = sms {
+                for (p, &d) in devs.iter().enumerate() {
+                    if d == Device::MasterTap {
+                        users.extend((0..4).map(|i| (true, p * 4 + i)));
+                    } else {
+                        users.push((false, p));
+                    }
+                }
+            } else {
+                for (p, &t) in taps.iter().enumerate() {
+                    match t {
+                        Tap::None => users.push((false, p)),
+                        Tap::TeamPlayer => users.extend((0..4).map(|i| (true, p * 4 + i))),
+                        Tap::WayPlay if p == 0 => users.extend((0..4).map(|i| (true, i))),
+                        Tap::WayPlay => {}
+                    }
                 }
             }
             let mut pads = [0u16; 2];
             let mut tap_pads = [0u16; 8];
+            let mut jcart_pads = [0u16; 2];
             // Per gun: off-screen, raw screen X/Y, buttons.
             let mut guns = [(true, 0i16, 0i16, 0u16); 2];
             let mut pointer = (0, 0, false);
             let mut mice = [(0i16, 0i16, 0u16); 2];
             if let Some(state) = callbacks.input_state {
                 for (port, m) in mice.iter_mut().enumerate() {
-                    let q = |id| unsafe { state(port as c_uint, DEVICE_MOUSE, 0, id) };
-                    // GPGX: left/right/middle = B/C/A, wheel down = Start; Y points up.
+                    let u = users
+                        .iter()
+                        .position(|&u| u == (false, port))
+                        .unwrap_or(port) as c_uint;
+                    let q = |id| unsafe { state(u, DEVICE_MOUSE, 0, id) };
+                    // GPGX: left/right/wheeldown/middle = B/C/A/Start; Y points up.
                     let b = [
                         (2, button::B),
                         (3, button::C),
-                        (6, button::A),
-                        (5, button::START),
+                        (5, button::A),
+                        (6, button::START),
                     ];
                     let buttons = b
                         .iter()
                         .filter(|&&(id, _)| q(id) != 0)
                         .fold(0, |a, b| a | b.1);
-                    *m = (q(0), q(1).saturating_neg(), buttons);
+                    *m = (
+                        q(0).clamp(-255, 255),
+                        q(1).saturating_neg().clamp(-255, 255),
+                        buttons,
+                    );
                 }
                 // SAFETY: registered callback, no state lock is held.
                 pointer = unsafe {
@@ -883,7 +953,7 @@ pub extern "C" fn retro_run() {
                     *g = (q(15) != 0, q(13), q(14), buttons);
                 }
                 for (p, d) in sms.iter().flatten().enumerate() {
-                    let u = p as c_uint;
+                    let u = users.iter().position(|&u| u == (false, p)).unwrap_or(p) as c_uint;
                     let i = &mut sms_in[p];
                     match d {
                         Device::Paddle | Device::SportsPad => {
@@ -924,27 +994,7 @@ pub extern "C" fn retro_run() {
                                 .filter(|&(_, &id)| q(DEVICE_MOUSE, id) != 0)
                                 .fold(0, |v, (k, _)| v | 1 << k);
                         }
-                        Device::MasterTap => {
-                            // Port A's tap takes users 1-4; port B's the next four.
-                            let tap_a = sms.is_some_and(|d| d[0] == Device::MasterTap);
-                            let base = if p == 0 {
-                                0
-                            } else if tap_a {
-                                4
-                            } else {
-                                1
-                            };
-                            for k in 0..4 {
-                                sms_tap[p * 4 + k] = PAD_MAP
-                                    .iter()
-                                    // SAFETY: registered callback, no state lock is held.
-                                    .filter(|&&(id, _)| unsafe {
-                                        state(base + k as c_uint, DEVICE_JOYPAD, 0, id)
-                                    } != 0)
-                                    .fold(0, |v, b| v | b.1);
-                            }
-                        }
-                        Device::Pad => {}
+                        Device::MasterTap | Device::Pad => {}
                     }
                 }
                 for (user, &(tap, i)) in users.iter().enumerate() {
@@ -997,6 +1047,17 @@ pub extern "C" fn retro_run() {
                         }
                     }
                 }
+                if jcart {
+                    let base = users.len() as c_uint;
+                    for (k, pad) in jcart_pads.iter_mut().enumerate() {
+                        for &(id, bit) in &PAD_MAP {
+                            // SAFETY: registered callback, no state lock is held.
+                            if unsafe { state(base + k as c_uint, DEVICE_JOYPAD, 0, id) } != 0 {
+                                *pad |= bit;
+                            }
+                        }
+                    }
+                }
             }
             let output = {
                 let mut core = core();
@@ -1004,6 +1065,7 @@ pub extern "C" fn retro_run() {
                 core.session.as_mut().map(|s| {
                     if let Machine::Md(g) = &mut s.machine {
                         g.hw.io.tap_pads = tap_pads;
+                        g.hw.io.jcart_pads = jcart_pads;
                         let (w, h) = (g.hw.vdp.width as i32, g.hw.vdp.height as i32);
                         for (k, &(off, x, y, b)) in guns.iter().enumerate() {
                             let scale = |v: i16, n: i32| ((v as i32 + 0x7fff) * n / 0xfffe) as i16;
@@ -1025,7 +1087,7 @@ pub extern "C" fn retro_run() {
                         g.hw.io.xe_axes = xe_axes;
                     }
                     if let Machine::Ms(m) = &mut s.machine {
-                        m.hw.tap_pads = sms_tap;
+                        m.hw.tap_pads = tap_pads;
                         let (_, _, w, h) = m.hw.vdp.view();
                         let scale =
                             |v: i16, n: usize| ((v as i32 + 0x7fff) * n as i32 / 0xfffe) as i16;
@@ -1177,13 +1239,19 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
                 return false;
             }
             // SAFETY: frontend supplies size readable bytes.
-            let bytes =
+            let capped =
                 unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size.min(s.state_size)) };
-            let ok = s.machine.load_state(bytes);
+            let ok = s.machine.load_state_padded(capped)
+                || (size > s.state_size
+                    && size <= s.state_size.saturating_mul(2)
+                    && s.machine.load_state(unsafe {
+                        std::slice::from_raw_parts(data.cast::<u8>(), size)
+                    }));
             if let Some(m) = &mut s.cd {
                 m.refresh(&s.machine);
             }
             if ok {
+                s.lcd.clear();
                 s.halted = false;
             }
             ok
@@ -1226,13 +1294,15 @@ pub unsafe extern "C" fn retro_cheat_set(index: c_uint, enabled: bool, code: *co
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint) {
     boundary(|| {
-        if port < 2 {
-            let mut core = core();
-            core.ports[port as usize] = Some(device);
-            if let Some(s) = core.session.as_mut() {
-                port_device(&mut s.machine, port as usize, device);
+        lifecycle(|| {
+            if port < 2 {
+                let mut core = core();
+                core.ports[port as usize] = Some(device);
+                if let Some(s) = core.session.as_mut() {
+                    port_device(&mut s.machine, port as usize, device);
+                }
             }
-        }
+        })
     });
 }
 
@@ -1264,6 +1334,8 @@ fn port_device(machine: &mut Machine, p: usize, device: c_uint) {
         let tap = match device {
             DEVICE_TEAM_PLAYER => Tap::TeamPlayer,
             DEVICE_WAYPLAY => Tap::WayPlay,
+            // Frontends initialize port B to DEVICE_JOYPAD after setting 4-Way Play on port A.
+            DEVICE_JOYPAD if p == 1 && g.hw.io.tap[0] == Tap::WayPlay => Tap::WayPlay,
             _ => Tap::None,
         };
         if g.hw.io.tap[p] != tap {

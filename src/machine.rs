@@ -8,7 +8,7 @@ use crate::genesis::{
     vdp::MAX_W,
 };
 use crate::scd::cd::Disc;
-use crate::sms::{self, Device, Model, Sms};
+use crate::sms::{self, Console, Device, Model, Sms};
 use std::path::Path;
 
 /// libretro memory ids, also used by the player.
@@ -70,7 +70,7 @@ pub(crate) enum Machine {
 pub(crate) struct Setup {
     /// Console for Master System-family content. Mega Drive content always
     /// runs on a Mega Drive.
-    pub(crate) model: Option<Model>,
+    pub(crate) console: Option<Console>,
     /// Japanese (`true`) or export (`false`) console.
     pub(crate) japan: Option<bool>,
     /// 50 Hz (`true`) or 60 Hz (`false`) video timing.
@@ -87,10 +87,19 @@ impl Machine {
         let ext = path
             .and_then(|p| p.rsplit_once('.'))
             .map(|(_, e)| e.to_ascii_lowercase());
+        let md_header =
+            rom.get(0x100..0x104) == Some(b"SEGA") || rom.get(0x101..0x105) == Some(b"SEGA");
         let model = match ext.as_deref() {
             Some("sms") => Model::MasterSystem,
             Some("gg") => Model::GameGear,
             Some("sg" | "sc") => Model::Sg1000,
+            None | Some("bin") if !md_header && setup.console.is_some() => {
+                match setup.console.unwrap() {
+                    Console::Sg1000 | Console::Sg1000II | Console::Sg1000IIRam => Model::Sg1000,
+                    Console::GameGear | Console::GameGearSms => Model::GameGear,
+                    _ => Model::MasterSystem,
+                }
+            }
             _ => {
                 let g = Genesis::new(rom, None).ok()?;
                 let auto = (g.hw.io.export, g.pal());
@@ -107,7 +116,8 @@ impl Machine {
             }
         };
         let force = sms::Overrides {
-            model: setup.model,
+            model: None,
+            console: setup.console,
             japan: setup.japan,
             pal: setup.pal,
         };
@@ -118,18 +128,20 @@ impl Machine {
 
     /// Keep the frontend-visible RAM buffers of `old` (same sizes only) and
     /// its battery save, so pointers a frontend holds stay valid across a
-    /// machine rebuilt for new options.
+    /// machine rebuilt for new options. Buffers whose size changed or vanished
+    /// are parked in `retired` until unload/deinit so cached pointers cannot dangle.
     #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
-    pub(crate) fn adopt(&mut self, old: &mut Machine) {
+    pub(crate) fn adopt(&mut self, old: &mut Machine, retired: &mut Vec<Vec<u8>>) {
         for id in [SYSTEM_RAM, SAVE_RAM] {
-            let (Some(new), Some(prev)) = (self.memory(id), old.memory(id)) else {
-                continue;
-            };
-            if new.len() == prev.len() {
-                if id == SYSTEM_RAM {
-                    prev.copy_from_slice(new);
+            match (self.memory(id), old.memory(id)) {
+                (Some(new), Some(prev)) if new.len() == prev.len() => {
+                    if id == SYSTEM_RAM {
+                        prev.copy_from_slice(new);
+                    }
+                    std::mem::swap(new, prev);
                 }
-                std::mem::swap(new, prev);
+                (_, Some(prev)) => retired.push(std::mem::take(prev)),
+                _ => {}
             }
         }
     }
@@ -316,7 +328,15 @@ impl Machine {
     pub(crate) fn memory(&mut self, id: u32) -> Option<&mut Vec<u8>> {
         match (self, id) {
             (Self::Md(g), SYSTEM_RAM) => Some(&mut g.hw.ram),
-            (Self::Md(g), SAVE_RAM) if g.hw.cart.has_sram => Some(&mut g.hw.cart.sram),
+            (Self::Md(g), SAVE_RAM) => {
+                if let Some(s) = &mut g.hw.scd {
+                    Some(&mut s.hw.bram)
+                } else if g.hw.cart.has_sram {
+                    Some(&mut g.hw.cart.sram)
+                } else {
+                    None
+                }
+            }
             (Self::Ms(m), SYSTEM_RAM) => Some(&mut m.hw.ram),
             (Self::Ms(m), SAVE_RAM) if !m.hw.sram.is_empty() => Some(&mut m.hw.sram),
             _ => None,
@@ -334,6 +354,14 @@ impl Machine {
         match self {
             Self::Md(g) => g.load_state(data),
             Self::Ms(m) => m.load_state(data),
+        }
+    }
+
+    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
+    pub(crate) fn load_state_padded(&mut self, data: &[u8]) -> bool {
+        match self {
+            Self::Md(g) => g.load_state_padded(data),
+            Self::Ms(m) => m.load_state_padded(data),
         }
     }
 }
@@ -368,6 +396,10 @@ impl Machine {
     /// Sega CD: read the CUE/ISO image at `path` and boot the user's BIOS for
     /// the disc region from `bios_dir` (GPGX file names).
     pub(crate) fn load_cd(path: &str, bios_dir: &Path) -> Option<Self> {
+        Self::load_cd_with(path, bios_dir, Setup::default())
+    }
+
+    pub(crate) fn load_cd_with(path: &str, bios_dir: &Path, setup: Setup) -> Option<Self> {
         let path = Path::new(path);
         let disc = if path.extension()?.eq_ignore_ascii_case("cue") {
             let text = std::fs::read_to_string(path).ok()?;
@@ -376,15 +408,26 @@ impl Machine {
         } else {
             Disc::iso(std::fs::read(path).ok()?)?
         };
-        let names = match disc.region() {
-            Some(b'E') => ["bios_CD_E.bin", "bios_CD_U.bin", "bios_CD_J.bin"],
-            Some(b'J') => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
+        let names = match (setup.japan, setup.pal, disc.region()) {
+            (Some(true), _, _) => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
+            (Some(false), Some(true), _) => ["bios_CD_E.bin", "bios_CD_U.bin", "bios_CD_J.bin"],
+            (Some(false), Some(false), _) => ["bios_CD_U.bin", "bios_CD_E.bin", "bios_CD_J.bin"],
+            (_, _, Some(b'E')) => ["bios_CD_E.bin", "bios_CD_U.bin", "bios_CD_J.bin"],
+            (_, _, Some(b'J')) => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
             _ => ["bios_CD_U.bin", "bios_CD_E.bin", "bios_CD_J.bin"],
         };
         let bios = names
             .iter()
             .find_map(|name| std::fs::read(bios_dir.join(name)).ok())?;
         let mut g = Genesis::new_cd(&bios, None).ok()?;
+        let auto = (g.hw.io.export, g.pal());
+        let region = (
+            setup.japan.map_or(auto.0, |j| !j),
+            setup.pal.unwrap_or(auto.1),
+        );
+        if region != auto {
+            g = Genesis::new_cd(&bios, Some(region)).ok()?;
+        }
         g.hw.scd.as_mut()?.insert(Some(disc));
         Some(Self::Md(Box::new(g)))
     }
@@ -423,10 +466,10 @@ impl Machine {
                     return g.hw.ram.get(a).copied();
                 }
                 if let Some(s) = &g.hw.scd {
-                    // PRG-RAM and 2M word RAM in 68000 byte order (each word swapped).
+                    // PRG-RAM (512 KiB) and 2M word RAM (256 KiB) in 68000 byte order.
                     return match a {
                         0x1_0000..0x9_0000 => s.hw.prg.get((a - 0x1_0000) ^ 1).copied(),
-                        0x9_0000..0xb_0000 => s.hw.word.get((a - 0x9_0000) ^ 1).copied(),
+                        0x9_0000..0xd_0000 => s.hw.word.get((a - 0x9_0000) ^ 1).copied(),
                         _ => None,
                     };
                 }

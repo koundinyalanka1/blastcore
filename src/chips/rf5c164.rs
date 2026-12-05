@@ -33,9 +33,13 @@ impl Default for Pcm {
 
 impl Pcm {
     pub fn new() -> Self {
+        let mut ch = [Channel::default(); 8];
+        for c in &mut ch {
+            c.pan = 0xff;
+        }
         Self {
             ram: vec![0; 0x10000],
-            ch: [Channel::default(); 8],
+            ch,
             off: 0xff,
             enabled: false,
             bank: 0,
@@ -58,7 +62,7 @@ impl Pcm {
                     (addr >> 8) as u8
                 }
             }
-            _ => 0,
+            _ => 0xff,
         }
     }
 
@@ -67,15 +71,20 @@ impl Pcm {
             self.ram[(self.bank as usize) << 12 | (a & 0xfff) as usize] = v;
             return;
         }
-        let c = &mut self.ch[self.cur as usize];
+        let cur = self.cur as usize;
         match a {
-            0 => c.env = v,
-            1 => c.pan = v,
-            2 => c.fd = (c.fd & 0xff00) | v as u16,
-            3 => c.fd = (c.fd & 0xff) | (v as u16) << 8,
-            4 => c.ls = (c.ls & 0xff00) | v as u16,
-            5 => c.ls = (c.ls & 0xff) | (v as u16) << 8,
-            6 => c.st = v,
+            0 => self.ch[cur].env = v,
+            1 => self.ch[cur].pan = v,
+            2 => self.ch[cur].fd = (self.ch[cur].fd & 0xff00) | v as u16,
+            3 => self.ch[cur].fd = (self.ch[cur].fd & 0xff) | (v as u16) << 8,
+            4 => self.ch[cur].ls = (self.ch[cur].ls & 0xff00) | v as u16,
+            5 => self.ch[cur].ls = (self.ch[cur].ls & 0xff) | (v as u16) << 8,
+            6 => {
+                self.ch[cur].st = v;
+                if self.off & (1 << cur) != 0 {
+                    self.ch[cur].addr = (v as u32) << 19;
+                }
+            }
             7 => {
                 self.enabled = v & 0x80 != 0;
                 if v & 0x40 != 0 {
@@ -84,32 +93,39 @@ impl Pcm {
                     self.bank = v & 15;
                 }
             }
-            8 => self.off = v,
+            8 => {
+                self.off = v;
+                for (i, c) in self.ch.iter_mut().enumerate() {
+                    if v & (1 << i) != 0 {
+                        c.addr = (c.st as u32) << 19;
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     /// Advance one output sample.
     pub fn tick(&mut self) {
+        if !self.enabled {
+            self.out = (0, 0);
+            return;
+        }
         let (mut l, mut r) = (0i32, 0i32);
         for (i, c) in self.ch.iter_mut().enumerate() {
             if self.off & (1 << i) != 0 {
-                // A keyed-off channel holds its start address.
-                c.addr = (c.st as u32) << 19;
-                continue;
-            }
-            if !self.enabled {
                 continue;
             }
             let mut s = self.ram[(c.addr >> 11) as usize & 0xffff];
             if s == 0xff {
                 c.addr = (c.ls as u32) << 11;
                 s = self.ram[c.ls as usize];
-                if s == 0xff {
-                    continue;
-                }
+            } else {
+                c.addr = (c.addr + c.fd as u32) & 0x7ff_ffff;
             }
-            c.addr = (c.addr + c.fd as u32) & 0x7ff_ffff;
+            if s == 0xff {
+                continue;
+            }
             let m = (s & 0x7f) as i32 * c.env as i32;
             let v = if s & 0x80 != 0 { m } else { -m };
             l += (v * (c.pan & 15) as i32) >> 5;
@@ -182,7 +198,12 @@ mod tests {
         }
         assert_eq!(seq, [1, 1, -1, -1, 1, 1]);
         assert_eq!(p.out.0, p.out.1);
-        assert_eq!(p.read(0x10), 2, "address after the loop");
+        assert_eq!(p.read(0x10), 1, "address after the loop");
+        assert_eq!(p.read(0x00), 0xff, "unused register reads $FF");
+        // Keyed-off channel reloads address immediately on ST write.
+        p.write(8, 0xff);
+        p.write(6, 0x12);
+        assert_eq!((p.read(0x10), p.read(0x11)), (0x00, 0x12));
         let mut w = StateWriter::new();
         p.save(&mut w);
         let mut q = Pcm::new();

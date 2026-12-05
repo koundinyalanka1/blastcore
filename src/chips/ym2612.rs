@@ -1,7 +1,7 @@
 //! Yamaha YM2612 (OPN2) FM synthesizer: 6 channels x 4 operators, envelope
+//! generator, SSG-EG, LFO (AM/PM), timers A/B, channel 3 special and CSM
+//! modes, and DAC.
 #![allow(clippy::needless_range_loop)]
-//! generator, LFO (AM/PM), timers A/B, channel 3 special and CSM modes, DAC.
-//! SSG-EG is not modelled.
 
 use crate::state::{StateReader, StateWriter};
 use std::sync::OnceLock;
@@ -9,7 +9,76 @@ use std::sync::OnceLock;
 struct Tables {
     logsin: [u16; 256],
     exp: [u16; 256],
+    /// 128 7-bit fnum patterns x 8 PM depths x 32 LFO PM steps.
+    lfo_pm: Vec<i16>,
 }
+
+/// Hardware first-quarter LFO PM table (7 fnum bits x 8 depths x 8 steps).
+const LFO_PM_BASE: [[u8; 8]; 56] = [
+    // fnum bit 4
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+    // fnum bit 5
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+    [0, 0, 1, 1, 2, 2, 2, 3],
+    // fnum bit 6
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 1],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+    [0, 0, 1, 1, 2, 2, 2, 3],
+    [0, 0, 2, 3, 4, 4, 5, 6],
+    // fnum bit 7
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 1, 1],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+    [0, 0, 0, 1, 1, 1, 1, 2],
+    [0, 0, 1, 1, 2, 2, 2, 3],
+    [0, 0, 2, 3, 4, 4, 5, 6],
+    [0, 0, 4, 6, 8, 8, 10, 12],
+    // fnum bit 8
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+    [0, 0, 0, 1, 1, 1, 2, 2],
+    [0, 0, 1, 1, 2, 2, 3, 3],
+    [0, 0, 1, 2, 2, 2, 3, 4],
+    [0, 0, 2, 3, 4, 4, 5, 6],
+    [0, 0, 4, 6, 8, 8, 10, 12],
+    [0, 0, 8, 12, 16, 16, 20, 24],
+    // fnum bit 9
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 2, 2, 2, 2],
+    [0, 0, 0, 2, 2, 2, 4, 4],
+    [0, 0, 2, 2, 4, 4, 6, 6],
+    [0, 0, 2, 4, 4, 4, 6, 8],
+    [0, 0, 4, 6, 8, 8, 10, 12],
+    [0, 0, 8, 12, 16, 16, 20, 24],
+    [0, 0, 16, 24, 32, 32, 40, 48],
+    // fnum bit 10
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 4, 4, 4, 4],
+    [0, 0, 0, 4, 4, 4, 8, 8],
+    [0, 0, 4, 4, 8, 8, 12, 12],
+    [0, 0, 4, 8, 8, 8, 12, 16],
+    [0, 0, 8, 12, 16, 16, 20, 24],
+    [0, 0, 16, 24, 32, 32, 40, 48],
+    [0, 0, 32, 48, 64, 64, 80, 96],
+];
 
 fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
@@ -19,17 +88,42 @@ fn tables() -> &'static Tables {
         for i in 0..256 {
             let s = (((i as f64) + 0.5) / 256.0 * std::f64::consts::FRAC_PI_2).sin();
             logsin[i] = (-s.log2() * 256.0).round() as u16;
-            exp[i] = (4096.0 * 2f64.powf(-(i as f64) / 256.0)).round() as u16;
+            // 11-bit rounded exponential table shifted to 13-bit hardware output.
+            let m = ((1u32 << 16) as f64 / 2f64.powf((i + 1) as f64 / 256.0)).floor() as u32;
+            let n = ((m >> 4) + 1) >> 1;
+            exp[i] = (n << 2) as u16;
         }
-        Tables { logsin, exp }
+        let mut lfo_pm = vec![0i16; 128 * 8 * 32];
+        for depth in 0..8usize {
+            for fnum in 0..128usize {
+                for step in 0..8usize {
+                    let mut v = 0i16;
+                    for bit in 0..7usize {
+                        if fnum & (1 << bit) != 0 {
+                            v += LFO_PM_BASE[bit * 8 + depth][step] as i16;
+                        }
+                    }
+                    let base = fnum * 256 + depth * 32;
+                    lfo_pm[base + step] = v;
+                    lfo_pm[base + (step ^ 7) + 8] = v;
+                    lfo_pm[base + step + 16] = -v;
+                    lfo_pm[base + (step ^ 7) + 24] = -v;
+                }
+            }
+        }
+        Tables {
+            logsin,
+            exp,
+            lfo_pm,
+        }
     })
 }
 
 const DT: [[u8; 32]; 4] = [
     [0; 32],
     [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6,
-        6, 7,
+        0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8,
+        8, 8,
     ],
     [
         1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14,
@@ -54,17 +148,23 @@ const EG_FAST: [[u8; 8]; 4] = [
     [1, 2, 2, 2, 1, 2, 2, 2],
 ];
 const LFO_PERIOD: [u8; 8] = [108, 77, 71, 67, 62, 44, 8, 5];
-/// PM depth in tenths of a cent.
-const PM_DEPTH: [u32; 8] = [0, 34, 67, 100, 140, 200, 400, 800];
 const AM_SHIFT: [u8; 4] = [8, 3, 1, 0];
+const CARRIER_MASK: i32 = !0x1f;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Eg {
-    Attack,
-    Decay,
-    Sustain,
+    Attack = 0,
+    Decay = 1,
+    Sustain = 2,
+    Release = 3,
     #[default]
-    Release,
+    Off = 4,
+}
+
+impl Eg {
+    fn active(self) -> bool {
+        matches!(self, Self::Attack | Self::Decay | Self::Sustain)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,6 +180,7 @@ struct Op {
     sl: u8,
     rr: u8,
     ssg: u8,
+    ssgn: u8,
     phase: u32,
     att: u16,
     eg: Eg,
@@ -90,7 +191,6 @@ struct Op {
 struct Ch {
     fnum: u16,
     block: u8,
-    latch: u8,
     alg: u8,
     fb: u8,
     left: bool,
@@ -99,16 +199,21 @@ struct Ch {
     pms: u8,
     ops: [Op; 4],
     fb_out: [i32; 2],
+    mem_value: i32,
 }
 
 #[derive(Clone, Debug)]
 pub struct Ym2612 {
     ch: [Ch; 6],
     regs: [[u8; 256]; 2],
-    addr: [u8; 2],
+    /// Single shared 9-bit address latch (bit 8 selects bank 1).
+    addr: u16,
+    /// Shared chip-wide FNUM/BLK high-byte latch (`$A4-$A6`).
+    fn_h: u8,
     ch3_fnum: [u16; 3],
     ch3_block: [u8; 3],
     ch3_latch: u8,
+    key_csm: u8,
     mode: u8,
     lfo_on: bool,
     lfo_freq: u8,
@@ -137,10 +242,12 @@ impl Ym2612 {
         let mut y = Self {
             ch: [Ch::default(); 6],
             regs: [[0; 256]; 2],
-            addr: [0; 2],
+            addr: 0,
+            fn_h: 0,
             ch3_fnum: [0; 3],
             ch3_block: [0; 3],
             ch3_latch: 0,
+            key_csm: 0,
             mode: 0,
             lfo_on: false,
             lfo_freq: 0,
@@ -162,11 +269,29 @@ impl Ym2612 {
     }
 
     pub fn reset(&mut self) {
-        let fresh = Self {
-            regs: [[0; 256]; 2],
-            ..self.clone()
-        };
-        *self = fresh;
+        self.regs = [[0; 256]; 2];
+        self.addr = 0;
+        self.fn_h = 0;
+        self.ch3_fnum = [0; 3];
+        self.ch3_block = [0; 3];
+        self.ch3_latch = 0;
+        self.key_csm = 0;
+        self.mode = 0;
+        self.lfo_on = false;
+        self.lfo_freq = 0;
+        self.lfo_cnt = 0;
+        self.lfo_step = 0;
+        self.ta = 0;
+        self.tb = 0;
+        self.ta_cnt = 1024;
+        self.tb_cnt = 256;
+        self.tb_div = 0;
+        self.status = 0;
+        self.eg_cnt = 0;
+        self.eg_div = 0;
+        self.dac = 0x80;
+        self.dac_on = false;
+        self.regs[0][0x2a] = 0x80;
         for c in self.ch.iter_mut() {
             *c = Ch {
                 left: true,
@@ -175,14 +300,9 @@ impl Ym2612 {
             };
             for o in c.ops.iter_mut() {
                 o.att = 0x3ff;
+                o.eg = Eg::Off;
             }
         }
-        self.status = 0;
-        self.mode = 0;
-        self.dac_on = false;
-        self.lfo_on = false;
-        self.ta_cnt = 1024;
-        self.tb_cnt = 256;
         for part in 0..2 {
             for r in 0xb4..0xb7 {
                 self.regs[part][r] = 0xc0;
@@ -196,16 +316,19 @@ impl Ym2612 {
 
     /// Port 0..3 as on the 68000/Z80 bus (A0/A1).
     pub fn write(&mut self, port: u8, v: u8) {
-        let part = ((port >> 1) & 1) as usize;
-        if port & 1 == 0 {
-            self.addr[part] = v;
-        } else {
-            let r = self.addr[part];
-            if part == 1 && r < 0x30 {
-                return;
+        match port & 3 {
+            0 => self.addr = v as u16,
+            2 => self.addr = 0x100 | v as u16,
+            _ => {
+                // Both data ports (1 and 3) write to the single shared 9-bit address latch.
+                let part = (self.addr >> 8) as usize;
+                let r = self.addr as u8;
+                if part == 1 && r < 0x30 {
+                    return;
+                }
+                self.regs[part][r as usize] = v;
+                self.apply(part, r, v);
             }
-            self.regs[part][r as usize] = v;
-            self.apply(part, r, v);
         }
     }
 
@@ -224,6 +347,12 @@ impl Ym2612 {
             0x26 => self.tb = v,
             0x27 => {
                 let old = self.mode;
+                if (old ^ v) & 0xc0 != 0 && (v & 0xc0) != 0x80 && self.key_csm != 0 {
+                    for s in 0..4 {
+                        self.key_off_csm(s);
+                    }
+                    self.key_csm = 0;
+                }
                 if v & 1 != 0 && old & 1 == 0 {
                     self.ta_cnt = 1024 - self.ta;
                 }
@@ -276,6 +405,10 @@ impl Ym2612 {
                     0x80 => {
                         o.sl = v >> 4;
                         o.rr = v & 15;
+                        let sl = Self::sl_level(o.sl);
+                        if o.eg == Eg::Decay && o.att >= sl {
+                            o.eg = Eg::Sustain;
+                        }
                     }
                     _ => o.ssg = v & 15,
                 }
@@ -288,10 +421,10 @@ impl Ym2612 {
                 let ch = &mut self.ch[c + part * 3];
                 match r & 0xfc {
                     0xa0 => {
-                        ch.fnum = ((ch.latch & 7) as u16) << 8 | v as u16;
-                        ch.block = (ch.latch >> 3) & 7;
+                        ch.fnum = ((self.fn_h & 7) as u16) << 8 | v as u16;
+                        ch.block = (self.fn_h >> 3) & 7;
                     }
-                    0xa4 => ch.latch = v & 0x3f,
+                    0xa4 => self.fn_h = v & 0x3f,
                     0xa8 if part == 0 => {
                         self.ch3_fnum[c] = ((self.ch3_latch & 7) as u16) << 8 | v as u16;
                         self.ch3_block[c] = (self.ch3_latch >> 3) & 7;
@@ -314,21 +447,70 @@ impl Ym2612 {
         }
     }
 
+    fn sl_level(sl: u8) -> u16 {
+        if sl == 15 { 0x3e0 } else { (sl as u16) << 5 }
+    }
+
+    fn start_attack(o: &mut Op, kc: u8) {
+        let rate = Self::rate(o.ar, kc, o.ks);
+        if rate >= 62 {
+            o.att = 0;
+            o.eg = if o.sl == 0 { Eg::Sustain } else { Eg::Decay };
+        } else if o.att == 0 {
+            o.eg = if o.sl == 0 { Eg::Sustain } else { Eg::Decay };
+        } else {
+            o.eg = Eg::Attack;
+        }
+    }
+
+    fn enter_release(o: &mut Op) {
+        if o.eg.active() {
+            o.eg = Eg::Release;
+            if o.ssg & 8 != 0 {
+                if o.ssgn ^ (o.ssg & 4) != 0 {
+                    o.att = 0x200u16.wrapping_sub(o.att) & 0x3ff;
+                }
+                if o.att >= 0x200 {
+                    o.att = 0x3ff;
+                    o.eg = Eg::Off;
+                }
+            }
+        }
+    }
+
     fn key(&mut self, c: usize, slot: usize, on: bool) {
         let (fnum, block) = self.op_freq(c, slot);
+        let kc = Self::keycode(fnum, block);
+        let csm = c == 2 && self.key_csm != 0;
         let o = &mut self.ch[c].ops[slot];
-        if on && !o.key {
-            o.phase = 0;
-            o.eg = Eg::Attack;
-            let rate = Self::rate(o.ar, Self::keycode(fnum, block), o.ks);
-            if rate >= 62 {
-                o.att = 0;
-                o.eg = Eg::Decay;
+        if on {
+            if !o.key && !csm {
+                o.phase = 0;
+                o.ssgn = 0;
+                Self::start_attack(o, kc);
             }
-        } else if !on && o.key {
-            o.eg = Eg::Release;
+        } else if o.key && !csm {
+            Self::enter_release(o);
         }
         o.key = on;
+    }
+
+    fn key_on_csm(&mut self, slot: usize) {
+        let (fnum, block) = self.op_freq(2, slot);
+        let kc = Self::keycode(fnum, block);
+        let o = &mut self.ch[2].ops[slot];
+        if !o.key && self.key_csm == 0 {
+            o.phase = 0;
+            o.ssgn = 0;
+            Self::start_attack(o, kc);
+        }
+    }
+
+    fn key_off_csm(&mut self, slot: usize) {
+        let o = &mut self.ch[2].ops[slot];
+        if !o.key {
+            Self::enter_release(o);
+        }
     }
 
     fn op_freq(&self, c: usize, slot: usize) -> (u16, u8) {
@@ -383,44 +565,107 @@ impl Ym2612 {
         }
     }
 
+    fn update_ssg_eg(&mut self) {
+        for c in 0..6 {
+            for s in 0..4 {
+                let o = self.ch[c].ops[s];
+                if o.ssg & 8 == 0 || o.att < 0x200 || !o.eg.active() {
+                    continue;
+                }
+                let (fnum, block) = self.op_freq(c, s);
+                let kc = Self::keycode(fnum, block);
+                let o = &mut self.ch[c].ops[s];
+                if o.ssg & 1 != 0 {
+                    // Hold mode
+                    if o.ssg & 2 != 0 {
+                        o.ssgn = 4;
+                    }
+                    if o.eg != Eg::Attack && (o.ssgn ^ (o.ssg & 4)) == 0 {
+                        o.att = 0x3ff;
+                    }
+                } else {
+                    // Loop mode
+                    if o.ssg & 2 != 0 {
+                        o.ssgn ^= 4;
+                    } else {
+                        o.phase = 0;
+                    }
+                    if o.eg != Eg::Attack {
+                        Self::start_attack(o, kc);
+                    }
+                }
+            }
+        }
+    }
+
     fn update_eg(&mut self) {
         for c in 0..6 {
             for s in 0..4 {
                 let (fnum, block) = self.op_freq(c, s);
                 let kc = Self::keycode(fnum, block);
                 let o = self.ch[c].ops[s];
-                let sl = if o.sl == 15 {
-                    0x3e0
-                } else {
-                    (o.sl as u16) << 5
-                };
+                if o.eg == Eg::Off {
+                    continue;
+                }
+                let sl = Self::sl_level(o.sl);
                 let r = match o.eg {
                     Eg::Attack => Self::rate(o.ar, kc, o.ks),
                     Eg::Decay => Self::rate(o.dr, kc, o.ks),
                     Eg::Sustain => Self::rate(o.sr, kc, o.ks),
                     Eg::Release => Self::rate(o.rr * 2 + 1, kc, o.ks),
+                    Eg::Off => 0,
                 };
                 let inc = self.eg_inc(r);
                 let o = &mut self.ch[c].ops[s];
                 match o.eg {
                     Eg::Attack => {
-                        if r >= 62 {
-                            o.att = 0;
-                        } else if inc > 0 {
+                        // Hardware blocks attack once inside Attack if AR+KSR >= 62.
+                        if r < 62 && inc > 0 {
                             let a = o.att as i32;
                             o.att = (a + ((!a * inc as i32) >> 4)).max(0) as u16;
                         }
                         if o.att == 0 {
-                            o.eg = Eg::Decay;
+                            o.eg = if o.sl == 0 { Eg::Sustain } else { Eg::Decay };
                         }
                     }
                     Eg::Decay => {
-                        o.att = (o.att + inc).min(0x3ff);
+                        if o.ssg & 8 != 0 {
+                            if o.att < 0x200 {
+                                o.att = (o.att + 4 * inc).min(0x3ff);
+                            }
+                        } else {
+                            o.att = (o.att + inc).min(0x3ff);
+                        }
                         if o.att >= sl {
                             o.eg = Eg::Sustain;
                         }
                     }
-                    Eg::Sustain | Eg::Release => o.att = (o.att + inc).min(0x3ff),
+                    Eg::Sustain => {
+                        if o.ssg & 8 != 0 {
+                            if o.att < 0x200 {
+                                o.att = (o.att + 4 * inc).min(0x3ff);
+                            }
+                        } else {
+                            o.att = (o.att + inc).min(0x3ff);
+                        }
+                    }
+                    Eg::Release => {
+                        if o.ssg & 8 != 0 {
+                            if o.att < 0x200 {
+                                o.att = (o.att + 4 * inc).min(0x3ff);
+                            }
+                            if o.att >= 0x200 {
+                                o.att = 0x3ff;
+                                o.eg = Eg::Off;
+                            }
+                        } else {
+                            o.att = (o.att + inc).min(0x3ff);
+                            if o.att >= 0x3ff {
+                                o.eg = Eg::Off;
+                            }
+                        }
+                    }
+                    Eg::Off => {}
                 }
             }
         }
@@ -434,10 +679,10 @@ impl Ym2612 {
             q = 255 - q;
         }
         let total = t.logsin[q] as u32 + (att << 2);
-        if total >= 0x1a00 {
+        if total >= 0x0d00 {
             return 0;
         }
-        let v = ((t.exp[(total & 0xff) as usize] as u32 * 2) >> (total >> 8)).min(8191) as i32;
+        let v = (t.exp[(total & 0xff) as usize] as u32 >> (total >> 8)) as i32;
         if p & 0x200 != 0 { -v } else { v }
     }
 
@@ -445,38 +690,21 @@ impl Ym2612 {
     /// channels' 9-bit DAC levels, including the discrete YM2612's crossover
     /// ("ladder") offsets.
     pub fn clock(&mut self) -> (i32, i32) {
-        self.timers();
-        self.eg_div += 1;
-        if self.eg_div == 3 {
-            self.eg_div = 0;
-            self.eg_cnt = self.eg_cnt.wrapping_add(1);
-            self.update_eg();
-        }
-        if self.lfo_on {
-            self.lfo_cnt += 1;
-            if self.lfo_cnt >= LFO_PERIOD[self.lfo_freq as usize] {
-                self.lfo_cnt = 0;
-                self.lfo_step = (self.lfo_step + 1) & 127;
-            }
-        }
-        let am_wave = {
-            let s = self.lfo_step as u32;
-            if s < 64 { s * 2 } else { (127 - s) * 2 }
-        };
-        let pm_wave: i32 = {
-            let s = (self.lfo_step >> 2) as i32 & 31;
-            match s {
-                0..=8 => s,
-                9..=24 => 16 - s,
-                _ => s - 32,
-            }
-        };
+        // 1. Update SSG-EG transitions before generating the sample.
+        self.update_ssg_eg();
+
+        // Hardware AM waveform: 126 -> 0 -> 126 (held at 126 when LFO is off).
+        let s = self.lfo_step as u32;
+        let am_wave = if s < 64 { (s ^ 63) << 1 } else { (s & 63) << 1 };
+        let pm_step = (self.lfo_step >> 2) as usize & 31;
+
+        // 2. Compute channel outputs (and advance operator phases).
         let (mut l, mut r) = (0, 0);
         for c in 0..6 {
             let out = if c == 5 && self.dac_on {
                 ((self.dac as i32) - 128) << 6
             } else {
-                self.channel(c, am_wave, pm_wave)
+                self.channel(c, am_wave, pm_step)
             };
             let o = out.clamp(-8192, 8191) >> 5;
             // In each sample's four output cycles, the Model 1 YM2612 drives a
@@ -489,48 +717,129 @@ impl Ym2612 {
             l += if self.ch[c].left { on } else { off };
             r += if self.ch[c].right { on } else { off };
         }
+
+        // 3. Advance LFO.
+        if self.lfo_on {
+            self.lfo_cnt += 1;
+            if self.lfo_cnt >= LFO_PERIOD[self.lfo_freq as usize] {
+                self.lfo_cnt = 0;
+                self.lfo_step = (self.lfo_step + 1) & 127;
+            }
+        }
+
+        // 4. Advance EG every 3 samples; 12-bit counter wraps 4096 -> 1 (skips 0).
+        self.eg_div += 1;
+        if self.eg_div >= 3 {
+            self.eg_div = 0;
+            self.eg_cnt += 1;
+            if self.eg_cnt >= 4096 {
+                self.eg_cnt = 1;
+            }
+            self.update_eg();
+        }
+
+        // 5. Timers and CSM auto key-on / key-off.
+        self.key_csm <<= 1;
+        self.timers();
+        if self.key_csm & 2 != 0 {
+            for s in 0..4 {
+                self.key_off_csm(s);
+            }
+            self.key_csm = 0;
+        }
+
         (l, r)
     }
 
-    fn channel(&mut self, c: usize, am_wave: u32, pm_wave: i32) -> i32 {
+    fn op_att(o: &Op, am_wave: u32, ams: u8) -> u32 {
+        let eg_att = if o.ssg & 8 != 0 && o.eg.active() && (o.ssgn ^ (o.ssg & 4)) != 0 {
+            0x200u16.wrapping_sub(o.att) & 0x3ff
+        } else {
+            o.att
+        };
+        let mut att = eg_att as u32 + ((o.tl as u32) << 3);
+        if o.am {
+            att += am_wave >> AM_SHIFT[ams as usize];
+        }
+        att
+    }
+
+    fn channel(&mut self, c: usize, am_wave: u32, pm_step: usize) -> i32 {
         let ch = self.ch[c];
-        let mut outs = [0i32; 4];
+        let t = tables();
+
+        // OP1 (slot 0) feedback: NOT shifted by >> 1 in op_calc1.
         let fb = if ch.fb != 0 {
             (ch.fb_out[0] + ch.fb_out[1]) >> (10 - ch.fb)
         } else {
             0
         };
-        // Operator evaluation order OP1, OP2, OP3, OP4 = slots 0, 2, 1, 3.
-        let order = [0usize, 2, 1, 3];
-        let mut out_by_op = [0i32; 4];
-        for (n, &slot) in order.iter().enumerate() {
-            let m = |k: usize| out_by_op[k];
-            let modin = match (ch.alg, n) {
-                (_, 0) => fb,
-                (0 | 3..=6, 1) => m(0),
-                (0, 2) => m(1),
-                (1, 2) => m(0) + m(1),
-                (2, 2) => m(1),
-                (3, 2) | (4, 2) | (6, 2) => 0,
-                (5, 2) => m(0),
-                (0, 3) => m(2),
-                (1, 3) => m(2),
-                (2, 3) => m(0) + m(2),
-                (3, 3) => m(1) + m(2),
-                (4, 3) => m(2),
-                (5, 3) => m(0),
-                _ => 0,
-            };
-            let o = self.ch[c].ops[slot];
-            let (mut fnum, block) = self.op_freq(c, slot);
-            if self.lfo_on && ch.pms != 0 {
-                let d =
-                    (fnum as i64 * PM_DEPTH[ch.pms as usize] as i64 * pm_wave as i64) / (8 * 17312);
-                fnum = (fnum as i64 + d).clamp(0, 0x7ff) as u16;
+
+        let eval = |slot: usize, phase_mod: i32, carrier: bool| -> i32 {
+            let o = &ch.ops[slot];
+            let att = Self::op_att(o, am_wave, ch.ams);
+            if att >= 0x340 {
+                return 0;
             }
+            let phase_out = (o.phase >> 10).wrapping_add(phase_mod as u32);
+            let v = Self::op_out(phase_out, att);
+            if carrier { v & CARRIER_MASK } else { v }
+        };
+
+        // Hardware/GPGX slot evaluation order: OP1 (0), OP3 (1), OP2 (2), OP4 (3),
+        // with 1-sample MEM pipeline delay on algorithms 0, 1, 2, 3 and 5.
+        let prev_mem = ch.mem_value;
+        let out1 = eval(0, fb, ch.alg == 7);
+        self.ch[c].fb_out = [ch.fb_out[1], out1];
+
+        let (m2, c1, next_mem_base) = match ch.alg {
+            0 => (prev_mem, out1, 0),
+            1 => (prev_mem, 0, out1),
+            2 => (prev_mem, 0, 0),
+            3 => (0, out1, 0),
+            4 | 6 => (0, out1, 0),
+            5 => (prev_mem, out1, out1),
+            _ => (0, 0, 0),
+        };
+
+        let out3 = eval(1, m2 >> 1, matches!(ch.alg, 5..=7));
+        let out2 = eval(2, c1 >> 1, matches!(ch.alg, 4..=7));
+
+        let c2 = match ch.alg {
+            0 | 1 | 4 => out3,
+            2 => out1 + out3,
+            3 => prev_mem + out3,
+            5 => out1,
+            _ => 0,
+        };
+        let out4 = eval(3, c2 >> 1, true);
+
+        self.ch[c].mem_value = match ch.alg {
+            0 | 2 | 3 => out2,
+            1 => next_mem_base + out2,
+            5 => next_mem_base,
+            _ => 0,
+        };
+
+        // Advance phase counters AFTER output calculations (LFO PM at 12-bit precision;
+        // block and keycode are unmodified by LFO PM).
+        for slot in 0..4 {
+            let (fnum, block) = self.op_freq(c, slot);
             let kc = Self::keycode(fnum, block);
-            let mut base = ((fnum as u32) << block) >> 1;
+            let o = self.ch[c].ops[slot];
             let dt = DT[(o.dt & 3) as usize][kc as usize] as u32;
+            let pm_off = if ch.pms != 0 {
+                let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + (ch.pms as usize) * 32 + pm_step;
+                t.lfo_pm[idx] as i32
+            } else {
+                0
+            };
+            let mut base = if pm_off != 0 {
+                let fn12 = (((fnum as i32) << 1) + pm_off) as u32 & 0xfff;
+                (fn12 << block) >> 2
+            } else {
+                ((fnum as u32) << block) >> 1
+            };
             base = if o.dt & 4 != 0 {
                 base.wrapping_sub(dt)
             } else {
@@ -541,28 +850,20 @@ impl Ym2612 {
             } else {
                 base * o.mul as u32
             };
-            let phase_out = (o.phase >> 10).wrapping_add((modin >> 1) as u32);
-            let mut att = o.att as u32 + ((o.tl as u32) << 3);
-            if o.am && self.lfo_on {
-                att += am_wave >> AM_SHIFT[ch.ams as usize];
-            }
-            let v = Self::op_out(phase_out, att.min(0x3ff));
-            out_by_op[n] = v;
-            outs[n] = v;
             self.ch[c].ops[slot].phase = (o.phase + inc) & 0xfffff;
         }
-        self.ch[c].fb_out = [ch.fb_out[1], outs[0]];
+
         match ch.alg {
-            0..=3 => outs[3],
-            4 => outs[1] + outs[3],
-            5 | 6 => outs[1] + outs[2] + outs[3],
-            _ => outs.iter().sum(),
+            0..=3 => out4,
+            4 => out2 + out4,
+            5 | 6 => out3 + out2 + out4,
+            _ => out1 + out3 + out2 + out4,
         }
     }
 
     fn timers(&mut self) {
         if self.mode & 1 != 0 {
-            self.ta_cnt -= 1;
+            self.ta_cnt = self.ta_cnt.saturating_sub(1);
             if self.ta_cnt == 0 {
                 self.ta_cnt = 1024 - self.ta;
                 if self.mode & 4 != 0 {
@@ -570,18 +871,17 @@ impl Ym2612 {
                 }
                 if self.mode & 0xc0 == 0x80 {
                     for s in 0..4 {
-                        self.key(2, s, true);
-                        self.key(2, s, false);
-                        self.ch[2].ops[s].eg = Eg::Attack;
+                        self.key_on_csm(s);
                     }
+                    self.key_csm = 1;
                 }
             }
         }
         if self.mode & 2 != 0 {
             self.tb_div += 1;
-            if self.tb_div == 16 {
+            if self.tb_div >= 16 {
                 self.tb_div = 0;
-                self.tb_cnt -= 1;
+                self.tb_cnt = self.tb_cnt.saturating_sub(1);
                 if self.tb_cnt == 0 {
                     self.tb_cnt = 256 - self.tb as u16;
                     if self.mode & 8 != 0 {
@@ -595,19 +895,28 @@ impl Ym2612 {
     pub fn save(&self, w: &mut StateWriter) {
         w.bytes(&self.regs[0]);
         w.bytes(&self.regs[1]);
-        w.bytes(&self.addr);
+        w.u16(self.addr);
+        w.u8(self.fn_h);
+        w.u8(self.ch3_latch);
+        w.u8(self.key_csm);
+        w.u8(self.dac);
+        w.bool(self.dac_on);
         for c in &self.ch {
+            w.u16(c.fnum);
+            w.u8(c.block);
             w.i32(c.fb_out[0]);
             w.i32(c.fb_out[1]);
-            w.u8(c.latch);
+            w.i32(c.mem_value);
             for o in &c.ops {
                 w.u32(o.phase);
                 w.u16(o.att);
                 w.u8(o.eg as u8);
+                w.u8(o.ssgn);
                 w.bool(o.key);
             }
         }
-        w.u8(self.ch3_latch);
+        w.u16s(&self.ch3_fnum);
+        w.bytes(&self.ch3_block);
         w.u8(self.mode);
         w.u8(self.lfo_cnt);
         w.u8(self.lfo_step);
@@ -626,10 +935,70 @@ impl Ym2612 {
         r.bytes_into(&mut regs[1]);
         for part in 0..2 {
             for reg in 0x22..=0xb6u8 {
+                if matches!(reg, 0x27 | 0x28 | 0x2a | 0x2b | 0xa0..=0xae)
+                    || (part == 1 && reg < 0x30)
+                {
+                    continue;
+                }
+                self.apply(part, reg, regs[part][reg as usize]);
+            }
+        }
+        self.regs = regs;
+        self.addr = r.u16() & 0x1ff;
+        self.fn_h = r.u8() & 0x3f;
+        self.ch3_latch = r.u8() & 0x3f;
+        self.key_csm = r.u8() & 3;
+        self.dac = r.u8();
+        self.dac_on = r.bool();
+        for c in self.ch.iter_mut() {
+            c.fnum = r.u16() & 0x7ff;
+            c.block = r.u8() & 7;
+            c.fb_out = [r.i32(), r.i32()];
+            c.mem_value = r.i32();
+            for o in c.ops.iter_mut() {
+                o.phase = r.u32() & 0xfffff;
+                o.att = r.u16().min(0x3ff);
+                o.eg = match r.u8() {
+                    0 => Eg::Attack,
+                    1 => Eg::Decay,
+                    2 => Eg::Sustain,
+                    3 => Eg::Release,
+                    _ => Eg::Off,
+                };
+                o.ssgn = r.u8() & 4;
+                o.key = r.bool();
+            }
+        }
+        r.u16s_into(&mut self.ch3_fnum);
+        for f in &mut self.ch3_fnum {
+            *f &= 0x7ff;
+        }
+        r.bytes_into(&mut self.ch3_block);
+        for b in &mut self.ch3_block {
+            *b &= 7;
+        }
+        self.mode = r.u8() & 0xcf;
+        self.lfo_cnt = r.u8();
+        self.lfo_step = r.u8() & 127;
+        self.ta_cnt = r.u16().clamp(1, 1024);
+        self.tb_cnt = r.u16().clamp(1, 256);
+        self.tb_div = r.u8().min(15);
+        self.status = r.u8() & 3;
+        self.eg_cnt = r.u32() & 0xfff;
+        self.eg_div = r.u8().min(2);
+    }
+
+    /// Load states produced before Mega Drive state version 16.
+    pub fn load_legacy(&mut self, r: &mut StateReader) {
+        self.reset();
+        let mut regs = [[0u8; 256]; 2];
+        r.bytes_into(&mut regs[0]);
+        r.bytes_into(&mut regs[1]);
+        for part in 0..2 {
+            for reg in 0x22..=0xb6u8 {
                 if reg == 0x27 || reg == 0x28 || (part == 1 && reg < 0x30) {
                     continue;
                 }
-                // Replay the fnum latch before the low byte that consumes it.
                 if (0xa0..=0xa2).contains(&reg) || (0xa8..=0xaa).contains(&reg) {
                     let hi = reg + 4;
                     self.apply(part, hi, regs[part][hi as usize]);
@@ -638,32 +1007,35 @@ impl Ym2612 {
             }
         }
         self.regs = regs;
-        r.bytes_into(&mut self.addr);
+        let mut addr = [0u8; 2];
+        r.bytes_into(&mut addr);
+        self.addr = addr[0] as u16;
         for c in self.ch.iter_mut() {
             c.fb_out = [r.i32(), r.i32()];
-            c.latch = r.u8();
+            self.fn_h = r.u8() & 0x3f;
             for o in c.ops.iter_mut() {
-                o.phase = r.u32();
-                o.att = r.u16();
+                o.phase = r.u32() & 0xfffff;
+                o.att = r.u16().min(0x3ff);
                 o.eg = match r.u8() {
                     0 => Eg::Attack,
                     1 => Eg::Decay,
                     2 => Eg::Sustain,
+                    _ if o.att >= 0x3ff => Eg::Off,
                     _ => Eg::Release,
                 };
                 o.key = r.bool();
             }
         }
-        self.ch3_latch = r.u8();
-        self.mode = r.u8();
+        self.ch3_latch = r.u8() & 0x3f;
+        self.mode = r.u8() & 0xcf;
         self.lfo_cnt = r.u8();
-        self.lfo_step = r.u8();
-        self.ta_cnt = r.u16();
-        self.tb_cnt = r.u16();
-        self.tb_div = r.u8();
-        self.status = r.u8();
-        self.eg_cnt = r.u32();
-        self.eg_div = r.u8();
+        self.lfo_step = r.u8() & 127;
+        self.ta_cnt = r.u16().clamp(1, 1024);
+        self.tb_cnt = r.u16().clamp(1, 256);
+        self.tb_div = r.u8().min(15);
+        self.status = r.u8() & 3;
+        self.eg_cnt = r.u32() & 0xfff;
+        self.eg_div = r.u8().min(2);
     }
 }
 
@@ -720,7 +1092,7 @@ mod tests {
         for _ in 0..n / 2 {
             y.clock();
         }
-        assert_eq!(y.ch[0].ops[3].eg, Eg::Release);
+        assert!(matches!(y.ch[0].ops[3].eg, Eg::Release | Eg::Off));
     }
 
     #[test]
@@ -761,6 +1133,67 @@ mod tests {
     }
 
     #[test]
+    fn ym_shared_addr_latch_ssg_eg_lfo_am_and_reset() {
+        // Shared 9-bit address latch: writing bank-1 address on port 2 and data
+        // on port 1 reaches bank 1.
+        let mut y = Ym2612::new();
+        y.write(2, 0x40);
+        y.write(1, 0x33);
+        assert_eq!(y.ch[3].ops[0].tl, 0x33);
+
+        // LFO AM is held at 126 when LFO is disabled and still attenuates ops
+        // with AM enabled.
+        let mut y = Ym2612::new();
+        setup_sine(&mut y);
+        y.write(0, 0x6c);
+        y.write(1, 0x80); // OP4 AM enable
+        y.write(0, 0xb4);
+        y.write(1, 0xf0); // L+R, AMS=3 (11.8 dB)
+        y.write(0, 0x28);
+        y.write(1, 0xf0);
+        let peak_am = (0..200).map(|_| y.clock().0 - 24).max().unwrap();
+        let mut y2 = Ym2612::new();
+        setup_sine(&mut y2);
+        y2.write(0, 0x28);
+        y2.write(1, 0xf0);
+        let peak_no_am = (0..200).map(|_| y2.clock().0 - 24).max().unwrap();
+        assert!(
+            peak_am * 3 < peak_no_am,
+            "LFO off still holds AM at 126: {peak_am} vs {peak_no_am}"
+        );
+
+        // SSG-EG looping sawtooth restarts attenuation instead of staying silent.
+        let mut y = Ym2612::new();
+        setup_sine(&mut y);
+        y.write(0, 0x6c);
+        y.write(1, 0x18); // fast DR
+        y.write(0, 0x8c);
+        y.write(1, 0xff); // SL=15
+        y.write(0, 0x9c);
+        y.write(1, 0x08); // SSG-EG loop down
+        y.write(0, 0x28);
+        y.write(1, 0xf0);
+        let mut min_after = 0x3ff;
+        let mut saw_high = false;
+        for _ in 0..4000 {
+            y.clock();
+            let a = y.ch[0].ops[3].att;
+            if a >= 0x180 {
+                saw_high = true;
+            } else if saw_high {
+                min_after = min_after.min(a);
+            }
+        }
+        assert!(saw_high && min_after == 0, "SSG-EG looped back to 0");
+
+        // Reset clears internal counters and DAC to 0x80.
+        y.write(0, 0x2a);
+        y.write(1, 0x00);
+        y.reset();
+        assert_eq!((y.eg_cnt, y.eg_div, y.dac, y.lfo_step), (0, 0, 0x80, 0));
+    }
+
+    #[test]
     fn ym_state_round_trip() {
         let mut y = Ym2612::new();
         setup_sine(&mut y);
@@ -769,10 +1202,17 @@ mod tests {
         for _ in 0..1000 {
             y.clock();
         }
+        // Leave an uncommitted FNUM high-byte latch to verify load does not
+        // corrupt the active channel pitch or default DAC.
+        y.write(0, 0xa4);
+        y.write(1, 0x3f);
         let mut w = StateWriter::new();
         y.save(&mut w);
         let mut z = Ym2612::new();
-        z.load(&mut StateReader::new(&w.buf));
+        let mut r = StateReader::new(&w.buf);
+        z.load(&mut r);
+        assert!(!r.bad && r.at_end());
+        assert_eq!(z.dac, 0x80);
         for _ in 0..500 {
             assert_eq!(y.clock(), z.clock());
         }

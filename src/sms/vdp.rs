@@ -20,7 +20,7 @@ pub enum Kind {
 /// TMS9918A palette (index 0 is transparent and shows the backdrop).
 const TMS: [u32; 16] = [
     0x000000, 0x000000, 0x21c842, 0x5edc78, 0x5455ed, 0x7d76fc, 0xd4524d, 0x42ebf5, 0xfc5554,
-    0xff7978, 0xd4c154, 0xe6ce80, 0x21b03b, 0xc95bba, 0xcccccc, 0xffffff,
+    0xff7978, 0xd4c154, 0xe6ce80, 0x21b03b, 0xc95bb4, 0xcccccc, 0xffffff,
 ];
 
 /// Fixed 6-bit (BBGGRR) colours the SMS and Game Gear VDPs use for TMS9918 modes.
@@ -52,16 +52,21 @@ pub struct Vdp {
     line_counter: u8,
     line_pending: bool,
     vscroll: u8,
-    /// Mode 4 sprites parsed for the next line: row, X, pattern.
-    obj: [[u8; 3]; 8],
-    obj_count: u8,
+    /// Sprites parsed one line ahead, double-buffered by `line & 1`:
+    /// Mode 4 uses `[row, x, pattern, 0]`; TMS uses `[row, x, pattern, attr]`.
+    obj: [[[u8; 4]; 8]; 2],
+    obj_count: [u8; 2],
     /// Hardware sprites-per-line limit. When off, the sprites past it are
     /// drawn too, but the overflow and collision flags still follow the
     /// hardware. A frontend option, not saved in states.
     pub sprite_limit: bool,
-    /// Mode 4 sprites past the eighth, kept only when `sprite_limit` is off.
-    extra: Vec<[u8; 3]>,
+    /// Sprites past the hardware limit, kept only when `sprite_limit` is off.
+    extra: [Vec<[u8; 4]>; 2],
     spr_ovr: bool,
+    /// First Mode 4 sprite collision: `(line << 8) | ((x + 13) >> 1)` (GPGX `spr_col`).
+    spr_col: u16,
+    /// Palette indices of the most recently rendered line (for HBlank `remap_line`).
+    last_idx: [u8; 256],
     /// Active height latched at the start of the frame, as GPGX does.
     height: u16,
     pub frame: Vec<u32>,
@@ -69,18 +74,29 @@ pub struct Vdp {
 
 impl Vdp {
     pub fn new(kind: Kind, pal: bool) -> Self {
+        Self::new_inner(kind, pal, false)
+    }
+
+    /// Mark III VDP: 315-5124 with blank power-on registers (no SMS boot ROM).
+    pub fn new_mark3(pal: bool) -> Self {
+        Self::new_inner(Kind::Sms, pal, true)
+    }
+
+    fn new_inner(kind: Kind, pal: bool, mark3: bool) -> Self {
         // Without a BIOS, GPGX sets the registers the Master System boot ROM
-        // leaves behind; Game Gear name and pattern bases start at $FF.
+        // leaves behind; Mark III leaves them blank; Game Gear name/pattern bases start at $FF.
         let mut regs = [0; 16];
         match kind {
-            Kind::Sms => regs[..7].copy_from_slice(&[0x36, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            Kind::Sms if !mark3 => {
+                regs[..7].copy_from_slice(&[0x36, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff]);
+            }
             Kind::Gg | Kind::GgSms => regs[2..7].fill(0xff),
-            Kind::Tms => {}
+            _ => {}
         }
         regs[10] = 0xff;
         Self {
             kind,
-            sms1: false,
+            sms1: mark3,
             pal,
             vram: vec![0; 0x4000],
             cram: [0; 32],
@@ -95,11 +111,13 @@ impl Vdp {
             line_counter: 0xff,
             line_pending: false,
             vscroll: 0,
-            obj: [[0; 3]; 8],
-            obj_count: 0,
+            obj: [[[0; 4]; 8]; 2],
+            obj_count: [0; 2],
             sprite_limit: true,
-            extra: Vec::new(),
+            extra: [Vec::new(), Vec::new()],
             spr_ovr: false,
+            spr_col: 0,
+            last_idx: [0x40; 256],
             height: 192,
             frame: vec![0; MAX_W * 240],
         }
@@ -109,13 +127,16 @@ impl Vdp {
         self.kind != Kind::Tms && self.regs[0] & 4 != 0
     }
 
+    pub fn code(&self) -> u8 {
+        self.code
+    }
+
     pub fn active_lines(&self) -> u16 {
-        if self.mode4() && !self.sms1 && self.regs[0] & 2 != 0 {
-            if self.regs[1] & 0x10 != 0 {
-                return 224;
-            }
-            if self.regs[1] & 8 != 0 && self.pal {
-                return 240;
+        if self.kind != Kind::Tms && !self.sms1 {
+            match (self.regs[0] & 0x06) | (self.regs[1] & 0x18) {
+                0x0e => return 240,
+                0x16 => return 224,
+                _ => {}
             }
         }
         192
@@ -160,13 +181,14 @@ impl Vdp {
     }
 
     fn line_irq(&self) -> bool {
-        self.mode4() && self.line_pending && self.regs[0] & 0x10 != 0
+        self.kind != Kind::Tms && self.line_pending && self.regs[0] & 0x10 != 0
     }
 
     pub fn v_counter(&self, line: u16) -> u8 {
         let (jump, back) = match (self.pal, self.active_lines()) {
             (false, 192) => (0xda, 6),
-            (false, _) => (0xea, 6),
+            (false, 224) => (0xea, 6),
+            (false, _) => (0x106, 6),
             (true, 192) => (0xf2, 57),
             (true, 224) => (0x102, 57),
             (true, _) => (0x10a, 57),
@@ -175,19 +197,52 @@ impl Vdp {
     }
 
     pub fn read_status(&mut self) -> u8 {
+        self.read_status_inner(None)
+    }
+
+    /// Cycle-accurate status read: on the line of a Mode 4 sprite collision,
+    /// defer SCOL until the H-counter reaches the collision pixel (GPGX `vdp_z80_ctrl_r`).
+    pub fn read_status_at(&mut self, line: u16, hc_next: u8) -> u8 {
+        self.read_status_inner(Some((line, hc_next)))
+    }
+
+    fn read_status_inner(&mut self, timing: Option<(u16, u8)>) -> u8 {
         self.latch = false;
-        let v = self.status | if self.regs[0] & 4 != 0 { 0x1f } else { 0 };
+        let mut v = self.status | if self.regs[0] & 4 != 0 { 0x1f } else { 0 };
         self.status &= 0x1f;
+        if let Some((line, hc)) = timing
+            && v & 0x20 != 0
+            && line == (self.spr_col >> 8)
+            && (hc < (self.spr_col as u8) || hc > 0xf3)
+        {
+            self.status |= 0x20;
+            v &= !0x20;
+        }
         self.line_pending = false;
         v
     }
 
-    pub fn write_ctrl(&mut self, v: u8) {
+    /// If writing `v` to the control port will commit a register write, return its index.
+    pub fn peek_ctrl_reg(&self, v: u8) -> Option<usize> {
+        if !self.latch {
+            return None;
+        }
+        match v >> 6 {
+            2 | 3 if self.kind == Kind::Tms => Some((v & 7) as usize),
+            2 => Some((v & 15) as usize),
+            _ => None,
+        }
+    }
+
+    /// Write the control port; returns `Some((reg, old, new))` when a register changed.
+    pub fn write_ctrl(&mut self, v: u8) -> Option<(usize, u8, u8)> {
         if !self.latch {
             self.latch = true;
             self.first = v;
-            self.addr = (self.addr & 0x3f00) | v as u16;
-            return;
+            if self.kind != Kind::Tms {
+                self.addr = (self.addr & 0x3f00) | v as u16;
+            }
+            return None;
         }
         self.latch = false;
         self.code = v >> 6;
@@ -196,22 +251,55 @@ impl Vdp {
             0 => {
                 self.buffer = self.vram[self.addr as usize];
                 self.addr = (self.addr + 1) & 0x3fff;
+                None
             }
-            2 | 3 if self.kind == Kind::Tms => self.regs[(v & 7) as usize] = self.first,
-            2 => self.regs[(v & 15) as usize] = self.first,
-            _ => {}
+            2 | 3 if self.kind == Kind::Tms => {
+                let r = (v & 7) as usize;
+                let old = self.regs[r];
+                let d = self.first;
+                self.regs[r] = d;
+                // TMS9918A 4K/16K VRAM address swizzle on R1 bit 7 toggle (GPGX `vdp_reg_w`).
+                if r == 1 && (old ^ d) & 0x80 != 0 {
+                    let copy = self.vram.clone();
+                    for i in (0..0x4000).step_by(2) {
+                        let dst = if d & 0x80 != 0 {
+                            (i & 0x203f) | ((i << 6) & 0x1000) | ((i >> 1) & 0x0fc0)
+                        } else {
+                            (i & 0x203f) | ((i >> 6) & 0x0040) | ((i << 1) & 0x1f80)
+                        };
+                        self.vram[dst] = copy[i];
+                        self.vram[dst + 1] = copy[i + 1];
+                    }
+                }
+                Some((r, old, d))
+            }
+            2 => {
+                let r = (v & 15) as usize;
+                let old = self.regs[r];
+                let d = self.first;
+                self.regs[r] = d;
+                Some((r, old, d))
+            }
+            _ => None,
         }
     }
 
     pub fn write_data(&mut self, v: u8) {
         self.latch = false;
         let a = self.addr as usize;
-        if self.code == 3 && self.kind != Kind::Tms {
+        if self.kind == Kind::Tms {
+            self.vram[a] = v;
+            self.addr = (self.addr + 1) & 0x3fff;
+            return;
+        }
+        let mut buf = v;
+        if self.code == 3 {
             if self.kind == Kind::Gg {
                 if a & 1 == 0 {
                     self.gg_latch = v;
                 } else {
                     self.cram[(a >> 1) & 31] = (v as u16) << 8 | self.gg_latch as u16;
+                    buf = self.gg_latch;
                 }
             } else {
                 self.cram[a & 31] = v as u16;
@@ -219,7 +307,7 @@ impl Vdp {
         } else {
             self.vram[a] = v;
         }
-        self.buffer = v;
+        self.buffer = buf;
         self.addr = (self.addr + 1) & 0x3fff;
     }
 
@@ -237,6 +325,7 @@ impl Vdp {
     /// line's start.
     pub fn start_line(&mut self, line: u16, early: bool) -> bool {
         let active = self.height;
+        let total = self.total_lines();
         // GPGX raises the frame flag at the end of the first VBlank line.
         if line == active + 1 && !early {
             self.status |= 0x80;
@@ -244,15 +333,20 @@ impl Vdp {
         if line == 0 {
             self.vscroll = self.regs[9];
         }
-        if line <= active {
+        if line == total - 1 {
+            self.line_counter = self.regs[10];
+        } else if line == active {
+            if self.line_counter == 0 {
+                self.line_pending = true;
+                return self.line_irq();
+            }
+        } else if line < active {
             if self.line_counter == 0 {
                 self.line_counter = self.regs[10];
                 self.line_pending = true;
                 return self.line_irq();
             }
             self.line_counter -= 1;
-        } else {
-            self.line_counter = self.regs[10];
         }
         false
     }
@@ -278,38 +372,62 @@ impl Vdp {
     }
 
     pub fn render_line(&mut self, y: usize) {
+        if self.mode4() {
+            self.mode4_line(y);
+        } else {
+            self.tms_line(y);
+        }
+        self.remap_line(y);
+    }
+
+    /// Re-translate the cached palette indices of line `y` into RGB (GPGX `remap_line`).
+    pub fn remap_line(&mut self, y: usize) {
         let mut line = [0u32; 256];
         if self.mode4() {
-            self.mode4_line(y, &mut line);
+            let backdrop = self.color(16 + (self.regs[7] as usize & 15));
+            for (o, &px) in line.iter_mut().zip(self.last_idx.iter()) {
+                *o = if px == 0x40 {
+                    backdrop
+                } else {
+                    self.color(px as usize)
+                };
+            }
         } else {
-            self.tms_line(y, &mut line);
+            let backdrop = self.tms(self.regs[7]);
+            for (o, &px) in line.iter_mut().zip(self.last_idx.iter()) {
+                *o = if px == 0x40 || (px & 15) == 0 {
+                    backdrop
+                } else {
+                    self.tms(px & 15)
+                };
+            }
         }
         self.frame[y * MAX_W..y * MAX_W + 256].copy_from_slice(&line);
     }
 
-    fn mode4_line(&mut self, y: usize, out: &mut [u32; 256]) {
+    fn mode4_line(&mut self, y: usize) {
         let r = self.regs;
-        let backdrop = self.color(16 + (r[7] as usize & 15));
         // As in GPGX, the overflow flag found while parsing the previous
         // line is applied here, and sprites are parsed even with the display
         // off.
         self.status |= (std::mem::take(&mut self.spr_ovr) as u8) << 6;
         if r[1] & 0x40 == 0 {
             self.parse_sprites(y as i32);
-            out.fill(backdrop);
+            self.last_idx.fill(0x40);
             return;
         }
-        let tall = self.active_lines() > 192;
+        let tall = self.height > 192;
         let name = if tall {
             ((r[2] as usize & 0x0c) << 10) | 0x700
         } else {
             (r[2] as usize & 0x0e) << 10
         };
         let hscroll = if r[0] & 0x40 != 0 && y < 16 {
-            0
+            0x100
         } else {
             r[8] as usize
         };
+        let shift = hscroll & 7;
         // 315-5124: register 2 bit 0 masks name table address bit 10, and
         // registers 3 and 4 mask the tile number for bitplanes 0-1 and 2-3.
         let (nt_mask, tile01, tile23) = if self.sms1 {
@@ -323,15 +441,20 @@ impl Vdp {
         };
         let mut idx = [0u8; 256];
         let mut prio = [false; 256];
-        for (x, (px, pr)) in idx.iter_mut().zip(prio.iter_mut()).enumerate() {
-            let vs = if r[0] & 0x80 != 0 && x >= 192 {
-                0
-            } else {
-                self.vscroll as usize
-            };
+        let mut col_idx = (0x100 - hscroll) >> 3;
+        // Fine HScroll shifts tiles right; the leftmost `shift` pixels are palette 0,
+        // low priority, and tile fetching advances by one column (GPGX `render_bg_m4`).
+        if shift != 0 {
+            col_idx += 1;
+        }
+        let mut vs = self.vscroll as usize;
+        for column in 0..32usize {
+            if column == 24 && r[0] & 0x80 != 0 {
+                vs = 0;
+            }
             let row = if tall { (y + vs) & 255 } else { (y + vs) % 224 };
-            let sx = x.wrapping_sub(hscroll) & 255;
-            let e = name + (((row >> 3) * 64) & nt_mask) + (sx >> 3) * 2;
+            let e = name + (((row >> 3) * 64) & nt_mask) + (col_idx & 0x1f) * 2;
+            col_idx += 1;
             let entry =
                 self.vram[e & 0x3fff] as usize | (self.vram[(e + 1) & 0x3fff] as usize) << 8;
             let py = if entry & 0x400 != 0 {
@@ -339,26 +462,32 @@ impl Vdp {
             } else {
                 row & 7
             };
-            let bit = if entry & 0x200 != 0 {
-                sx & 7
-            } else {
-                7 - (sx & 7)
-            };
             let tile = entry & 0x1ff;
             let (t01, t23) = (tile & tile01, tile & tile23);
-            let c = (0..4).fold(0, |c, p| {
-                let a = if p < 2 { t01 } else { t23 } * 32 + py * 4 + p;
-                c | ((self.vram[a] >> bit) & 1) << p
-            });
-            *px = c | ((entry >> 7) & 0x10) as u8;
-            *pr = entry & 0x1000 != 0 && c != 0;
+            let pal_bit = ((entry >> 7) & 0x10) as u8;
+            let hi_prio = entry & 0x1000 != 0;
+            let x0 = shift + column * 8;
+            for px in 0..8usize {
+                let x = x0 + px;
+                if x >= 256 {
+                    break;
+                }
+                let bit = if entry & 0x200 != 0 { px } else { 7 - px };
+                let c = (0..4).fold(0, |c, p| {
+                    let a = if p < 2 { t01 } else { t23 } * 32 + py * 4 + p;
+                    c | ((self.vram[a] >> bit) & 1) << p
+                });
+                idx[x] = c | pal_bit;
+                prio[x] = hi_prio && c != 0;
+            }
         }
         let zoom = 1 + (r[1] & 1) as usize;
         let mut drawn = [false; 256];
-        let hardware = self.obj_count as usize;
-        let list: Vec<[u8; 3]> = self.obj[..hardware]
+        let slot = y & 1;
+        let hardware = self.obj_count[slot] as usize;
+        let list: Vec<[u8; 4]> = self.obj[slot][..hardware]
             .iter()
-            .chain(&self.extra)
+            .chain(&self.extra[slot])
             .copied()
             .collect();
         // 315-5124: register 6 bits 0-1 mask sprite pattern bits 6-7.
@@ -367,7 +496,7 @@ impl Vdp {
         } else {
             0xff
         };
-        for (k, &[row, x, n]) in list.iter().enumerate() {
+        for (k, &[row, x, n, _]) in list.iter().enumerate() {
             let x = x as i32 - if r[0] & 8 != 0 { 8 } else { 0 };
             let n = (n as usize & sg_mask) | ((r[6] as usize & 4) << 6);
             let zoom = if self.sms1 && k + 4 >= hardware {
@@ -392,7 +521,8 @@ impl Vdp {
                 }
                 if drawn[sx] {
                     // Sprites past the hardware limit never set the collision flag.
-                    if k < hardware {
+                    if k < hardware && self.status & 0x20 == 0 {
+                        self.spr_col = ((y as u16) << 8) | (((sx + 13) >> 1) as u16);
                         self.status |= 0x20;
                     }
                     continue;
@@ -403,32 +533,68 @@ impl Vdp {
                 }
             }
         }
+        if r[0] & 0x20 != 0 {
+            idx[..8].fill(0x40);
+        }
         if (y as u16) + 1 < self.height {
             self.parse_sprites(y as i32);
         }
-        for (x, o) in out.iter_mut().enumerate() {
-            *o = if r[0] & 0x20 != 0 && x < 8 {
-                backdrop
-            } else {
-                self.color(idx[x] as usize)
-            };
-        }
+        self.last_idx = idx;
     }
 
-    /// GPGX `parse_satb_m4`: find up to eight sprites on the line after
-    /// `line`; a ninth sets the overflow flag for display lines.
+    /// GPGX `parse_satb_m4` / `parse_satb_tms`: find up to 8 (Mode 4) or 4 (TMS)
+    /// sprites on the line after `line`, storing them in slot `(line + 1) & 1`.
     pub fn parse_sprites(&mut self, line: i32) {
-        if !self.mode4() {
-            return;
-        }
+        let slot = (line + 1) as usize & 1;
+        self.extra[slot].clear();
         let r = self.regs;
         let h = self.height as i32;
+        if !self.mode4() {
+            // TMS9918A / SMS TMS sprite scan (GPGX `parse_satb_tms`).
+            let mut count = 0;
+            let mut i = 0usize;
+            if r[1] & 0x10 == 0 {
+                let sat = (r[5] as usize & 0x7f) << 7;
+                let height = if r[1] & 2 != 0 { 16 } else { 8 };
+                while i < 32 {
+                    let mut y = self.vram[sat + i * 4] as i32;
+                    if y == 0xd0 {
+                        break;
+                    }
+                    if y >= 224 {
+                        y -= 256;
+                    }
+                    let row = (line - y) >> (r[1] & 1);
+                    if (0..height).contains(&row) {
+                        let o = [
+                            row as u8,
+                            self.vram[sat + i * 4 + 1],
+                            self.vram[sat + i * 4 + 2],
+                            self.vram[sat + i * 4 + 3],
+                        ];
+                        if count == 4 {
+                            self.spr_ovr |= line < h;
+                            if self.sprite_limit {
+                                break;
+                            }
+                            self.extra[slot].push(o);
+                        } else {
+                            self.obj[slot][count] = o;
+                            count += 1;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            self.obj_count[slot] = count as u8;
+            self.status = (self.status & 0xe0) | (i as u8 & 0x1f);
+            return;
+        }
         let height = if r[1] & 2 != 0 { 16 } else { 8 };
         let sat = (r[5] as usize & 0x7e) << 7;
         // 315-5124: register 5 bit 0 masks bit 7 of the X and pattern entries.
         let xn = if self.sms1 && r[5] & 1 == 0 { 0 } else { 0x80 };
         let mut count = 0;
-        self.extra.clear();
         for i in 0..64 {
             let mut y = self.vram[sat + i] as i32;
             if y == 208 && h == 192 {
@@ -443,134 +609,162 @@ impl Vdp {
                 if height == 16 {
                     n &= 0xfe;
                 }
-                let o = [row as u8, self.vram[sat + xn + i * 2], n];
+                let o = [row as u8, self.vram[sat + xn + i * 2], n, 0];
                 if count == 8 {
                     self.spr_ovr |= (0..h).contains(&line);
                     if self.sprite_limit {
                         break;
                     }
-                    self.extra.push(o);
+                    self.extra[slot].push(o);
                     continue;
                 }
-                self.obj[count] = o;
+                self.obj[slot][count] = o;
                 count += 1;
             }
         }
-        self.obj_count = count as u8;
+        self.obj_count[slot] = count as u8;
     }
 
-    fn tms_line(&mut self, y: usize, out: &mut [u32; 256]) {
+    fn tms_line(&mut self, y: usize) {
         let r = self.regs;
-        let backdrop = self.tms(r[7]);
-        out.fill(backdrop);
-        if r[1] & 0x40 == 0 || y >= 192 {
+        self.status |= (std::mem::take(&mut self.spr_ovr) as u8) << 6;
+        if r[1] & 0x40 == 0 {
+            self.parse_sprites(y as i32);
+            self.last_idx.fill(0x40);
             return;
         }
-        let pick = |c: u8| if c == 0 { backdrop } else { self.tms(c) };
-        let nt = (r[2] as usize & 15) << 10;
-        let (text, g2, multi) = (r[1] & 0x10 != 0, r[0] & 2 != 0, r[1] & 8 != 0);
-        let masked = self.kind == Kind::Tms || self.sms1;
-        let row = y >> 3;
-        if text {
-            let (fg, bg) = (pick(r[7] >> 4), pick(r[7] & 15));
-            for col in 0..40 {
-                let n = self.vram[nt + row * 40 + col] as usize;
-                let p = self.vram[((r[4] as usize & 7) << 11) + n * 8 + (y & 7)];
-                for b in 0..6 {
-                    out[8 + col * 6 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
-                }
+        let mut idx = [0x40u8; 256];
+        if y < 192 {
+            let nt = (r[2] as usize & 15) << 10;
+            let mode = ((r[0] & 0x02) | (r[1] & 0x18)) >> 1;
+            let masked = self.kind == Kind::Tms || self.sms1;
+            let mut pg_mask = (!0x3800usize ^ ((r[4] as usize) << 11)) & 0x3fff;
+            let mut ct_mask = (!0x3fc0usize ^ ((r[3] as usize) << 6)) & 0x3fff;
+            if !masked {
+                pg_mask |= 0x1800;
+                ct_mask |= 0x1fc0;
             }
-            return;
-        }
-        for col in 0..32 {
-            let n = self.vram[nt + row * 32 + col] as usize;
-            if multi {
-                let c =
-                    self.vram[((r[4] as usize & 7) << 11) + n * 8 + (row & 3) * 2 + ((y >> 2) & 1)];
-                out[col * 8..col * 8 + 4].fill(pick(c >> 4));
-                out[col * 8 + 4..col * 8 + 8].fill(pick(c & 15));
-                continue;
-            }
-            let (p, c) = if g2 {
-                let i = (row >> 3) * 256 + n;
-                // Unused base bits mask the pattern and colour addresses on
-                // the TMS9918 and 315-5124, not on later VDPs.
-                let (pi, ci) = if masked {
-                    (
-                        i & ((r[4] as usize & 3) << 8 | 0xff),
-                        i & ((r[3] as usize & 0x7f) << 3 | 7),
-                    )
-                } else {
-                    (i, i)
-                };
-                (
-                    self.vram[((r[4] as usize & 4) << 11) + pi * 8 + (y & 7)],
-                    self.vram[((r[3] as usize & 0x80) << 6) + ci * 8 + (y & 7)],
-                )
-            } else {
-                (
-                    self.vram[((r[4] as usize & 7) << 11) + n * 8 + (y & 7)],
-                    self.vram[((r[3] as usize) << 6) + n / 8],
-                )
-            };
-            for b in 0..8 {
-                out[col * 8 + b] = pick(if p & (0x80 >> b) != 0 { c >> 4 } else { c & 15 });
-            }
-        }
-        let sat = (r[5] as usize & 0x7f) << 7;
-        let sg = (r[6] as usize & 7) << 11;
-        let size = if r[1] & 2 != 0 { 16 } else { 8 };
-        let mag = 1 + (r[1] & 1) as usize;
-        let mut drawn = [false; 256];
-        let mut count = 0;
-        for i in 0..32 {
-            let sy = self.vram[sat + i * 4];
-            if sy == 0xd0 {
-                break;
-            }
-            let top = if sy >= 0xe0 {
-                sy as i32 - 255
-            } else {
-                sy as i32 + 1
-            };
-            let line = y as i32 - top;
-            if line < 0 || line >= (size * mag) as i32 {
-                continue;
-            }
-            count += 1;
-            let extra = count > 4;
-            if extra {
-                if self.status & 0x40 == 0 {
-                    self.status = (self.status & 0xe0) | 0x40 | i as u8;
-                }
-                if self.sprite_limit {
-                    break;
-                }
-            }
-            let attr = self.vram[sat + i * 4 + 3];
-            let x = self.vram[sat + i * 4 + 1] as i32 - if attr & 0x80 != 0 { 32 } else { 0 };
-            let name = self.vram[sat + i * 4 + 2] as usize & if size == 16 { 0xfc } else { 0xff };
-            let row = line as usize / mag;
-            for px in 0..size * mag {
-                let sx = x + px as i32;
-                let col = px / mag;
-                let b = self.vram[sg + name * 8 + (col >> 3) * 16 + row];
-                if !(0..256).contains(&sx) || b & (0x80 >> (col & 7)) == 0 {
-                    continue;
-                }
-                let sx = sx as usize;
-                if drawn[sx] {
-                    if !extra {
-                        self.status |= 0x20;
+            let row = y >> 3;
+            match mode {
+                // Text (m1) and Text + G2 (m1x).
+                8 | 9 => {
+                    let fg = 0x10 | (r[7] >> 4);
+                    let bg = 0x10 | (r[7] & 15);
+                    let pg_base = if mode == 9 {
+                        (0x2000 + ((y & 0xc0) << 5)) & pg_mask
+                    } else {
+                        (r[4] as usize & 7) << 11
+                    };
+                    for col in 0..40 {
+                        let n = self.vram[(nt + row * 40 + col) & 0x3fff] as usize;
+                        let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
+                        for b in 0..6 {
+                            idx[8 + col * 6 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                        }
                     }
-                    continue;
                 }
-                drawn[sx] = true;
-                if attr & 15 != 0 {
-                    out[sx] = self.tms(attr);
+                // Invalid TMS modes (Text + Multicolor, with or without G2).
+                12 | 13 => {
+                    let fg = 0x10 | (r[7] >> 4);
+                    let bg = 0x10 | (r[7] & 15);
+                    for col in 0..40 {
+                        let x = 8 + col * 6;
+                        idx[x..x + 4].fill(fg);
+                        idx[x + 4..x + 6].fill(bg);
+                    }
+                }
+                // Multicolor (m3) and Multicolor + G2 (m3x).
+                4 | 5 => {
+                    let pg_base = if mode == 5 {
+                        (0x2000 + ((y & 0xc0) << 5)) & pg_mask
+                    } else {
+                        (r[4] as usize & 7) << 11
+                    };
+                    let sub = (y >> 2) & 7;
+                    for col in 0..32 {
+                        let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
+                        let c = self.vram[(pg_base + n * 8 + sub) & 0x3fff];
+                        idx[col * 8..col * 8 + 4].fill(0x10 | (c >> 4));
+                        idx[col * 8 + 4..col * 8 + 8].fill(0x10 | (c & 15));
+                    }
+                }
+                // Graphics II (m2).
+                1 => {
+                    let ct_base = (0x2000 + ((y & 0xc0) << 5)) & ct_mask;
+                    let pg_base = (0x2000 + ((y & 0xc0) << 5)) & pg_mask;
+                    for col in 0..32 {
+                        let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
+                        let name = n << 3;
+                        let c = self.vram[(ct_base + (name & ct_mask) + (y & 7)) & 0x3fff];
+                        let p = self.vram[(pg_base + name + (y & 7)) & 0x3fff];
+                        let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
+                        for b in 0..8 {
+                            idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                        }
+                    }
+                }
+                // Graphics I (m0).
+                _ => {
+                    let ct_base = (r[3] as usize) << 6;
+                    let pg_base = (r[4] as usize & 7) << 11;
+                    for col in 0..32 {
+                        let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
+                        let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
+                        let c = self.vram[(ct_base + (n >> 3)) & 0x3fff];
+                        let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
+                        for b in 0..8 {
+                            idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                        }
+                    }
                 }
             }
+            // Sprites (GPGX `render_obj_tms`).
+            let sg = (r[6] as usize & 7) << 11;
+            let size = if r[1] & 2 != 0 { 16 } else { 8 };
+            let mag = 1 + (r[1] & 1) as usize;
+            let slot = y & 1;
+            let hardware = self.obj_count[slot] as usize;
+            let list: Vec<[u8; 4]> = self.obj[slot][..hardware]
+                .iter()
+                .chain(&self.extra[slot])
+                .copied()
+                .collect();
+            let mut drawn = [false; 256];
+            for (k, &[row, xpos, name, attr]) in list.iter().enumerate() {
+                let color = attr & 15;
+                if color == 0 {
+                    // Transparent color-0 sprites do not draw, occlude, or collide (GPGX `render_obj_tms`).
+                    continue;
+                }
+                let x = xpos as i32 - if attr & 0x80 != 0 { 32 } else { 0 };
+                let name = name as usize & if size == 16 { 0xfc } else { 0xff };
+                let row = row as usize;
+                for px in 0..size * mag {
+                    let sx = x + px as i32;
+                    let col = px / mag;
+                    let b = self.vram[(sg + name * 8 + (col >> 3) * 16 + row) & 0x3fff];
+                    if !(0..256).contains(&sx) || b & (0x80 >> (col & 7)) == 0 {
+                        continue;
+                    }
+                    let sx = sx as usize;
+                    if drawn[sx] {
+                        if k < hardware {
+                            self.status |= 0x20;
+                        }
+                        continue;
+                    }
+                    drawn[sx] = true;
+                    idx[sx] = 0x10 | color;
+                }
+            }
+            if self.kind != Kind::Tms && r[0] & 0x20 != 0 {
+                idx[..8].fill(0x40);
+            }
         }
+        if (y as u16) + 1 < self.height {
+            self.parse_sprites(y as i32);
+        }
+        self.last_idx = idx;
     }
 
     pub fn save(&self, w: &mut StateWriter) {
@@ -591,20 +785,31 @@ impl Vdp {
         w.u8(self.vscroll);
         w.bool(self.latch);
         w.bool(self.line_pending);
-        for o in &self.obj {
-            w.bytes(o);
+        for slot in &self.obj {
+            for o in slot {
+                w.bytes(o);
+            }
         }
-        w.u8(self.obj_count);
+        w.bytes(&self.obj_count);
         w.bool(self.spr_ovr);
+        w.u16(self.spr_col);
         w.u16(self.height);
     }
 
     pub fn load(&mut self, r: &mut StateReader) {
+        self.load_inner(r, false);
+    }
+
+    pub fn load_legacy(&mut self, r: &mut StateReader) {
+        self.load_inner(r, true);
+    }
+
+    fn load_inner(&mut self, r: &mut StateReader, legacy: bool) {
         r.bytes_into(&mut self.vram);
         r.u16s_into(&mut self.cram);
         r.bytes_into(&mut self.regs);
         self.addr = r.u16() & 0x3fff;
-        self.code = r.u8();
+        self.code = r.u8() & 3;
         self.first = r.u8();
         self.buffer = r.u8();
         self.gg_latch = r.u8();
@@ -613,14 +818,40 @@ impl Vdp {
         self.vscroll = r.u8();
         self.latch = r.bool();
         self.line_pending = r.bool();
-        for o in &mut self.obj {
-            r.bytes_into(o);
+        if legacy {
+            self.obj = [[[0; 4]; 8]; 2];
+            for o in &mut self.obj[0] {
+                let mut b = [0u8; 3];
+                r.bytes_into(&mut b);
+                *o = [b[0], b[1], b[2], 0];
+            }
+            let c = r.u8().min(8);
+            self.obj_count = [c, 0];
+            self.spr_ovr = r.bool();
+            self.spr_col = 0;
+        } else {
+            for slot in &mut self.obj {
+                for o in slot {
+                    r.bytes_into(o);
+                }
+            }
+            r.bytes_into(&mut self.obj_count);
+            for c in &mut self.obj_count {
+                *c = (*c).min(8);
+            }
+            self.spr_ovr = r.bool();
+            self.spr_col = r.u16();
         }
-        self.obj_count = r.u8().min(8);
-        self.spr_ovr = r.bool();
-        self.height = r.u16();
+        let h = r.u16();
+        if !matches!(h, 192 | 224 | 240) {
+            r.bad = true;
+        } else {
+            self.height = h;
+        }
+        self.last_idx.fill(0x40);
         // Sprites past the hardware limit are not saved (see the Genesis VDP).
-        self.extra.clear();
+        self.extra[0].clear();
+        self.extra[1].clear();
     }
 }
 
@@ -650,9 +881,8 @@ mod sprite_limit_tests {
         }
         v.vram[sat + 9] = 0xd0;
         v.parse_sprites(-1);
-        let mut out = [0u32; 256];
-        v.mode4_line(0, &mut out);
-        (out[8 * 8 + 4], out[255], v)
+        v.render_line(0);
+        (v.frame[8 * 8 + 4], v.frame[255], v)
     }
 
     #[test]

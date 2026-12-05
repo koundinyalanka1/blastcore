@@ -60,7 +60,7 @@ impl<'a> StateReader<'a> {
         }
     }
     fn take(&mut self, n: usize) -> &'a [u8] {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len() - self.pos {
             self.bad = true;
             self.pos = self.data.len();
             return &[];
@@ -123,5 +123,22 @@ impl<'a> StateReader<'a> {
     }
     pub fn at_end(&self) -> bool {
         self.pos == self.data.len()
+    }
+    pub fn trailing_zero(&self) -> bool {
+        self.data[self.pos..].iter().all(|&b| b == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_huge_length_marks_reader_bad_without_overflow() {
+        let mut w = StateWriter::new();
+        w.u32(u32::MAX);
+        let mut r = StateReader::new(&w.buf);
+        assert!(r.bytes_vec().is_empty());
+        assert!(r.bad && r.at_end());
     }
 }

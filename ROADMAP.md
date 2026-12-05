@@ -142,7 +142,7 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14e · Frameskip | `frameskip` (disabled, auto, manual) and `frameskip_threshold` through the audio buffer status callback; minimum audio latency; `GET_AUDIO_VIDEO_ENABLE`. | Skipped frames present no pixels; the callback is dropped when frameskip is off. | Done 2026-12-03. Skipped frames are still rendered (M14k) |
 | M14f · Video options | LCD ghosting and independent NTSC monochrome, composite, S-video and RGB filters with GPGX output widths. | Pixel, geometry and option-change tests. Physical TV throughput is T6. | Implemented. RetroPal drops the default overscan push. |
 | M14g · Sound options | YM2413 FM on Master System and Mark III, including Japanese ports, export board, instrument ROM, user patches and rhythm. | Authored test ROM, register scripts and state replay. Real-game listening is M14o. | FM implemented. RetroPal drops its default audio filter push. Other mixer options are outside the swap. |
-| M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C and the other types GPGX identifies by header or checksum), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Open; EEPROM blocks G3 |
+| M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C: X24C01, X24C02, 24C02, 24C04, 24C08, 24C16, 24C65 across EA, Sega, Acclaim 16M/32M and Codemasters mappers + header fallback), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Core I2C EEPROM, J-Cart and cartridge SRAM DB implemented and verified on authored tests and 25 commercial ROMs (Mega Drive state v17); on-device RetroPal persistence qualification is in M14o |
 | M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | Open |
 | M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Open |
 | M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Stop copying the cartridge ROM on every state load (`Genesis::load_state` clones the cartridge and `Sms::load_state` the whole machine, up to 10 MiB), which rewind does every frame. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; interlace output height; overclock stays deterministic. | Open; render skip and state-load cost first, for low-end Android |
@@ -247,7 +247,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
-| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option and cheats. The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: EEPROM, other GPGX parity work and release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
+| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14k render skip / state-load cost, M14i/j/l parity work and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
 **Handoff (2026-12-04):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
@@ -277,21 +277,42 @@ hardware.**
    trace bit (Scorpion Illuminati), 68000 address-error frames, and GPGX's
    ROM-database overrides.
 
-**Continuation point (next accuracy slice).** The local media are set up on
-the macOS host (GPGX `51348f6`, retrobrews `md-games` with 62 ROMs and
+**Continuation point (2026-12-05, after `tset2`).** The local media are set up
+on the macOS host (GPGX `51348f6`, retrobrews `md-games` with 62 ROMs and
 `sms-games` with 65). The test set of user-supplied ROMs holds 2,293 Mega
-Drive, 531 Game Gear, 262 Master System and 68 SG-1000 ROMs (see
-DIAGNOSTICS.md). Its first 10,000-frame sweep has **not run yet**. The user
-runs it, and with the audio work (M8s–M8t) and the 8-bit cartridge database
-(M8u) done it is due now:
-`bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset1`.
-Then record the per-folder totals here, and take the earliest divergences
-from its TSVs as the next slices. After every core change, rerun it, or
-the homebrew sweep, with `BASE=<previous tag>`.
+Drive, 531 Game Gear, 262 Master System and 68 SG-1000 ROMs (3,154 total; see
+DIAGNOSTICS.md). Both the `tset1` baseline (after audit Phases 1–5) and `tset2`
+(after commercial triage Slices 1–5 + M14h EEPROM/J-Cart) have completed over
+10,000 frames per ROM with **0 crashes in Blastcore** (all 12 Mega Drive
+`CRASH 139` exits are `SIGSEGV` inside GPGX `51348f6`) and **0 video or RAM
+regressions** from `tset1` to `tset2`:
+
+| System (`tset1` → `tset2`, 10,000 frames) | ROMs | Identical | Video | Audio | RAM | Failed (GPGX) | Gain (dB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Mega Drive (`md`, `Hacks`, `Homebrew`, `Translations`) | 2,293 | 461 → **809** (+348) | 1,877 → **1,966** (+89) | 577 → **989** (+412) | 1,459 → **1,513** (+54) | 12 → 12 | +0.13 |
+| Master System (`sms`, 5 subfolders) | 262 | 95 → **99** (+4) | 135 → **135** (+0) | 110 → **115** (+5) | 123 → **123** (+0) | 0 → 0 | +0.13 |
+| Game Gear (`gg`, 4 subfolders) | 531 | 328 → **332** (+4) | 374 → **374** (+0) | 359 → **363** (+4) | 344 → **344** (+0) | 0 → 0 | +0.10 |
+| SG-1000 (`sg`) | 68 | 6 → **23** (+17) | 6 → **26** (+20) | 26 → **27** (+1) | 24 → **24** (+0) | 0 → 0 | +0.16 |
+| **Total (`tset1` → `tset2`)** | **3,154** | **890 → 1,263 (+373)** | **2,392 → 2,501 (+109)** | **1,072 → 1,494 (+422)** | **1,950 → 2,004 (+54)** | **12 → 12** | **+0.12** |
+
+Mutually exclusive remaining divergences in `tset2` (TSVs saved in
+`target/sweep_tset2_{md,sms,gg,sg}.tsv`):
+
+| System | Identical | Audio-only | Video-only | Video+Audio only | RAM-only | RAM+Video/Audio | GPGX crash |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Mega Drive (2,293) | 809 | 700 | 1 | 3 | 157 | 611 | 12 |
+| Master System (262) | 99 | 22 | 1 | 1 | 6 | 133 | 0 |
+| Game Gear (531) | 332 | 9 | 3 | 0 | 20 | 167 | 0 |
+| SG-1000 (68) | 23 | 1 | 0 | 0 | 1 | 43 | 0 |
+
+RetroPal qualification titles (from [docs/HANDOFF.md](docs/HANDOFF.md)) in `tset2` (10,000 frames):
+- **100% identical (`v=0 a=0 r=0`):** Mega Drive `Sonic the Hedgehog (JUE)`, `Sonic the Hedgehog 2 (JUE)`, `Sonic the Hedgehog 3 (U)`, `Sonic & Knuckles`, `Street Fighter 2 Special Champion Edition (U/E)`, `Super Street Fighter II (U/E/J)`; Master System `Sonic the Hedgehog (USA)`; Game Gear `Sonic The Hedgehog (U) (V1.0/V1.1)`.
+- **Video-exact (`v=0`):** Mega Drive `Phantasy Star IV (4)` (`v=0 a=0 r=9@2938`), `Wonder Boy In Monster World (UE)` (`v=0 a=19@728 r=0`), `Micro Machines 2 (JUE) (J-Cart)` (`v=0 a=265@566 r=0`); Master System `Phantasy Star (USA) (Rev-A)` (`v=0 a=345@2571 r=5407@1660`).
+- **Open:** Mega Drive `Virtua Racing (U)` (`v@41 r@34`, needs SVP — M14i); Master System `Ys - The Vanished Omens (USA)` (`a@15 r@303`), `Micro Machines (Europe)` (`v@242 r@251`); SG-1000 `Flicky (Japan)` (`r@256 v@258`).
 
 Homebrew over 10,000 frames with scripted controls (`bash
 scripts/check-homebrew.sh`; the M8r baseline is tag `homebrew`, the current
-state tag `hb_db`):
+state tag `hb_s5`):
 
 | System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM | Gain (ours − GPGX) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -303,53 +324,96 @@ state tag `hb_db`):
 | Master System, M8t | 65 | 8 | 14 | 45 | 26 | +0.1 dB |
 | Mega Drive, M8u | 62 | 24 | 49 | 31 | 51 | +0.1 dB |
 | Master System, M8u | 65 | 10 | 14 | 46 | 30 | +0.1 dB |
+| Mega Drive, audit Phases 1–5 (`hb_p5`) | 62 | 35 | 54 | 40 | 51 | +0.2 dB |
+| Master System, audit Phases 1–5 (`hb_p5`) | 65 | 43 | 46 | 50 | 45 | +0.2 dB |
+| Mega Drive, triage Slices 1–5 + M14h (`hb_s5`) | 62 | **46** | **54** | **52** | **51** | +0.2 dB |
+| Master System, triage Slices 1–5 + M14h (`hb_s5`) | 65 | **43** | **46** | **51** | **45** | +0.1 dB |
 
-Work in this order:
+### Next steps for later sessions (ordered)
 
-0. **After the test-set sweep**, starting from M8u's open items:
-   - Missile Defense 3-D: trace to `LD A,R` at frame 41 (`SMS_ZTRACE` with
-     F and SP, see DIAGNOSTICS.md) and find the instruction whose R increment
-     differs from GPGX.
-   - Rerun `scripts/check-controls.sh` on the test-set sample (`SAMPLE=160`)
-     and the homebrew sweep with `BASE=hb_db` to measure MEMPTR.
-   - The remaining database ROMs listed under M8u, cix's audio at 1374, and
-     the SMS1 zoom rule against hardware documentation.
-1. **Audio thresholds.** Recalibrate `AUDIO_DB` and `AUDIO_SHAPE` with
-   `AUDIO_LOG`. The attack of a note can exceed the shape threshold on its own
-   (Project MD frame 608 at 0.254), and so can a quiet passage whose energy
-   lies mostly below the 50 Hz band edge (Borderline on the SG-1000). Running
-   the sound chips at the access time did not change any RAM result, so
-   YM2612 timer polling is not what makes the RAM differ below.
-2. **Input-driven divergences**, found by the new controls:
-   - Columns (Game Gear) RAM from frame 622, after the menu press at 600.
-   - Alex Kidd in Miracle World: video at frame 2401, the first Pause.
-   - Mega Drive homebrew whose RAM diverges after input: Mega Flappy Sis 660,
-     Rad Rhino 858, Pingouin Bleu 1181, Dragon's Castle 1294, Bombon Basic
-     City 2704, Vilq Adventure 4861, Return to Genesis 5415.
-   - Video-only differences: Shattering Jaws 266 (one frame), T-Gun II 366,
-     Mega Cheril Perils 426, Papi Commando Remix 1119, Fix-It Felix Jr.
-     5313. With the old input, Shattering Jaws differed at frame 326: line 97
-     (H32), x 112–159, showed the lower colour one line early.
-3. **Master System RAM from frame 1.** 2048 (grz), Gau Dream, io and
-   Gemitas differ before any input (Derpy's Mail and Baca Chase match since
-   M8u). Trace them with
-   `SMS_ZTRACE` and the GPGX hook.
-4. Known items:
-   - `cpu::m68000::base_cycles` derives per-opcode cycles for VDP status
-     timing by running each opcode on a synthetic bus. It differs from
-     GPGX's base table only for data-dependent opcodes (Bcc, DBcc, shifts,
-     MULx/DIVx, line A/F); none of these read the status port in the traced
-     games. Validate it if a trace points there.
+Work one accepted slice at a time, keep `BASE=hb_s5` (homebrew) and `BASE=tset2`
+(commercial) for regression checks, and record each slice in the log below. Note
+that the working tree currently holds all uncommitted Phase 1–5 audit and
+`tset1` triage (Slices 1–5 + M14h) edits on top of `317345d` — commit/push when
+ready before updating RetroPal's pin.
+
+1. **Remaining video-only outliers (only 9 ROMs across all 3,154!):**
+   - Mega Drive (4 ROMs, `r=0`): `Universal Driver Demo V4.0` (`v=1@44`), `Cool Spot (Beta)` (`v=2@438`), `Mick & Mack as the Global Gladiators (E)` (`v=1@8836`), `Ranger-X (U)` (`v=1@9604`).
+   - Master System / Game Gear (5 ROMs, `r=0`): `Excellent Dizzy Collection` SMS/GG (`v=2@2`), `Robocop versus The Terminator` GG (`v=4@4`), `Twisty by Charles MacDonald (PD)` GG (`v=9986@15`), `Phantasy Star - Retranslation` SMS (`v=2@2792`).
+   - SG-1000 already has **0** video-only failures.
+2. **Early Mega Drive RAM divergences (frames 2–255, licensed titles):**
+   - `Story of Thor (Beta)` (`r@7`), `Universal Soldier (U)` (`r@8`), `Wiz 'n' Liz (JUE)` (`r@9`), `Lost Vikings (E)` (`r@11`), `Robocop 3 (UE)` (`r@13`), `Mega SWIV (E)` (`r@16`), `Star Control (U) (REV 03)` (`r@4`), plus 17 frame-240–255 input-driven MD titles.
+   - Already diagnosed (skip as GPGX quirks): `Fatman (J)` / `Slaughter Sport` (`r=1@7`, GPGX `m68k_set_irq_delay` mid-`MOVE #$2000,SR` H-INT/VINT nesting), `Prince of Persia [T+Rus]` (`r@1`, GPGX `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` in `docs/DIAGNOSTICS.md`), and the 4 `Sonic 2 - Ultimate Hack` ROMs (`r@1`, `v=0 a=0`).
+3. **8-bit (SMS / GG / SG-1000) early RAM and input-timing divergences:**
+   - GG/SMS frames 2–25: Compile cluster (`Madou Monogatari II/III`, `Puzlow Kids`, `Dr. Robotnik's Mean Bean Machine`, `Nazo Puyo 1/2` — verify `LD A, R` RNG vs VDP/timing), `Mortal Kombat` / `Mortal Kombat II` (`r@8`), `GP Rider` (`r@7`), `Power Strike II` (`r@15`), `Shadow of the Beast` (`r@18`), `Tintin au Tibet` (`r@21`), `Ultima IV` (`r@22`).
+   - SG-1000 frames 85–258 (13+ titles): `Hustle Chumy` (`r@85`), `Champion Boxing` (`r@92`), `C_So!` (`r@198`), `James Bond 007` (`r@240`), `Super Tank` / `Safari Hunting` (`r@241`), `Pachinko II` (`r@242`), `N-Sub` (`r@245`), `Rock n' Bolt` (`r@248`), `Orguss` (`r@252`), and `Flicky (Japan)` (`r@256 v@258`). Separate `LD A, R` RNG (known GPGX bug) from TMS9918 sprite/collision/VBlank/NMI timing.
+   - SMS qualification titles: `Micro Machines (Europe)` (`v@242 r@251`), `Ys - The Vanished Omens (USA)` (`a@15 r@303`), `Phantasy Star (USA) (Rev-A)` (`r@1660`, `v=0`).
+   - Also check the open M8u items (`2048 (grz)`, `Gau Dream`, `cix` audio@1374, SMS1 sprite zoom hardware rule) and rerun `scripts/check-controls.sh` (`SAMPLE=160`).
+4. **Mega Drive and 8-bit audio-only clusters (700 MD, 22 SMS, 9 GG, 1 SG):**
+   - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
+5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
+   - **M14i:** SVP (`Virtua Racing`, `v@41 r@34`), Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
+   - **M14k:** skip VDP rendering on frameskipped frames (preserving overflow/collision flags) and avoid cloning full cartridge ROM on `load_state` (for low-end Android rewind).
+   - **M14j / M14l:** light-gun touchscreen/crosshair/offsets; Sega CD CHD/`m3u`/BRAM/MSU-MD.
+6. **Next commercial sweep and RetroPal qualification (`M14o`):**
+   - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
+   - Commit/push Blastcore, bump RetroPal's pinned commit on `blastcore-integration` (currently `0861e70`), rebuild Android jniLibs and iOS frameworks, re-run RetroPal T4 tests, and complete T3/T5/T6 qualification (native SRAM & EEPROM persistence, FM/NTSC/cheats, Android emulator & iOS simulator, physical devices including 32-bit ARM TV).
+7. **Known standing notes:**
+   - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
-   - Scorpion Illuminati uses the 68000 trace bit, which GPGX does not
-     emulate; it is a phase 2 candidate.
-
-Rebuild the Android library and APK after any C ABI change (see AGENTS.md checks).
+   - Deliberate hardware differences from GPGX `51348f6` (7 documented entries) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6).
+   - Rebuild the Android library and APK after any C ABI change (see `AGENTS.md`).
 
 **Historical verification:** the earlier M2d handoff passed 29 tests on Ubuntu.
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-05 · Commercial re-comparison sweep (`tset2` vs `tset1`)
+
+Scope: full 3,154-ROM commercial differential sweep (`tset2`) against GPGX
+`51348f6` at 10,000 frames per ROM, measuring commercial triage Slices 1–5 and
+M14h (I2C EEPROM + Codemasters J-Cart) against `tset1`. Host: macOS on Apple
+silicon. No code, C ABI, build, export, option or save-state format changed.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `BASE=tset1 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset2` | Completed across all 3,154 ROMs (`target/sweep_tset2_{md,sms,gg,sg}.tsv`). **Totals (`tset1` → `tset2`):** identical **890 → 1,263 (+373)**, video **2,392 → 2,501 (+109)**, audio **1,072 → 1,494 (+422)**, RAM **1,950 → 2,004 (+54)**, mean gain **+0.12 dB**, **0 Blastcore crashes** (all 12 failures are the same GPGX `SIGSEGV` crashes). **Regressions:** **0 video regressions** and **0 RAM regressions** across all four systems; the 54 earlier audio lines (45 MD, 4 SMS, 5 GG, 0 SG) stem from `core_diff.c`'s shift to audible-band (50 Hz–16 kHz) level measurement and typically accompany large drops in total differing audio frames (e.g. `Mario Lemieux Hockey` 304 → 14, `Double Dragon` 28 → 4). Only **9 video-only / video+audio-only ROMs** remain across all 3,154 titles (4 MD, 2 SMS, 3 GG, 0 SG). Per-system breakdown, RetroPal qualification title status and ordered next steps are recorded in the [continuation point](#release-path-and-continuation-point). **Not run:** `scripts/check-controls.sh` (`SAMPLE=160`), RetroPal pin bump & T3–T6 device qualification, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh` (Linux-only), live RetroAchievements. |
+
+### 2026-12-04 · Commercial test-set triage (`tset1`, Slices 1–5) and M14h EEPROM / J-Cart
+
+Scope: root-cause fixes from the 3,154-ROM `tset1` differential sweep across
+SG-1000 video, audio comparison & YM2413/Z80 sound timing, Mega Drive VDP /
+DMA / 68000 interrupt & `STOP` timing, and M14h Mega Drive I2C serial EEPROM +
+Codemasters J-Cart + cartridge SRAM overrides. Host: macOS on Apple silicon,
+Rust/Cargo 1.100.1, Apple clang 21.0.0. No C ABI signature or RetroPal
+`blastcore_*` core option key/value changed; Mega Drive save states moved from
+v16 to v17 (with v12–v16 backward-compatible loaders).
+
+| Slice / Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| Slice 1 (SG-1000 TMS9918 video): fixed RGB565 channel quantization in `tests/core_diff.c` and `TMS[13]` (`0xc95bba` → `0xc95bb4`) in `src/sms/vdp.rs`. | `BASE=tset1_sg bash scripts/sweep-gpgx.sh ~/Downloads/retropal_test_roms/sg 10000 sg_t1` | All 68 SG-1000 ROMs: identical **6 → 22**, video **6 → 26**, **0 video-only failures remain**. |
+| Slice 2 (12 Mega Drive `CRASH 139` exits): isolated all 12 crashing ROMs under Blastcore vs `local-media/gpgx_ref.dylib`. | Individual `core_diff` / standalone core runs on the 12 ROMs | Confirmed **0 crashes in Blastcore** across all 3,154 ROMs; all 12 `SIGSEGV` exits occur inside GPGX `51348f6`. |
+| Slice 3 (Audio clusters): `tests/core_diff.c` now computes `measure()` level in dBFS from audible-band (50 Hz–16 kHz) Parseval power, eliminating ultrasonic PSG period-0/1 false positives; `src/chips/ym2413.rs` upgraded to 16-bit fractional phase (`& 0x03ff_ffff`, `>> 16`), fixed `EG_INC` row 1, hardware OPLL `clock()` order, 210-step `LFO_AM`, carrier Damp phase reset and key-off transition (`attenuation >= 124`); `src/genesis/mod.rs` (`z80_bus_access`) applies `3 * 15` MCLK wait (and `dma_end`) to `z80_cycle` immediately during Z80 68k-bus reads/writes. | `cargo +stable test --locked --offline --lib -- ym2413`; 10,000-frame `core_diff` on all 26 SMS audio-only ROMs and targeted MD ultrasonic / Z80-bus ROMs | Ultrasonic false positives eliminated (`F-22 Interceptor` 4/4 `1647@4 → 0@0`, `Scooby Doo` `538@18 → 0@0`, `Road Blasters` `61@29 → 0@0`, `Batman & Robin` `305@18 → 33@833`). All 26 SMS audio-only ROMs @ 10,000 frames: differing audio frames dropped **4,376 → 871 (−80.1%)**, 5/26 now 100% identical. `X-Men 2 - Clone Wars`: `a=203@158 → a=118@1693` (0 diffs frames 1–1,692). Documented upstream GPGX `51348f6` YM2612 frame-boundary sample slip (`core/sound/sound.c:477-520`) in `docs/DIAGNOSTICS.md`. |
+| Slice 4 (Frame-240 input, early RAM & video-only clusters): `src/genesis/mod.rs` (`mem_dma`) passes DMA chunk end cycle to `vdp.dma_word(w, end)`; `src/genesis/vdp.rs` initializes `odd = true` on interlace entry so the first field is even (`odd = false`), and mid-line display toggles remap pixels via `remap_line_pixels`; `src/genesis/mod.rs` (`run_until`) wakes `STOP` at exact `target` MCLK without 28-MCLK overshoot and advances `prev_start` by variable-cycle instruction length (`var_cycles * 7`) across `irq_hold` before E-clock waits. | 5 new unit tests in `src/genesis/tests.rs`; `core_diff` on affected commercial ROMs (2,000–10,000 frames) | `World Cup Soccer` & `World Cup Italia 90` @ 10,000 frames: `v=5@385 / v=4@381 → v=0@0 a=0@0 ram=0@0`; `Censor 3D Demo` & `Censor C64 Picture Demo` @ 1,000 frames: `v=8483@20 → 0@0`; `Burning Force` @ 2,000 frames: `v=9506@455 → v=0@0 ram=0@0`; `Traysia` @ 2,000 frames: `ram=732@240 → 0@0`; `Fatman (J)` @ 2,000 frames: `v=6@735 a=1@473 → v=0@0 a=0@0` (`dmclk=+0`); `Another World` & `Out of this World` @ 2,000 frames: `a@13/14 ram@7/8 → v=0@0 a@1444/1467 ram@1434/1473`. Documented upstream GPGX Z80 `INI`/`IND`/`INIR`/`INDR` +4 T-state double-count (`King's Quest (USA).sms`) and Musashi `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` (`Prince of Persia [T+Rus]`) in `docs/DIAGNOSTICS.md`. |
+| Slice 5 (M14h · Mega Drive I2C serial EEPROM, Codemasters J-Cart & cartridge SRAM DB): implemented `EepromI2c` (`X24C01`, `X24C02`, `24C02`, `24C04`, `24C08`, `24C16`, `24C65`) backed by `Cart::sram` (`SAVE_RAM`), all five board mappers (`Ea`, `Sega`, `Acclaim16M`, `Acclaim32M` with `$200000` bankshift, `Codemasters` with J-Cart `$380000-$3FFFFF` extra 3-button pads), all 33 I2C/J-Cart database entries + header fallback + SRAM-hack guard, and cartridge SRAM overrides (`src/genesis/{cart,io,mod}.rs`, `src/libretro.rs`). Bumped Mega Drive state to v17 (`SMGEN\x00\x00\x11`) with v12–v16 compatibility. | 4 new unit tests in `src/genesis/tests.rs` (40/40 Genesis tests pass); 2,000-frame `core_diff` on 25 commercial EEPROM & J-Cart ROMs | All 25 commercial EEPROM/J-Cart ROMs eliminated early EEPROM/J-Cart hangs/crashes: 23/25 `v=0@0`, 8/25 100% identical (`Blockbuster Competition 2`, `Frank Thomas Big Hurt Baseball`, `NFL Quarterback Club`, `Mega Man - The Wily Wars`, `NHLPA NHL '93`, `Rings of Power`, `Pete Sampras Tennis`, `Pete Sampras Tennis 96`), and `Micro Machines 2/96/Military`, `Brian Lara Cricket / 96`, `Shane Warne Cricket`, `Super Skidmarks`, `Wonder Boy in Monster World (UE)` all `v=0@0 ram=0@0`. |
+| Verification (`Slice 6`): full baseline, mobile artifacts, cheat differential, smoke ROMs, and 127-ROM homebrew sweep. | `cargo +stable fmt --all -- --check`; `cargo +stable clippy` (default, `libretro`, `player`, all-features); default tests (141+1, 2 ignored) & all-features tests (182+1 incl. `udp_netplay_matches_offline_run`, 3 ignored); release build; CLI demo/diagnostic signatures; `irq_signature`; `scripts/check-libretro.sh`; `scripts/check-rcheevos.sh`; `scripts/check-ra-client.sh`; `scripts/check-gpgx-cheats.sh`; `scripts/check-mobile.sh`; 300-frame `core_diff` on all five smoke ROMs; `QUIET=1 BASE=hb_p5 bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_s5` | All Clippy subsets 0 warnings; all unit, CLI, 17 libretro, 25-symbol C smoke, 5 rcheevos maps, `rc_client` award (frame 59), and 140,256 GPGX cheat codes pass. `check-mobile.sh` passes on arm64-v8a (1,120,120 B), armeabi-v7a (788,396 B, 0 store-multiple loops), x86_64 (1,122,584 B), iphoneos (984,656 B), iphonesimulator (976,192 B) and host. All five smoke ROMs (`genesis`, `sms`, `gg`, `sg`, `pico` with `CONTROLS=off`) match GPGX 100% (0 diffs, +0.1 dB). `hb_s5` homebrew sweep: **89/127 identical** (46/62 MD, 43/65 SMS; +11 vs `hb_p5`), **100/127 video**, **103/127 audio** (+13 vs `hb_p5`), **96/127 RAM**, 0 failures, +0.1 dB gain. One earlier audio line (`projectmd.bin` 1106 → 569) is a 13.3 kHz hi-hat sitting at 3.13 dB vs the 3.0 dB `AUDIO_DB` threshold under in-band `measure()` (0 video/RAM diffs). **Not run:** `scripts/check-flutter.sh`, `scripts/check-retroarch.sh` (Linux only), `m68000_vectors` (not fetched), live RetroAchievements, and full commercial `tset2` sweep (ready for user). |
+
+### 2026-12-04 · Full repository audit and five-phase bug-fix pass
+
+Scope: comprehensive audit and phase-by-phase bug fixes across sound chips,
+CPUs and state serialization, Mega Drive/Genesis, 8-bit SMS/Game Gear/SG-1000,
+Sega CD, cheats, libretro, the threaded player and rollback netplay. Host:
+macOS on Apple silicon, Rust/Cargo 1.100.1, Apple clang 21.0.0. No C ABI
+signature or RetroPal `blastcore_*` core option key/value changed.
+
+| Phase / Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| Phase 1 (Sound chips & audio): added integer Kaiser-sinc BLEP (`src/chips/blip.rs`, 32-tap 64-phase, `DELAY = 15`) and stereo `blip::Delay` aligning FM/CD with PSG; fixed YM2612 shared address latch, SSG-EG, LFO AM/PM, CSM/Ch3, key-on/off and reset (`src/chips/ym2612.rs`); fixed YM2413 address masking, percussion channels, sustain/release and modulator freeze (`src/chips/ym2413.rs`); fixed PSG edge cases (`src/chips/psg.rs`); updated Mega Drive state to v16 and SMS state to v10 (with legacy loaders). | `cargo +stable test --locked --offline --lib -- blip ym psg`; `QUIET=1 BASE=hb_head bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_p1` | Homebrew audio: MD 31 → 40 (+9), SMS 46 → 50 (+4); total identical 37 → 45 (+8), 0 failures. Three marginal single-frame note-attack audio shifts (`msa`, `gotris`, `waimanu`). |
+| Phase 2 (CPUs & state reader): guarded `StateReader` against huge length overflow (`src/state.rs`); fixed 68000 68020-only `CMPI`/`TST` PC-relative rejection, `CHK` flags/timing, `MOVEM` predecrement/postincrement, double-fault halt, `STOP` trace/wakeup, trace timing and aborted-trap trace suppression (`src/cpu/m68000.rs`); fixed Z80 `SCF`/`CCF` X/Y flags, bounded `DD`/`FD` prefix chains and `base_cycles` (`src/cpu/z80.rs`). | `cargo +stable test --locked --offline --lib -- m68000 z80 state`; `ZEX=local-media/z80emu/testfiles/zexall.com cargo +stable test --locked --offline --release --lib z80_zex -- --ignored`; `hb_p2` sweep | All unit tests pass; ZEXALL 67/67 groups OK; `hb_p2` 0 regressions. SingleStepTests/m68000 (`m68000_vectors`) **not run** (not fetched). |
+| Phase 3 (Mega Drive / Genesis): fixed cartridge header/SRAM write-protect/bank mirroring (`src/genesis/cart.rs`); fixed I/O serial registers, 16-bit port reads without double-reading and Z80 bus access while in reset (`src/genesis/io.rs`, `src/genesis/mod.rs`); fixed VDP HBlank display-enable redraws, early CRAM/VSRAM redraws, 2-cell VScroll left-column quirk, Plane A Window Bug, Interlace HV counter, sprite Y internal-table copy and VDP IRQ ack/reset (`src/genesis/vdp.rs`); added `Scd::main_peek8`. | `cargo +stable test --locked --offline --lib genesis`; `QUIET=1 BASE=hb_p2 bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_p3` | MD video 49 → 54 (+5), MD identical 32 → 35 (+3), 0 regressions. All five previously open MD video-only homebrew titles (`fixitfelixjr`, `mega-cheril-perils`, `papicommandoremix`, `shatteringjaws`, `tgunii`) are now 0-diff in video. |
+| Phase 4 (SMS / Game Gear / SG-1000): fixed Mode 4 active height decode (192/224/240), fine HScroll left-column blanking and column-24 VScroll lock, double-buffered sprite parsing, cycle-accurate `SCOL` (`read_status_at`), HBlank R1–R5/R7 redraws/remapping, full TMS9918 7-mode pipeline with transparent color-0 sprites and SG-1000 4K/16K VRAM swizzle, line-IRQ counter, Mark III VDP (`Vdp::new_mark3`), SMS state v11 (`src/sms/vdp.rs`); fixed per-console port decoding (SG-1000/Mark III/JP SMS/GG), Codemasters initial banks and `$A000-$BFFF` cart RAM, Sega `$FFFC` cart RAM/bank shift, `Sms::reset()`, last-wins ROM cheat lookup, and `Setup::console` preservation (`src/sms/mod.rs`, `src/machine.rs`, `src/libretro/options.rs`). | `cargo +stable test --locked --offline --lib sms`; `QUIET=1 BASE=hb_p3 bash scripts/sweep-gpgx.sh local-media/roms/sms 10000 hb_p4_sms` | SMS identical 13 → 43 (+30), SMS video 14 → 46 (+32), SMS RAM 44 → 45 (+1), 0 regressions. Catalogued four proven upstream GPGX `51348f6` bugs/omissions (`scorpionilluminati.bin`, Z80 `R++` on INT/NMI, `io.sms`, `gemitas.sms`) in `docs/DIAGNOSTICS.md`. |
+| Phase 5 (Sega CD, RF5C164, cheats, libretro, player, netplay): fixed RF5C164 reset pan, unused-reg reads, immediate `ST`/`ON` addr reload and loop behavior (`src/chips/rf5c164.rs`); implemented Sega CD Main 1M Cell and Sub 1M Dot views (with PM priority), Sub `$FF8002` `wp` protection, `$FF8001` peripheral reset, Stopwatch read/clear, `$FF8033` L1-only pending clear, CDC DMA halting on BUSREQ/Main Word RAM, constant 2,352-byte CD-DA save-state size, `CD_SCAN`, CUE BOM/blank lines/`INDEX 00`, and Sega CD `SAVE_RAM` BRAM + 256 KiB RA Word RAM (`src/scd/{cd,gfx,mod}.rs`, `src/machine.rs`); fixed SMS RAM cheat mask and SCD 1M Word RAM cheat translation (`src/cheats.rs`); parked resized RAM buffers across option rebuilds (`retired_mem`), wired Sega CD option rebuilds, fixed SMS Master Tap / MD Mega Mouse user indexing and button/clamp mapping, preserved 4-Way Play on Port 1 `DEVICE_JOYPAD`, added `retro_unserialize` zero-padded legacy buffer support and `retro_reset` cleanup (`src/libretro.rs`); fixed `Player::drop` lost-wakeup deadlock, `Audio::read` underrun phase reset, dotted `.srm` filenames, oversized relay packet drops, overflow guards and active-netplay local mutation guards (`src/player.rs`); validated `WELCOME` state length, rejected spoofed guest input origins / `start + count` overflow, extended multi-guest sync timeout and checked `resimulate` `load_state` (`src/netplay.rs`). | `cargo +stable clippy` (default, `libretro`, `player`, all-features); `cargo +stable test` (130+1 default, 171+1 all-features incl. `udp_netplay_matches_offline_run`); `bash scripts/check-libretro.sh`; `bash scripts/check-rcheevos.sh`; `bash scripts/check-ra-client.sh`; `bash scripts/check-gpgx-cheats.sh`; `bash scripts/check-mobile.sh`; `QUIET=1 BASE=hb_head bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_p5`; 300-frame `core_diff` on all five authored smoke ROMs | All Clippy subsets 0 warnings; all 171 all-feature tests + CLI signatures + 17 libretro tests + 25-symbol C smoke test + all 5 rcheevos maps + `rc_client` award (frame 69) + 140,256 GPGX cheat codes pass. `check-mobile.sh` passes on arm64-v8a (1,092,256 B), armeabi-v7a (770,556 B, 0 store-multiple loops), x86_64 (1,093,728 B), iphoneos (967,696 B), iphonesimulator (959,104 B) and host. Final `hb_p5` homebrew sweep: **78/127 identical** (35/62 MD, 43/65 SMS), **100/127 video**, **90/127 audio**, **96/127 RAM**, 0 failures, +0.2 dB gain. All five smoke ROMs (`genesis`, `sms`, `gg`, `sg`, `pico` with `CONTROLS=off`) match GPGX 100% over 300 frames (0 video, 0 audio, 0 RAM diffs, +0.1 dB). **Not run:** `scripts/check-flutter.sh` (`flutter` not in PATH), `scripts/check-retroarch.sh` (Linux only), `m68000_vectors` (not fetched) and `scripts/sweep-test-set.sh` (ready for user). |
 
 ### 2026-12-04 · Sound chips at the access time and the SG-1000 PSG (M8t)
 

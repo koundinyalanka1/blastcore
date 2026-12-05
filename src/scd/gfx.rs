@@ -56,7 +56,7 @@ fn pixel(i: u32) -> u32 {
 }
 
 /// Word-RAM write priority (`$FF8003` PM): 0 overwrite, 1 underwrite, 2 overwrite non-zero, 3 keep.
-fn prio(pm: u8, old: u8, new: u8) -> u8 {
+pub(crate) fn prio(pm: u8, old: u8, new: u8) -> u8 {
     let pick = |a: u8, b: u8, m: u8| if a & m != 0 { a & m } else { b & m };
     match pm {
         0 => new,

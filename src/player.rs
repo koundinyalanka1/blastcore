@@ -101,11 +101,12 @@ impl Audio {
                 (Some(&a), Some(&b)) => (a, b),
                 (Some(&a), None) => (a, a),
                 _ => {
+                    self.phase = 0.0;
                     out[k * 2..].fill(0);
                     return frames;
                 }
             };
-            let t = self.phase;
+            let t = self.phase.clamp(0.0, 1.0);
             let lerp = |x: i16, y: i16| (x as f64 + (y as f64 - x as f64) * t) as i16;
             out[k * 2] = lerp(a.0, b.0);
             out[k * 2 + 1] = lerp(a.1, b.1);
@@ -113,6 +114,9 @@ impl Audio {
             while self.phase >= 1.0 && !self.queue.is_empty() {
                 self.phase -= 1.0;
                 self.queue.pop_front();
+            }
+            if self.queue.is_empty() {
+                self.phase = 0.0;
             }
         }
         frames
@@ -177,8 +181,11 @@ impl Player {
             let rom = std::fs::read(path).ok()?;
             Machine::load(&rom, Some(name))?
         };
-        let sram_path =
-            save_dir.and_then(|d| Some(d.join(path.file_stem()?).with_extension("srm")));
+        let sram_path = save_dir.and_then(|d| {
+            let mut name = path.file_stem()?.to_os_string();
+            name.push(".srm");
+            Some(d.join(name))
+        });
         if let (Some(p), Some(ram)) = (&sram_path, machine.memory(SAVE_RAM)) {
             if let Ok(data) = std::fs::read(p) {
                 let n = data.len().min(ram.len());
@@ -272,6 +279,7 @@ impl Player {
 
     pub fn set_fast_forward(&self, on: bool) {
         self.shared.fast_forward.store(on, Relaxed);
+        let _a = lock(&self.shared.audio);
         self.shared.audio_cv.notify_all();
     }
 
@@ -320,8 +328,16 @@ impl Player {
     pub fn copy_frame(&self, dst: &mut [u8], pitch: usize, format: u32) -> u64 {
         let v = lock(&self.shared.video);
         let bpp = if format == FORMAT_RGB565 { 2 } else { 4 };
-        if v.seq == 0 || pitch < v.w * bpp || dst.len() < pitch * v.h.saturating_sub(1) + v.w * bpp
-        {
+        let Some(row_bytes) = v.w.checked_mul(bpp) else {
+            return 0;
+        };
+        let Some(needed) = pitch
+            .checked_mul(v.h.saturating_sub(1))
+            .and_then(|n| n.checked_add(row_bytes))
+        else {
+            return 0;
+        };
+        if v.seq == 0 || v.w == 0 || v.h == 0 || pitch < row_bytes || dst.len() < needed {
             return 0;
         }
         for (row, out) in v.pixels.chunks_exact(v.w).zip(dst.chunks_mut(pitch)) {
@@ -365,9 +381,19 @@ impl Player {
         });
     }
 
+    fn net_active(&self) -> bool {
+        lock(&self.shared.net)
+            .as_ref()
+            .is_some_and(|n| n.session.phase() != Phase::Ended)
+    }
+
     /// Selects a pad or multitap on port 0 or 1 ([`DEVICE_PAD`] etc.), taking
-    /// effect at the next frame boundary. False if the system lacks it.
+    /// effect at the next frame boundary. False if the system lacks it or if a
+    /// netplay session is active.
     pub fn set_port_device(&self, port: usize, device: u32) -> bool {
+        if self.net_active() {
+            return false;
+        }
         let Some(d) = PortDevice::from_code(device) else {
             return false;
         };
@@ -399,6 +425,9 @@ impl Player {
     }
 
     pub fn reset(&self) {
+        if self.net_active() {
+            return;
+        }
         self.with_machine(Machine::reset);
     }
 
@@ -407,6 +436,9 @@ impl Player {
     }
 
     pub fn load_state(&self, data: &[u8]) -> bool {
+        if self.net_active() {
+            return false;
+        }
         self.with_machine(|m| m.load_state(data))
     }
 
@@ -419,6 +451,7 @@ impl Player {
         if let Some(mut n) = old {
             n.session.end(netplay::REASON_STOPPED);
         }
+        lock(&self.shared.audio).bias = 0.0;
     }
 
     /// Host rollback netplay over UDP for `devices` devices (2-4) on `port`
@@ -475,10 +508,14 @@ impl Player {
     /// `buf` (dropped if it does not fit).
     pub fn net_next_packet(&self, buf: &mut [u8]) -> Option<(u32, usize)> {
         let r = self.relay()?;
-        let (ep, data) = lock(&r).outbox.pop_front()?;
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
-        Some((ep, n))
+        let mut q = lock(&r);
+        while let Some((ep, data)) = q.outbox.pop_front() {
+            if data.len() <= buf.len() {
+                buf[..data.len()].copy_from_slice(&data);
+                return Some((ep, data.len()));
+            }
+        }
+        None
     }
 
     /// Leave the session (the game keeps running locally).
@@ -509,10 +546,18 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        lock(&self.shared.run).quit = true;
-        self.shared.run_cv.notify_all();
-        self.shared.audio_cv.notify_all();
-        self.shared.video_cv.notify_all();
+        {
+            lock(&self.shared.run).quit = true;
+            self.shared.run_cv.notify_all();
+        }
+        {
+            let _a = lock(&self.shared.audio);
+            self.shared.audio_cv.notify_all();
+        }
+        {
+            let _v = lock(&self.shared.video);
+            self.shared.video_cv.notify_all();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -821,9 +866,10 @@ api!(/// Copy the latest frame; returns its frame number (0 = none).
 });
 api!(/// Fill `frames` interleaved stereo frames at the device rate.
     fn smp_read_audio(out: *mut i16, frames: usize) -> usize = 0, |p| {
-    if out.is_null() { return 0; }
+    let Some(samples) = frames.checked_mul(2) else { return 0; };
+    if out.is_null() || samples > isize::MAX as usize / std::mem::size_of::<i16>() { return 0; }
     // SAFETY: caller contract.
-    p.read_audio(unsafe { std::slice::from_raw_parts_mut(out, frames * 2) })
+    p.read_audio(unsafe { std::slice::from_raw_parts_mut(out, samples) })
 });
 api!(/// rcheevos `read_memory` for the console of `smp_console_id`.
     fn smp_read_memory(addr: u32, buf: *mut u8, len: u32) -> u32 = 0, |p| {

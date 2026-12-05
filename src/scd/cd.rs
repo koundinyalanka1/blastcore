@@ -28,9 +28,9 @@ const MODRQ: u8 = 0x08;
 const FORMRQ: u8 = 0x04;
 const SHDREN: u8 = 0x01;
 const VALST: u8 = 0x80;
-const AR_MASK: u8 = 0x1f;
-/// Sub-CPU clocks a decoder interrupt stays asserted.
-const DECI_CLOCKS: u64 = 267_000;
+pub(crate) const AR_MASK: u8 = 0x0f;
+/// Sub-CPU clocks (12.5 MHz) a decoder interrupt stays asserted (GPGX 267000 / 4).
+const DECI_CLOCKS: u64 = 66_750;
 pub const MAIN_ACCESS: u8 = 0x42;
 pub const SUB_ACCESS: u8 = 0x43;
 const SYNC: [u8; 12] = [
@@ -84,13 +84,17 @@ impl Disc {
 
     /// Parse a CUE sheet; `open` returns the bytes of each referenced FILE.
     pub fn cue(text: &str, mut open: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Self> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut d = Self::default();
         let (mut origin, mut shift, mut gap) = (0, 0, 0);
         let mut kind = None;
         for line in text.lines() {
             let line = line.trim();
             let mut words = line.split_whitespace();
-            match words.next()?.to_ascii_uppercase().as_str() {
+            let Some(cmd) = words.next() else {
+                continue;
+            };
+            match cmd.to_ascii_uppercase().as_str() {
                 "FILE" => {
                     origin = d.close_file(origin, shift)?;
                     let rest = line[4..].trim_start();
@@ -114,24 +118,30 @@ impl Disc {
                     gap = msf(words.next()?)?;
                     shift += gap;
                 }
-                "INDEX" if words.next()? == "01" => {
-                    let idx = msf(words.next()?)?;
-                    let (data, sector) = kind.take()?;
-                    let file = d.files.len().checked_sub(1)?;
-                    let start = origin + shift + idx;
-                    if let Some(prev) = d.tracks.last_mut().filter(|t| t.file == file) {
-                        prev.end = start - gap;
+                "INDEX" => match words.next()? {
+                    "00" | "0" => {
+                        msf(words.next()?)?;
                     }
-                    let offset = idx as u64 * sector as u64;
-                    d.tracks.push(Track {
-                        data,
-                        start,
-                        end: start,
-                        file,
-                        offset,
-                        sector,
-                    });
-                }
+                    "01" | "1" => {
+                        let idx = msf(words.next()?)?;
+                        let (data, sector) = kind.take()?;
+                        let file = d.files.len().checked_sub(1)?;
+                        let start = origin + shift + idx;
+                        if let Some(prev) = d.tracks.last_mut().filter(|t| t.file == file) {
+                            prev.end = start - gap;
+                        }
+                        let offset = idx as u64 * sector as u64;
+                        d.tracks.push(Track {
+                            data,
+                            start,
+                            end: start,
+                            file,
+                            offset,
+                            sector,
+                        });
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -157,7 +167,7 @@ impl Disc {
     pub fn read(&self, lba: i32, dst: &mut [u8]) {
         dst.fill(0);
         let t = &self.tracks[0];
-        if !t.data || lba < t.start {
+        if !t.data || lba < t.start || lba >= t.end {
             return;
         }
         let raw = if t.sector == 2352 { 16 } else { 0 };
@@ -168,11 +178,10 @@ impl Disc {
     }
 
     /// The raw 2352-byte CD-DA frame at `lba` of audio track `index`.
-    fn audio(&self, index: usize, lba: i32, dst: &mut Vec<u8>) {
-        dst.clear();
-        dst.resize(2352, 0);
+    pub(super) fn audio(&self, index: usize, lba: i32, dst: &mut [u8]) {
+        dst.fill(0);
         let t = &self.tracks[index];
-        if t.data || t.sector != 2352 || lba < t.start {
+        if t.data || t.sector != 2352 || lba < t.start || lba >= t.end {
             return;
         }
         let pos = (t.offset + (lba - t.start) as u64 * 2352) as usize;
@@ -214,9 +223,10 @@ pub struct Cd {
     /// CD-DA fader (LC7883): current and target volume, 0-1024.
     pub fader: [u16; 2],
     fader_reg: u16,
-    /// The CD-DA frame being played (588 little-endian stereo samples).
+    /// Fixed-size 2352-byte CD-DA frame (588 stereo samples) so save-state size is invariant.
     cdda: Vec<u8>,
     cdda_pos: u32,
+    scan_dir: i8,
     pub ram: Vec<u8>,
     ifstat: u8,
     ifctrl: u8,
@@ -255,8 +265,9 @@ impl Cd {
             dm: 1,
             fader: [0x400; 2],
             fader_reg: 0,
-            cdda: Vec::new(),
+            cdda: vec![0; 2352],
             cdda_pos: 0,
+            scan_dir: 0,
             ram: vec![0; 0x4000 + 2352],
             ifstat: 0,
             ifctrl: 0,
@@ -282,13 +293,16 @@ impl Cd {
         c
     }
 
-    fn cdc_reset(&mut self) {
+    pub fn cdc_reset(&mut self) {
+        self.ar = 0;
+        self.dd &= 7;
         self.ifstat = 0xff;
         self.ifctrl = 0;
         self.ctrl = [0; 2];
         self.stat = [0, 0, 0, 0x80];
         self.head = [[0, 0, 0, 1], [0; 4]];
         self.irq = 0;
+        self.irq5 = false;
     }
 
     fn data_track(&self) -> bool {
@@ -333,7 +347,7 @@ impl Cd {
             1 => {
                 self.status = if self.disc.is_some() { CD_TOC } else { NO_DISC };
                 *rs = [CD_STOP, 0x0f, 0, 0, 0, 0, 0, 0, 0, 0];
-                (self.index, self.lba) = (0, 0);
+                (self.index, self.lba, self.dm, self.scan_dir) = (0, 0, 1, 0);
             }
             2 => {
                 *rs = [self.status, cmd[3], 0, 0, 0, 0, 0, 0, 0, 0];
@@ -376,25 +390,36 @@ impl Cd {
             3 | 4 => {
                 *rs = [CD_SEEK, 0x0f, 0, 0, 0, 0, 0, 0, 0, 0];
                 self.pending = if cmd[0] == 3 { CD_PLAY } else { CD_PAUSE };
+                self.dm = 1;
+                self.scan_dir = 0;
             }
             6 | 0x0a => {
                 self.status = CD_PAUSE;
+                self.dm = 1;
+                self.scan_dir = 0;
                 rs[0] = CD_PAUSE;
             }
             7 => {
                 self.status = CD_PLAY;
+                self.scan_dir = 0;
                 rs[0] = CD_PLAY;
             }
             8 | 9 => {
                 self.status = CD_SCAN;
+                self.dm = 1;
+                self.scan_dir = if cmd[0] == 8 { 10 } else { -10 };
                 rs[0] = CD_SCAN;
             }
             0x0c => {
                 self.status = if self.disc.is_some() { CD_TOC } else { NO_DISC };
+                self.dm = 1;
+                self.scan_dir = 0;
                 *rs = [CD_STOP, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             }
             0x0d => {
                 self.status = CD_OPEN;
+                self.dm = 1;
+                self.scan_dir = 0;
                 rs[0] = CD_OPEN;
             }
             _ => {}
@@ -418,18 +443,21 @@ impl Cd {
 
     /// The 75 Hz drive tick: read or skip one sector, then start pending seeks.
     pub fn update(&mut self, cmd: &[u8; 10]) {
-        self.cdda.clear();
-        self.cdda_pos = 0;
+        let mut played_audio = false;
         if self.latency > 0 {
             self.latency -= 1;
             self.decode([0; 4]);
         } else if self.status == CD_PLAY {
             if self.index >= self.last() {
                 self.status = CD_END;
+                self.dm = 1;
+                self.cdda.fill(0);
+                self.cdda_pos = 0;
                 return;
             }
             let t = self.disc.as_ref().unwrap().tracks[self.index].clone();
             if t.data {
+                self.dm = 1;
                 let m = self.lba + 150;
                 let h = |v: i32| (((v / 10) << 4) | (v % 10)) as u8;
                 self.decode([h(m / 75 / 60), h((m / 75) % 60), h(m % 75), 1]);
@@ -437,12 +465,11 @@ impl Cd {
                 if self.lba >= t.start {
                     self.dm = 0;
                 }
-                let mut frame = std::mem::take(&mut self.cdda);
-                self.disc
-                    .as_ref()
-                    .unwrap()
-                    .audio(self.index, self.lba, &mut frame);
-                self.cdda = frame;
+                let disc = self.disc.as_ref().unwrap();
+                disc.audio(self.index, self.lba, &mut self.cdda);
+                // Keep fractional phase across consecutive 75 Hz frames to avoid clicks.
+                self.cdda_pos &= 0xffff;
+                played_audio = true;
                 self.decode([0; 4]);
             }
             self.lba += 1;
@@ -450,13 +477,32 @@ impl Cd {
                 self.index += 1;
                 self.dm = 1;
             }
+        } else if self.status == CD_SCAN {
+            if let Some(disc) = &self.disc {
+                let end = disc.end();
+                self.lba = (self.lba + self.scan_dir as i32).clamp(0, end);
+                self.index = disc
+                    .tracks
+                    .iter()
+                    .position(|t| t.end > self.lba)
+                    .unwrap_or(disc.tracks.len());
+                if self.lba >= end {
+                    self.status = CD_END;
+                }
+            }
+            self.dm = 1;
+            self.decode([0; 4]);
         } else {
             self.decode([0; 4]);
+        }
+        if !played_audio {
+            self.cdda.fill(0);
+            self.cdda_pos = 0;
         }
         if self.pending != 0 {
             let d = |i: usize| (cmd[i] * 10 + cmd[i + 1]) as i32;
             let end = self.disc.as_ref().map_or(0, Disc::end);
-            let lba = ((d(2) * 60 + d(4)) * 75 + d(6) - 150).min(end);
+            let lba = ((d(2) * 60 + d(4)) * 75 + d(6) - 150).clamp(0, end);
             if self.latency == 0 {
                 self.latency = 12;
             }
@@ -569,13 +615,14 @@ impl Cd {
             .filter(|d| matches!(d, 4 | 5 | 7))
     }
 
-    /// Bytes due after `c` more sub clocks (16 clocks per byte, 8-byte bursts),
-    /// as (buffer address, count). Call `dma_done` after copying them.
+    /// Bytes due after `c` more sub clocks (4 sub-CPU clocks per byte in 8-byte
+    /// bursts, GPGX `DMA_CYCLES_PER_BYTE = 16` at 50 MHz), as (buffer address,
+    /// count). Call `dma_done` after copying them.
     pub fn dma_due(&mut self, c: u32) -> (u16, usize) {
         self.dma_clock += c;
-        let n = ((self.dma_clock / 16) & !7) as usize;
+        let n = ((self.dma_clock / 4) & !7) as usize;
         let n = n.min(self.dbc as usize + 1);
-        self.dma_clock -= n as u32 * 16;
+        self.dma_clock -= n as u32 * 4;
         (self.dac, n)
     }
 
@@ -766,6 +813,7 @@ impl Cd {
         w.u16s(&[self.fader[0], self.fader[1], self.fader_reg]);
         w.bytes(&self.cdda);
         w.u32(self.cdda_pos);
+        w.u8(self.scan_dir as u8);
     }
 
     pub fn load(&mut self, r: &mut StateReader) -> bool {
@@ -812,11 +860,14 @@ impl Cd {
         let mut f = [0u16; 3];
         r.u16s_into(&mut f);
         [self.fader[0], self.fader[1], self.fader_reg] = f;
-        self.cdda = r.bytes_vec();
+        r.bytes_into(&mut self.cdda);
         self.cdda_pos = r.u32();
+        self.scan_dir = r.u8() as i8;
         !r.bad
-            && matches!(self.cdda.len(), 0 | 2352)
+            && self.cdda.len() == 2352
             && self.index <= self.last()
             && self.ar <= AR_MASK
+            && self.fader[0] <= 0x400
+            && self.fader[1] <= 0x400
     }
 }

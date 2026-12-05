@@ -235,3 +235,68 @@ fn mismatched_game_is_rejected_and_bye_ends_the_host() {
     host.poll(&mut m);
     assert_eq!(host.status().reason, REASON_LEFT);
 }
+
+#[test]
+fn netplay_rejects_malformed_welcome_and_spoofed_guest_origin() {
+    let relay = Arc::new(Mutex::new(Relay::default()));
+    let mut m = machine();
+
+    // 1) Guest ignores WELCOME with total == 0 or total > MAX_STATE (no OOM).
+    let mut guest = Session::join(Box::new(RelayTransport(relay.clone())), 0, 42);
+    for bad_total in [0u32, MAX_STATE + 1, u32::MAX] {
+        let mut w = header(WELCOME, 0);
+        w.extend_from_slice(&[1, 2, 1]);
+        w.extend_from_slice(&[1, 2, 0, 0]);
+        w.extend_from_slice(&[0, 0]);
+        w.u32(bad_total);
+        relay.lock().unwrap().inbox.push_back((0, w));
+        guest.poll(&mut m);
+        assert_eq!(guest.phase(), Phase::Connecting);
+    }
+
+    // 2) Host ignores guest INPUT claiming another peer's origin or overflowing start + count.
+    let (mut nodes, wire) = network(3, 0, 0, 0);
+    for _ in 0..40 {
+        wire.lock().unwrap().tick += 1;
+        for n in &mut nodes {
+            n.s.poll(&mut n.m);
+        }
+    }
+    assert_eq!(nodes[0].s.phase(), Phase::Running);
+    // Craft an INPUT packet from endpoint 1 (peer 1) spoofing origin 2 (peer 2) and overflowing.
+    let mut spoof = header(INPUT, 1);
+    spoof.u32(0); // frame
+    spoof.u32(0); // adv
+    spoof.u32(1); // ts
+    spoof.u32(0); // echo
+    spoof.u8(3); // n acks
+    for _ in 0..3 {
+        spoof.u32(0);
+    }
+    spoof.u8(1); // 1 block
+    spoof.u8(2); // spoofed origin = peer 2 (sender is peer 1!)
+    spoof.u32(0); // start
+    spoof.u8(1); // count
+    spoof.input(&Input {
+        pads: [button::START; USERS],
+        pointer: 0,
+    });
+    let host = &mut nodes[0];
+    host.s.handle(1, &spoof, &mut host.m);
+    assert_eq!(host.s.tracks[2].have, 0, "spoofed peer 2 input ignored");
+
+    let mut overflow = header(INPUT, 1);
+    overflow.u32(0);
+    overflow.u32(0);
+    overflow.u32(1);
+    overflow.u32(0);
+    overflow.u8(3);
+    for _ in 0..3 {
+        overflow.u32(0);
+    }
+    overflow.u8(1);
+    overflow.u8(1);
+    overflow.u32(u32::MAX);
+    overflow.u8(2);
+    assert!(host.s.handle(1, &overflow, &mut host.m).is_none());
+}

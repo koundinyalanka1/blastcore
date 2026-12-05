@@ -205,3 +205,159 @@ fn m68000_vectors() {
         .unwrap_or(0.0);
     assert!(passed as f64 >= min * total as f64);
 }
+
+struct WriteLogBus {
+    mem: Vec<u8>,
+    writes16: Vec<(u32, u16)>,
+}
+
+impl WriteLogBus {
+    fn new() -> Self {
+        Self {
+            mem: vec![0; 0x10000],
+            writes16: Vec::new(),
+        }
+    }
+    fn put16(&mut self, addr: u32, v: u16) {
+        let a = addr as usize;
+        self.mem[a] = (v >> 8) as u8;
+        self.mem[a + 1] = v as u8;
+    }
+    fn put32(&mut self, addr: u32, v: u32) {
+        self.put16(addr, (v >> 16) as u16);
+        self.put16(addr + 2, v as u16);
+    }
+}
+
+impl M68kBus for WriteLogBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.mem[addr as usize & 0xffff]
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        let a = addr as usize & 0xfffe;
+        u16::from_be_bytes([self.mem[a], self.mem[a + 1]])
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.mem[addr as usize & 0xffff] = v;
+    }
+    fn write16(&mut self, addr: u32, v: u16) {
+        let a = addr & 0xffff;
+        self.writes16.push((a, v));
+        self.put16(a, v);
+    }
+}
+
+#[test]
+fn move_long_predecrement_writes_low_word_before_high_word() {
+    let mut bus = WriteLogBus::new();
+    // MOVE.L D0, -(A0) = 0x2100
+    bus.put16(0x1000, 0x2100);
+    let mut cpu = M68000::new();
+    cpu.pc = 0x1000;
+    cpu.d[0] = 0x1234_5678;
+    cpu.a[0] = 0x2004;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.a[0], 0x2000);
+    assert_eq!(bus.writes16, vec![(0x2002, 0x5678), (0x2000, 0x1234)]);
+}
+
+#[test]
+fn trace_clears_stop_takes_34_cycles_and_is_suppressed_by_aborted_traps() {
+    let mut bus = WriteLogBus::new();
+    bus.put32(9 * 4, 0x3000); // Trace vector
+    bus.put32(4 * 4, 0x3100); // Illegal vector
+    bus.put32(32 * 4, 0x3200); // TRAP #0 vector
+    // STOP #$2700 with T=1 set beforehand
+    bus.put16(0x1000, 0x4e72);
+    bus.put16(0x1002, 0x2700);
+    let mut cpu = M68000::new();
+    cpu.set_state(0xa700, 0x4000, 0x5000);
+    cpu.pc = 0x1000;
+    cpu.step(&mut bus);
+    assert!(cpu.stopped);
+    let cyc = cpu.step(&mut bus);
+    assert_eq!(cyc, 34, "trace exception takes 34 cycles");
+    assert!(!cpu.stopped, "trace wakes the CPU from STOP");
+    assert_eq!(cpu.pc, 0x3000);
+
+    // ILLEGAL with T=1 must NOT leave trace_pending set on entry to vector 4.
+    bus.put16(0x1100, 0x4afc);
+    bus.put16(0x3100, 0x4e71); // NOP
+    cpu.set_state(0xa700, 0x4000, 0x5000);
+    cpu.pc = 0x1100;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3100);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3102, "no spurious trace after ILLEGAL");
+
+    // TRAP #0 with T=1 must NOT trace on entry to vector 32.
+    bus.put16(0x1200, 0x4e40);
+    bus.put16(0x3200, 0x4e71);
+    cpu.set_state(0xa700, 0x4000, 0x5000);
+    cpu.pc = 0x1200;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3200);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3202, "no spurious trace after TRAP");
+}
+
+#[test]
+fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
+    let mut bus = WriteLogBus::new();
+    bus.put32(4 * 4, 0x3100); // Illegal
+    bus.put32(6 * 4, 0x3200); // CHK
+    bus.put32(3 * 4, 0x3301); // Odd Address Error vector -> double fault
+
+    let mut cpu = M68000::new();
+    // CMPI.W #0, 0(PC) (0x0c7a) and TST.W A0 (0x4a48) and TST.W #0 (0x4a7c) are 68020-only.
+    for op in [0x0c7a_u16, 0x4a48, 0x4a7c] {
+        bus.put16(0x1000, op);
+        cpu.set_state(0x2700, 0x4000, 0x5000);
+        cpu.pc = 0x1000;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x3100, "opcode {op:04x} must trap Illegal");
+    }
+
+    // CHK.W D1, D0: 10 cycles no trap, 40 cycles trap.
+    bus.put16(0x1010, 0x4181);
+    cpu.set_state(0x2700, 0x4000, 0x5000);
+    cpu.pc = 0x1010;
+    cpu.d[0] = 5;
+    cpu.d[1] = 10;
+    assert_eq!(cpu.step(&mut bus), 10);
+    cpu.pc = 0x1010;
+    cpu.d[0] = 11;
+    assert_eq!(cpu.step(&mut bus), 40);
+    assert_eq!(cpu.pc, 0x3200);
+
+    // MOVEM.L (A0)+, A0 (0x4cd8, mask 0x0100) keeps the loaded value in A0.
+    bus.put16(0x1020, 0x4cd8);
+    bus.put16(0x1022, 0x0100);
+    bus.put32(0x2000, 0xdead_beef);
+    cpu.set_state(0x2700, 0x4000, 0x5000);
+    cpu.pc = 0x1020;
+    cpu.a[0] = 0x2000;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.a[0], 0xdead_beef);
+
+    // Double fault on odd Address Error vector halts the CPU instead of looping.
+    bus.put16(0x1030, 0x3010); // MOVE.W (A0), D0
+    cpu.set_state(0x2700, 0x4000, 0x5000);
+    cpu.pc = 0x1030;
+    cpu.a[0] = 0x2001; // odd -> address error -> vector 3 is 0x3301 (odd) -> halt
+    let cyc = cpu.step(&mut bus);
+    assert_eq!(cyc, 50);
+    assert!(cpu.halted);
+
+    // Save/load preserves trace_pending and ir.
+    let mut w = StateWriter::new();
+    cpu.trace_pending = true;
+    cpu.ir = 0x1234;
+    cpu.save(&mut w);
+    let mut back = M68000::new();
+    let mut r = StateReader::new(&w.buf);
+    back.load(&mut r);
+    assert!(!r.bad && r.at_end());
+    assert!(back.trace_pending);
+    assert_eq!(back.ir, 0x1234);
+}

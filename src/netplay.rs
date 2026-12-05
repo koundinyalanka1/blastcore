@@ -30,6 +30,7 @@ const WINDOW: u32 = 256;
 const MAX_BLOCK: u32 = 12;
 const CHUNK: usize = 1024;
 const CHUNK_WINDOW: usize = 64;
+const MAX_STATE: u32 = 4 * 1024 * 1024;
 const RESEND: Duration = Duration::from_millis(40);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -213,10 +214,14 @@ impl Transport for RelayTransport {
     }
 
     fn recv(&mut self, buf: &mut [u8; MAX_PACKET]) -> Option<(u32, usize)> {
-        let (ep, data) = self.queues().inbox.pop_front()?;
-        let n = data.len().min(MAX_PACKET);
-        buf[..n].copy_from_slice(&data[..n]);
-        Some((ep, n))
+        let mut q = self.queues();
+        while let Some((ep, data)) = q.inbox.pop_front() {
+            if data.len() <= MAX_PACKET {
+                buf[..data.len()].copy_from_slice(&data);
+                return Some((ep, data.len()));
+            }
+        }
+        None
     }
 }
 
@@ -612,7 +617,13 @@ impl Session {
         let users: [u8; MAX_PEERS] = r.take(MAX_PEERS)?.try_into().ok()?;
         let devices: [u8; 2] = r.take(2)?.try_into().ok()?;
         let total = r.u32()?;
-        if me == 0 || me >= peers || peers as usize > MAX_PEERS || delay as u32 > MAX_ROLLBACK {
+        if me == 0
+            || me >= peers
+            || peers as usize > MAX_PEERS
+            || delay as u32 > MAX_ROLLBACK
+            || total == 0
+            || total > MAX_STATE
+        {
             return None;
         }
         (self.me, self.peers, self.delay) = (me, peers, delay as u32);
@@ -666,6 +677,9 @@ impl Session {
     }
 
     fn on_input(&mut self, li: usize, r: &mut Reader) -> Option<()> {
+        if self.phase == Phase::Connecting {
+            return None;
+        }
         let frame = r.u32()?;
         let adv = r.u32()? as i32;
         let ts = r.u32()?;
@@ -673,6 +687,7 @@ impl Session {
         let now = self.now_ms();
         let n = r.u8()? as usize;
         let l = &mut self.links[li];
+        let expected_origin = l.peer as usize;
         // Read all n acks even when a sender lists more peers than we track.
         for k in 0..n {
             let a = r.u32()?;
@@ -688,9 +703,13 @@ impl Session {
         }
         for _ in 0..r.u8()? {
             let (origin, start, count) = (r.u8()? as usize, r.u32()?, r.u8()? as u32);
-            for f in start..start + count {
+            let end = start.checked_add(count)?;
+            for f in start..end {
                 let v = r.input()?;
                 if origin >= self.peers as usize || origin == self.me as usize {
+                    continue;
+                }
+                if self.host && origin != expected_origin {
                     continue;
                 }
                 let v = v.masked(self.users[origin], origin == 0);
@@ -730,7 +749,9 @@ impl Session {
             Phase::Running if now - self.last_send >= RESEND => self.send_inputs(),
             _ => {}
         }
-        let guest_waiting = !self.host && self.phase == Phase::Syncing;
+        let guest_waiting = !self.host
+            && (self.phase == Phase::Syncing
+                || (self.phase == Phase::Running && self.links.iter().all(|l| l.echo == 0)));
         let limit = if guest_waiting {
             CONNECT_TIMEOUT
         } else {
@@ -857,7 +878,9 @@ impl Session {
             return self.end(REASON_REJECTED);
         };
         let (_, state) = self.states.drain(pos..).next().expect("found");
-        m.load_state(&state);
+        if !m.load_state(&state) {
+            return self.end(REASON_REJECTED);
+        }
         self.stats.rollbacks += 1;
         self.stats.rollback_frames += (self.frame - g) as u64;
         for f in g..self.frame {

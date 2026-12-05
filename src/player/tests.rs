@@ -304,3 +304,62 @@ fn udp_netplay_matches_offline_run() {
     guest.net_stop();
     assert_eq!(guest.net_status().state, 0);
 }
+
+#[test]
+fn phase5_sram_dots_audio_underrun_relay_drop_and_netplay_guards() {
+    // 1) Filenames containing dots keep their full stem for .srm saves.
+    let d = dir("dots");
+    let path = d.join("Sonic (v1.1).md");
+    std::fs::copy("tests/roms/genesis_smoke.bin", &path).unwrap();
+    {
+        let p = Player::open(&path, &d, Some(&d)).unwrap();
+        p.with_machine(|m| m.memory(SAVE_RAM).unwrap()[..4].copy_from_slice(b"DOTS"));
+    }
+    assert!(d.join("Sonic (v1.1).srm").exists());
+    let p = Player::open(&path, &d, Some(&d)).unwrap();
+    let mut b = [0u8; 4];
+    assert_eq!(p.read_memory(0x1_0000, &mut b), 4);
+    assert_eq!(&b, b"DOTS");
+
+    // 2) Audio::read resets phase on underrun (no extrapolation > 1.0 after empty queue).
+    let mut a = Audio {
+        queue: VecDeque::from([(1000, -1000)]),
+        in_rate: 53_267.0,
+        out_rate: 22_050.0,
+        phase: 0.9,
+        last_read: None,
+        bias: 0.0,
+    };
+    let mut out = [0i16; 8];
+    assert_eq!(a.read(&mut out), 4);
+    assert_eq!(a.phase, 0.0);
+
+    // 3) copy_frame & smp_read_audio reject overflow lengths cleanly.
+    let mut small = [0u8; 4];
+    assert_eq!(p.copy_frame(&mut small, usize::MAX, FORMAT_RGBA8888), 0);
+    let mut samples = [0i16; 2];
+    // SAFETY: overflow rejected before dereferencing out.
+    let ptr = &p as *const Player as *mut Player;
+    assert_eq!(
+        unsafe { smp_read_audio(ptr, samples.as_mut_ptr(), usize::MAX) },
+        0
+    );
+
+    // 4) net_next_packet drops oversized packets instead of returning truncated bytes,
+    //    and active netplay blocks local reset/load_state/set_port_device.
+    p.net_relay(true, 2, 0, 1);
+    if let Some(r) = p.relay() {
+        let mut q = lock(&r);
+        q.outbox.push_back((1, vec![0xaa; 64]));
+        q.outbox.push_back((2, vec![1, 2, 3, 4]));
+    }
+    let mut pkt = [0u8; 8];
+    assert_eq!(p.net_next_packet(&mut pkt), Some((2, 4)));
+    assert_eq!(&pkt[..4], &[1, 2, 3, 4]);
+    let st = p.save_state();
+    assert!(!p.load_state(&st));
+    assert!(!p.set_port_device(0, DEVICE_TEAM_PLAYER));
+    p.net_stop();
+    assert!(p.load_state(&st));
+    assert!(p.set_port_device(0, DEVICE_TEAM_PLAYER));
+}

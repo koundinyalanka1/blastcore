@@ -1,6 +1,6 @@
-# M14 RetroPal handoff (2026-12-04)
+# M14 RetroPal handoff (updated 2026-12-05)
 
-Read this first, then `ROADMAP.md` (M14) and `docs/RETROPAL.md`.
+Read this first, then `ROADMAP.md` (M14 and the [continuation point](../ROADMAP.md#release-path-and-continuation-point)) and `docs/RETROPAL.md`.
 
 ## User decisions (2026-12-03)
 - Existing RetroPal users must have no problems after the update; do whatever the GPGX→Blastcore swap needs to be clean.
@@ -15,7 +15,13 @@ RetroPal’s `blastcore-integration` branch at `1313a97` pins Blastcore `0861e70
 
 Blastcore’s `retropal-integration` branch also carries the CI fixes. The local baseline and all mobile artifact checks passed. GitHub Actions passed on Ubuntu and macOS at `8373f53`. [Baseline run 47163335864](https://github.com/koundinyalanka1/blastcore/actions/runs/47163335864)
 
-RetroPal built a debug APK with all three Android ABIs and verified both iOS framework packages. The Flutter, Python, CTest and iPhone simulator loader/contract checks passed. The next qualification step is to test battery saves, FM audio, NTSC video, cheats and frame pacing with the user's cartridges. EEPROM, SVP and lock-on are tracked separately in M14h and M14i. Physical devices and publisher sign-off remain release gates.
+RetroPal built a debug APK with all three Android ABIs and verified both iOS framework packages. The Flutter, Python, CTest and iPhone simulator loader/contract checks passed.
+
+**2026-12-05 status (Blastcore working tree on top of `317345d`):** the 5-phase repository audit, commercial `tset1` triage Slices 1–5 and **M14h** (Mega Drive I2C 24Cxx serial EEPROM + Codemasters J-Cart + cartridge SRAM DB, Mega Drive state v17 with v12–v16 backward compatibility) are implemented and verified (`scripts/check.sh`, `scripts/check-mobile.sh`, `scripts/check-gpgx-cheats.sh`, 89/127 identical on 10,000-frame homebrew `hb_s5`). The 3,154-ROM commercial `tset2` sweep completed with **1,263/3,154 identical (+373 vs `tset1`)**, **2,501/3,154 video-exact**, **1,494/3,154 audio-exact**, **2,004/3,154 RAM-exact**, **0 Blastcore crashes**, and **0 video/RAM regressions**.
+
+**Next steps for later sessions:**
+1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): 9 remaining video-only outliers → early MD RAM (frames 2–255) → 8-bit (SMS/GG/SG-1000) early RAM/input timing → audio-only clusters & threshold calibration → M14i (SVP for `Virtua Racing`, S&K lock-on, unlicensed MD / SMS mappers) & M14k (frameskip render-skip, avoid ROM clone on `load_state`).
+2. Commit and push Blastcore, bump RetroPal's pinned commit on `blastcore-integration` (currently `0861e70`), rebuild Android jniLibs and iOS frameworks, re-run RetroPal T4 tests, and complete T3/T5/T6 qualification (battery saves on real SRAM + EEPROM games, FM audio, NTSC video, cheats, Android emulator / iOS simulator, physical devices including 32-bit ARM TV, and publisher sign-off).
 
 Requested ROMs belong in `~/Downloads/retropal_test_roms`. Since 2026-12-04 that test set holds every Sega title requested below, except the Japanese Phantasy Star and Ys for the Master System (their USA versions are present). Its layout and the 10,000-frame sweep are in `docs/DIAGNOSTICS.md` ("Local test set").
 
