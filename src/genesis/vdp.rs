@@ -599,8 +599,10 @@ impl Vdp {
         self.addr = self.addr.wrapping_add(self.inc());
     }
 
-    /// Apply the 1-word Sega CD Word-RAM DMA startup latency (GPGX `vdp_ctrl.c`).
-    pub fn apply_scd_word_ram_dma_latency(&mut self) {
+    /// A DMA whose source answers one access late (Sega CD word RAM, the SVP
+    /// cartridge; GPGX `vdp_ctrl.c`): the first destination word is skipped
+    /// and the transfer is one word shorter.
+    pub fn skip_first_dma_word(&mut self) {
         if self.dma_mem && self.dma_len > 0 {
             self.addr = self.addr.wrapping_add(self.inc());
             self.dma_len -= 1;

@@ -143,7 +143,7 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14f · Video options | LCD ghosting and independent NTSC monochrome, composite, S-video and RGB filters with GPGX output widths. | Pixel, geometry and option-change tests. Physical TV throughput is T6. | Implemented. RetroPal drops the default overscan push. |
 | M14g · Sound options | YM2413 FM on Master System and Mark III, including Japanese ports, export board, instrument ROM, user patches and rhythm. | Authored test ROM, register scripts and state replay. Real-game listening is M14o. | FM implemented. RetroPal drops its default audio filter push. Other mixer options are outside the swap. |
 | M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C: X24C01, X24C02, 24C02, 24C04, 24C08, 24C16, 24C65 across EA, Sega, Acclaim 16M/32M and Codemasters mappers + header fallback), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Core I2C EEPROM, J-Cart and cartridge SRAM DB implemented and verified on authored tests and 25 commercial ROMs (Mega Drive state v17); on-device RetroPal persistence qualification is in M14o |
-| M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | Open |
+| M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | SVP done 2026-12-05: Virtua Racing (all three dumps) identical to GPGX over 10,000 frames. The rest open |
 | M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Open |
 | M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Load states without copying the cartridge ROM, since rewind loads one every few frames. Cut the frame time for low-end Android and 32-bit ARM TVs without changing any output. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; speed-ups identical in every output bit (`scripts/check-exact.sh`); interlace output height; overclock stays deterministic. | State loads copy no ROM (Mega Drive save 6–11 µs, load 14–21 µs). Mega Drive frame time halved with identical output (2026-12-05). Open: render skip, double field, overclock |
 | M14l · Sega CD extras | CHD images; `m3u` playlists and the disk control interface; `system_bram` (per BIOS or per game), `cart_bram` and `cart_size` (backup RAM cartridge); `cdda_volume`, `pcm_volume`; `add_on` (MegaSD/MSU-MD CD audio for cartridge games); the M10 gaps real discs need (mode-2 sectors, subcode, 1M dot and cell views). CHD needs a dependency decision first: the crate has none, so either an in-tree reader or a reviewed pure-Rust crate under a compatible licence. | Synthetic discs and playlists; backup RAM file names and contents as GPGX; MSU-MD with an authored test. | Open |
@@ -247,7 +247,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
-| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14k render skip, M14i/j/l parity work and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
+| In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h), the SVP for Virtua Racing (M14i) and a halved Mega Drive frame time (M14k). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14k render skip, M14i/j/l parity work and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
 **Handoff (2026-12-04):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
@@ -306,9 +306,9 @@ Mutually exclusive remaining divergences in `tset2` (TSVs saved in
 | SG-1000 (68) | 23 | 1 | 0 | 0 | 1 | 43 | 0 |
 
 RetroPal qualification titles (from [docs/HANDOFF.md](docs/HANDOFF.md)) in `tset2` (10,000 frames):
-- **100% identical (`v=0 a=0 r=0`):** Mega Drive `Sonic the Hedgehog (JUE)`, `Sonic the Hedgehog 2 (JUE)`, `Sonic the Hedgehog 3 (U)`, `Sonic & Knuckles`, `Street Fighter 2 Special Champion Edition (U/E)`, `Super Street Fighter II (U/E/J)`; Master System `Sonic the Hedgehog (USA)`; Game Gear `Sonic The Hedgehog (U) (V1.0/V1.1)`.
+- **100% identical (`v=0 a=0 r=0`):** Mega Drive `Virtua Racing (U)` (since the 2026-12-05 SVP slice; `tset2` predates it), `Sonic the Hedgehog (JUE)`, `Sonic the Hedgehog 2 (JUE)`, `Sonic the Hedgehog 3 (U)`, `Sonic & Knuckles`, `Street Fighter 2 Special Champion Edition (U/E)`, `Super Street Fighter II (U/E/J)`; Master System `Sonic the Hedgehog (USA)`; Game Gear `Sonic The Hedgehog (U) (V1.0/V1.1)`.
 - **Video-exact (`v=0`):** Mega Drive `Phantasy Star IV (4)` (`v=0 a=0 r=9@2938`), `Wonder Boy In Monster World (UE)` (`v=0 a=19@728 r=0`), `Micro Machines 2 (JUE) (J-Cart)` (`v=0 a=265@566 r=0`); Master System `Phantasy Star (USA) (Rev-A)` (`v=0 a=345@2571 r=5407@1660`).
-- **Open:** Mega Drive `Virtua Racing (U)` (`v@41 r@34`, needs SVP — M14i); Master System `Ys - The Vanished Omens (USA)` (`a@15 r@303`), `Micro Machines (Europe)` (`v@242 r@251`); SG-1000 `Flicky (Japan)` (`r@256 v@258`).
+- **Open:** Master System `Ys - The Vanished Omens (USA)` (`a@15 r@303`), `Micro Machines (Europe)` (`v@242 r@251`); SG-1000 `Flicky (Japan)` (`r@256 v@258`).
 
 Homebrew over 10,000 frames with scripted controls (`bash
 scripts/check-homebrew.sh`; the M8r baseline is tag `homebrew`, the current
@@ -353,7 +353,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 4. **Mega Drive and 8-bit audio-only clusters (700 MD, 22 SMS, 9 GG, 1 SG):**
    - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
-   - **M14i:** SVP (`Virtua Racing`, `v@41 r@34`), Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
+   - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** skip VDP rendering on frameskipped frames (preserving overflow/collision flags). State loads already copy no ROM, and the 2026-12-05 slice halved the Mega Drive frame time; the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see that log entry for the profile).
    - **M14j / M14l:** light-gun touchscreen/crosshair/offsets; Sega CD CHD/`m3u`/BRAM/MSU-MD.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
@@ -369,6 +369,56 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-05 · Virtua Racing's SVP chip (M14i)
+
+Scope: Virtua Racing is the only cartridge with Sega's SVP chip, a Samsung
+SSP1601 DSP that draws the 3-D scene. Without it the game diverged from GPGX
+at frame 34 (RAM) and 41 (video) in `tset2`, and the race view stayed empty.
+The chip is written independently from notaz's hardware notes
+(`svpdoc.txt`); GPGX `51348f6` is the behavioural reference for when the DSP
+runs. Host: macOS on Apple silicon. No C ABI, build, export or core option
+changed.
+
+Changes:
+- `src/genesis/svp.rs` (new): the SSP1601 interpreter (registers, 6-level
+  stack, pointer registers with modulo modifiers, multiply-accumulate, calls
+  and conditional branches, accumulator shifts, negation and absolute value),
+  its 1 KiB instruction RAM and 128 KiB DRAM, and the memory controller
+  (PM0–PM4 reads and writes of DRAM with auto-increment and overwrite mode,
+  cell-arranged writes, instruction-RAM writes and ROM reads, programmed
+  through PMC). The 68000 sees the DRAM at `$300000–$31FFFF`, its cell views
+  at `$390000` and `$3A0000`, and XST and the status register at
+  `$A15000–$A15004`.
+- Timing follows GPGX: after the CPUs finish each line, the DSP runs 800
+  instructions, and a taken jump costs one more. The four polling loops at
+  DSP addresses `$400`, `$42A`, `$2789` and `$C28F` park it until the 68000
+  writes XST or a non-zero word to `$30FE06` or `$30FE08`.
+- `src/genesis/mod.rs`: the chip is present when the header has `SV` at
+  `$1C8`. The 68000 bus, VDP DMA, reset, the line schedule and save states
+  are connected to it.
+- `src/genesis/vdp.rs`: a VDP DMA from the SVP's address range skips its first
+  destination word and loses its last source word, as one from Sega CD word
+  RAM does (`skip_first_dma_word`).
+- Save states: the Mega Drive state keeps the v17 magic. A Virtua Racing state
+  ends with the SVP block (342,537 B in all), and a Virtua Racing state saved
+  before this slice is rejected. Other games' states do not change.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib svp` | 16 pass. Fourteen are DSP and bus unit tests. Two are machine tests: a command and a DRAM result passed between the 68000 and the DSP, including a state round trip and a rejected truncated state; and a DRAM DMA that reaches VRAM one word late. |
+| `target/core_diff <Blastcore> <GPGX 51348f6> "<rom>" 10000` for `Virtua Racing (U)`, `(E) [!]` and `(E) [a1]` | All three are identical to GPGX on every one of 10,000 frames of scripted play: 0 video, 0 audio and 0 RAM frames differ (gain 0.3 dB). Before: `v@41 r@34`. |
+| `bash scripts/check-exact.sh <397 ROMs> 3000` (the 2026-12-05 sample without Virtua Racing) against `dd6985c` | 397 of 397 identical on every frame: no other game changed. |
+| `tests/core_bench.c`, `Virtua Racing (U)` | 0.771 ms per frame (GPGX 0.498); state save 26 µs, load 42 µs. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 157 default and 198 all-feature tests, release build, CLI signatures, 17 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, the test-set sweep | **not run**: no build, export, option or C ABI change. `tset2` predates this slice; the next sweep includes it. |
+
+Limitations: the DSP's timing is GPGX's model, a fixed 800 instructions per
+line with idle loops recognised by address, not a measured SSP1601 timing.
+Virtua Racing needs nothing more, but another SVP program would need its own
+idle addresses. The DSP fetches its program from a copy of the first 128 KiB
+of ROM, taken at load and reset, so a ROM cheat there reaches it only after a
+reset. No result from a real console has been compared.
 
 ### 2026-12-05 · Mega Drive frame time halved with identical output (M14k)
 

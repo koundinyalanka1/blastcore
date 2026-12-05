@@ -1052,3 +1052,83 @@ fn cart_db_sram_overrides_and_sram_hack_guard() {
     assert!(!ww_o.sram_enabled);
     assert_eq!(ww_o.read16_bus(0x20_0000, [0, 0]), Some(1));
 }
+
+/// A 2 MiB cartridge with the SVP: `m68k` at `$200`, the DSP's `dsp` at
+/// word `$400`.
+fn svp_rom(m68k: &[u16], dsp: &[u16]) -> Vec<u8> {
+    let mut rom = rom_with_header(0x20_0000, b"GM 00000000-00", b"SVP TEST");
+    rom[0x1c8..0x1ca].copy_from_slice(b"SV");
+    for (i, w) in m68k.iter().enumerate() {
+        rom[0x200 + 2 * i..0x202 + 2 * i].copy_from_slice(&w.to_be_bytes());
+    }
+    for (i, w) in dsp.iter().enumerate() {
+        rom[0x800 + 2 * i..0x802 + 2 * i].copy_from_slice(&w.to_be_bytes());
+    }
+    rom
+}
+
+#[test]
+fn svp_cartridge_passes_commands_and_dram_between_68000_and_dsp() {
+    let m68k = [
+        0x33fc, 0x1234, 0x00a1, 0x5000, // move.w #$1234, $A15000: command to the DSP
+        0x3039, 0x00a1, 0x5004, // loop: move.w $A15004, d0
+        0x0800, 0x0000, // btst #0, d0: the DSP wrote XST
+        0x67f4, // beq.s loop
+        0x33f9, 0x00a1, 0x5000, 0x00ff, 0x0000, // move.w $A15000, $FF0000
+        0x33f9, 0x0030, 0x0000, 0x00ff, 0x0002, // move.w $300000, $FF0002
+        0x60fe, // bra.s *
+    ];
+    let dsp = [
+        0x0038, 0xb802, 0x4d50, 0x0400, // wait for the 68000 to write XST
+        0x003b, 0x9801, // ld A, XST; addi 1
+        0x0840, 0x0060, // ldi ST, $60: PM1 reaches memory
+        0x08e0, 0x0000, 0x08e0, 0x0018, // PMC: DRAM word 0
+        0x0090, 0x0093, // ld PM1, - (program it); ld PM1, A
+        0x0840, 0x0000, // ldi ST, 0: XST is a register again
+        0x00b3, // ld XST, A: answer the 68000
+        0x4c00, 0x0411, // bra *
+    ];
+    let rom = svp_rom(&m68k, &dsp);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert!(g.hw.svp.is_some());
+    for _ in 0..3 {
+        g.run_frame();
+    }
+    assert_eq!(ram_word(&g, 0), 0x1235, "the DSP's answer in XST");
+    assert_eq!(ram_word(&g, 2), 0x1235, "the DSP's DRAM write");
+    // States carry the SVP; one cut short of it is refused.
+    let snap = g.save_state();
+    let mut h = Genesis::new(&rom, None).unwrap();
+    assert!(h.load_state(&snap));
+    assert_eq!(h.save_state(), snap);
+    assert!(!h.load_state(&snap[..snap.len() - 8]));
+    // Other cartridges have no SVP and no DRAM at $300000.
+    assert!(Genesis::new(SMOKE, None).unwrap().hw.svp.is_none());
+}
+
+#[test]
+fn svp_dram_dma_reaches_vram_one_word_late() {
+    let rom = svp_rom(&[0x60fe], &[0x4c00, 0x0400]);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    g.cpu.halted = true;
+    let svp = g.hw.svp.as_mut().unwrap();
+    for (i, w) in [0x1111u16, 0x2222, 0x3333, 0x4444].into_iter().enumerate() {
+        svp.write16(0x30_0000 + 2 * i as u32, w);
+    }
+    let mut bus = MainBus {
+        hw: &mut g.hw,
+        z80_ctl: None,
+    };
+    // DMA on, increment 2, 4 words from $300000 to VRAM $0000.
+    for r in [
+        0x8114, 0x8f02, 0x9304, 0x9400, 0x9500, 0x9600, 0x9718, 0x4000, 0x0080,
+    ] {
+        bus.write16(0xc0_0004, r);
+    }
+    g.run_frame();
+    assert_eq!(
+        g.hw.vdp.vram[..10],
+        [0, 0, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0, 0],
+        "the first word keeps VRAM, the last source word is lost"
+    );
+}

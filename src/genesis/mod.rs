@@ -2,6 +2,7 @@
 
 pub mod cart;
 pub mod io;
+pub mod svp;
 pub mod vdp;
 
 use crate::chips::{
@@ -182,6 +183,8 @@ pub struct Hw {
     pub pico: Option<Pico>,
     /// Sega CD hardware; the BIOS replaces the cartridge at `$000000`.
     pub scd: Option<Box<Scd>>,
+    /// Virtua Racing's SVP chip.
+    pub svp: Option<Box<svp::Svp>>,
     snd: SoundClock,
 }
 
@@ -240,6 +243,14 @@ impl Hw {
                 break;
             }
         }
+    }
+
+    /// GPGX: a DMA from Sega CD word RAM, or from the SVP cartridge bus
+    /// (`$000000-$3FFFFF`), gets each word one access late, so the first
+    /// destination word keeps its contents and the last source word is lost.
+    fn dma_latency(&self) -> bool {
+        let src = self.vdp.regs[23];
+        (self.scd.is_some() && src & 0x70 == 0x10) || (self.svp.is_some() && src & 0x60 == 0)
     }
 
     /// BUSACK line: low only while the bus is granted and the Z80 is out of reset.
@@ -301,8 +312,8 @@ impl Hw {
                     self.irq_hold = Some((before, self.vdp.ipl()));
                 }
                 if dma {
-                    if self.scd.is_some() && (self.vdp.regs[23] & 0x70) == 0x10 {
-                        self.vdp.apply_scd_word_ram_dma_latency();
+                    if self.dma_latency() {
+                        self.vdp.skip_first_dma_word();
                     }
                     if let Some(end) = self.mem_dma(cycle) {
                         if cpu {
@@ -346,8 +357,8 @@ impl Hw {
             self.dma_end = self.frame_mclk + end;
             last_end = Some(end);
             if started_next {
-                if self.scd.is_some() && (self.vdp.regs[23] & 0x70) == 0x10 {
-                    self.vdp.apply_scd_word_ram_dma_latency();
+                if self.dma_latency() {
+                    self.vdp.skip_first_dma_word();
                 }
                 cur = end;
             } else {
@@ -362,6 +373,8 @@ impl Hw {
         if a < 0x40_0000 {
             if let Some(s) = &mut self.scd {
                 (s.hw.main_read8(a) as u16) << 8 | s.hw.main_read8(a + 1) as u16
+            } else if let Some(w) = self.svp.as_ref().and_then(|s| s.read16(a)) {
+                w
             } else {
                 (self.cart.read8(a) as u16) << 8 | self.cart.read8(a + 1) as u16
             }
@@ -517,6 +530,15 @@ impl M68kBus for MainBus<'_> {
                 _ => {}
             }
         }
+        if let Some(v) = hw.svp.as_mut().and_then(|s| {
+            if a & 0xff_ff00 == 0xa1_5000 {
+                s.reg_read8(a)
+            } else {
+                s.read8(a)
+            }
+        }) {
+            return v;
+        }
         match a {
             0..=0x3f_ffff => hw
                 .cart
@@ -558,6 +580,15 @@ impl M68kBus for MainBus<'_> {
                 0xa1_0000..=0xa1_ffff => return 0xffff,
                 _ => {}
             }
+        }
+        if let Some(v) = hw.svp.as_mut().and_then(|s| {
+            if a & 0xff_ff00 == 0xa1_5000 {
+                s.reg_read16(a)
+            } else {
+                s.read16(a)
+            }
+        }) {
+            return v;
         }
         match a {
             0..=0x3f_ffff if hw.scd.is_none() => {
@@ -607,6 +638,9 @@ impl M68kBus for MainBus<'_> {
         if hw.pico.is_some() && (0x80_0000..=0xa1_ffff).contains(&a) {
             return;
         }
+        if hw.svp.as_mut().is_some_and(|s| s.write8(a, v)) {
+            return;
+        }
         match a {
             0..=0x3f_ffff => hw.cart.write8(a, v),
             0xa0_0000..=0xa0_ffff if hw.busack() => {}
@@ -645,6 +679,14 @@ impl M68kBus for MainBus<'_> {
         }
         if hw.pico.is_some() && (0x80_0000..=0xa1_ffff).contains(&a) {
             return;
+        }
+        if let Some(s) = &mut hw.svp {
+            if a & 0xff_ff00 == 0xa1_5000 {
+                return s.reg_write16(a, v);
+            }
+            if s.write16(a, v) {
+                return;
+            }
         }
         match a {
             0..=0x3f_ffff if hw.cart.write16(a, v) => {}
@@ -814,6 +856,7 @@ impl Genesis {
             .get(0x190..0x19e)
             .is_some_and(|h| h.contains(&b'6'));
         io.six_button = [io.six_default; 2];
+        let svp = svp::present(&cart.rom).then(|| Box::new(svp::Svp::new(&cart.rom)));
         let hw = Hw {
             ram: vec![0; 0x10000],
             zram: vec![0; 0x2000],
@@ -847,6 +890,7 @@ impl Genesis {
                 prev: 0,
             }),
             scd: None,
+            svp,
             snd: SoundClock::new(),
         };
         let mut g = Self {
@@ -892,6 +936,7 @@ impl Genesis {
         let mut g = Self::new(bios, region)?;
         let hz = if g.hw.vdp.pal { 53_203_424 } else { 53_693_175 };
         g.hw.pico = None;
+        g.hw.svp = None;
         g.hw.io.scd = true;
         g.hw.scd = Some(Box::new(Scd::new(bios, hz)));
         g.reset();
@@ -903,6 +948,9 @@ impl Genesis {
             s.reset();
         }
         self.hw.cart.reset();
+        if let Some(s) = &mut self.hw.svp {
+            s.reset(&self.hw.cart.rom);
+        }
         self.hw.io.reset();
         let pal = self.hw.vdp.pal;
         let sprite_limit = self.hw.vdp.sprite_limit;
@@ -1161,6 +1209,10 @@ impl Genesis {
                 self.hw.z80_irq = true;
             }
             self.run_until(LINE_MCLK);
+            // Like GPGX, the SVP runs after the CPUs finish each line.
+            if let Some(s) = &mut self.hw.svp {
+                s.run(&self.hw.cart.rom);
+            }
             self.cpu_mclk -= LINE_MCLK;
             self.refresh = self.refresh.saturating_sub(LINE_MCLK);
             self.prev_start = self.prev_start.wrapping_sub(LINE_MCLK);
@@ -1262,6 +1314,9 @@ impl Genesis {
         }
         self.hp.save(&mut w);
         self.hw.snd.save(&mut w);
+        if let Some(s) = &self.hw.svp {
+            s.save(&mut w);
+        }
         w.buf
     }
 
@@ -1379,6 +1434,11 @@ impl Genesis {
         if version == 15 {
             z80.wz = r.u16();
         }
+        // Virtua Racing's states end with the SVP (none before version 17 ran it).
+        let mut svp = self.hw.svp.clone();
+        if svp.as_mut().is_some_and(|s| !s.load(&mut r)) {
+            return false;
+        }
         if r.bad || (!r.at_end() && !(allow_zero_pad && r.trailing_zero())) || page > 7 {
             return false;
         }
@@ -1418,6 +1478,9 @@ impl Genesis {
         }
         if let (Some(dst), Some(src)) = (&mut self.hw.scd, scd) {
             dst.adopt(*src);
+        }
+        if svp.is_some() {
+            self.hw.svp = svp;
         }
         true
     }

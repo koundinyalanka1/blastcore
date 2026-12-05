@@ -3,7 +3,8 @@
 A dependency-free Rust starter for emulating the Sega Genesis/Mega Drive. Genesis Plus GX is a behavioral reference; this is an independent implementation, not a port. Start with the [milestone roadmap](ROADMAP.md); [docs/SETUP.md](docs/SETUP.md) sets up macOS or Linux, and [AGENTS.md](AGENTS.md) summarizes how to continue the work.
 
 **Status: experimental playable Genesis libretro core.** `genesis::Genesis`
-combines a 68000, Z80, VDP, YM2612, PSG, pads, SRAM and SSF2 mapper. The libretro
+combines a 68000, Z80, VDP, YM2612, PSG, pads, SRAM, serial EEPROM, the SSF2
+mapper, the J-Cart and Virtua Racing's SVP chip. The libretro
 core outputs video, audio, input, SRAM and save states, and advertises
 RetroAchievements support. rcheevos maps its memory like Genesis Plus GX and
 awards an achievement offline. Compatibility with commercial games is not yet
