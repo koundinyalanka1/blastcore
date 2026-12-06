@@ -198,8 +198,8 @@ impl Cheats {
                     }
                 }
                 self.patched.clear();
-                // A disc game has no cartridge ROM to patch.
-                if g.hw.scd.is_some() {
+                // A disc game has no cartridge ROM to patch (Mode 1 has one).
+                if g.hw.scd.as_ref().is_some_and(|s| !s.mode1) {
                     return;
                 }
                 let codes: Vec<Code> = self
@@ -215,13 +215,12 @@ impl Cheats {
                     }
                 }
             }
-            Machine::Ms(m) => {
-                m.hw.rom_patches = self
-                    .active()
+            Machine::Ms(m) => m.hw.set_rom_patches(
+                self.active()
                     .filter(|c| !Self::is_ram(c, false) && c.address < 0x1_0000)
                     .map(|c| (c.address as u16, c.data as u8, c.compare))
-                    .collect();
-            }
+                    .collect(),
+            ),
         }
     }
 
@@ -229,7 +228,7 @@ impl Cheats {
     pub(crate) fn apply_ram(&self, machine: &mut Machine) {
         match machine {
             Machine::Md(g) => {
-                let cd = g.hw.scd.is_some();
+                let cd = g.hw.scd.as_ref().is_some_and(|s| !s.mode1);
                 for c in self.active().filter(|c| Self::is_ram(c, cd)) {
                     let write_byte = |g: &mut crate::genesis::Genesis, a: u32, v: u8| match a {
                         0xff_0000.. => {

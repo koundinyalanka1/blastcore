@@ -20,6 +20,10 @@ const VOLUME: [i16; 16] = [
     8191, 6507, 5168, 4105, 3261, 2590, 2057, 1634, 1298, 1031, 819, 650, 517, 410, 326, 0,
 ];
 
+/// The most ticks `Psg::next_edge` reports when no heard channel expires
+/// sooner, so callers can scale it to clock cycles without overflow.
+pub const MAX_SKIP: u32 = 1 << 16;
+
 #[derive(Clone, Debug)]
 pub struct Psg {
     tone: [u16; 3],
@@ -112,7 +116,7 @@ impl Psg {
 
     /// Advance one internal tick (input clock / 16).
     pub fn tick(&mut self) {
-        for ch in 0..3 {
+        for ch in 0..4 {
             if self.counter[ch] > 0 {
                 self.counter[ch] -= 1;
             }
@@ -123,30 +127,79 @@ impl Psg {
                 // level on hardware and in GPGX, and a channel leaving period
                 // 0 starts with the phase the tick count gives it (measured,
                 // ROADMAP 2026-12-04).
-                self.counter[ch] = self.period(ch);
+                self.counter[ch] = self.reload(ch);
                 self.out[ch] = !self.out[ch];
+                if ch == 3 && self.out[3] {
+                    self.shift_noise();
+                }
             }
         }
-        if self.counter[3] > 0 {
-            self.counter[3] -= 1;
+    }
+
+    /// The value a channel's counter reloads with when it expires.
+    fn reload(&self, ch: usize) -> u16 {
+        match (ch, self.noise & 3) {
+            (0..3, _) => self.period(ch),
+            (_, 0) => 0x10,
+            (_, 1) => 0x20,
+            (_, 2) => 0x40,
+            _ => self.period(2),
         }
-        if self.counter[3] == 0 {
-            self.counter[3] = match self.noise & 3 {
-                0 => 0x10,
-                1 => 0x20,
-                2 => 0x40,
-                _ => self.period(2),
-            };
-            self.out[3] = !self.out[3];
-            if self.out[3] {
-                let l = self.lfsr;
-                let (fb, top) = match (self.noise & 4 != 0, self.discrete) {
-                    (true, false) => ((l ^ l >> 3) & 1, 15),
-                    (true, true) => ((l >> 1 ^ l >> 2) & 1, 14),
-                    (false, false) => (l & 1, 15),
-                    (false, true) => (l & 1, 14),
-                };
-                self.lfsr = (l >> 1) | (fb << top);
+    }
+
+    /// Shift the noise register, on each rising edge of the noise toggle.
+    fn shift_noise(&mut self) {
+        let l = self.lfsr;
+        let (fb, top) = match (self.noise & 4 != 0, self.discrete) {
+            (true, false) => ((l ^ l >> 3) & 1, 15),
+            (true, true) => ((l >> 1 ^ l >> 2) & 1, 14),
+            (false, false) => (l & 1, 15),
+            (false, true) => (l & 1, 14),
+        };
+        self.lfsr = (l >> 1) | (fb << top);
+    }
+
+    /// Whether a channel is heard: at volume 15, or switched off on both
+    /// Game Gear sides, its toggles leave the output unchanged.
+    fn audible(&self, ch: usize) -> bool {
+        self.vol[ch] < 15 && self.stereo & (0x11 << ch) != 0
+    }
+
+    /// Ticks until the next one on which a heard channel's counter expires
+    /// (at least 1, at most `MAX_SKIP`). The ticks before it leave the
+    /// output unchanged. Silent channels do not count: one left at period
+    /// 0 toggles on every tick.
+    pub fn next_edge(&self) -> u32 {
+        (0..4)
+            .filter(|&ch| self.audible(ch))
+            .map(|ch| self.counter[ch].max(1) as u32)
+            .fold(MAX_SKIP, u32::min)
+    }
+
+    /// Run `n` ticks on which no heard channel's counter expires
+    /// (`n < next_edge()`). Silent channels still count, toggle and shift
+    /// the noise register, worked out in one step.
+    pub fn skip(&mut self, n: u32) {
+        debug_assert!(n < self.next_edge());
+        for ch in 0..4 {
+            let count = self.counter[ch] as u32;
+            if n < count.max(1) {
+                self.counter[ch] -= n as u16;
+                continue;
+            }
+            // It expires after `count` ticks (the next one if 0), then
+            // every `reload` ticks.
+            let first = count.max(1);
+            let reload = self.reload(ch) as u32;
+            let expiries = 1 + (n - first) / reload;
+            self.counter[ch] = (reload - (n - first) % reload) as u16;
+            // The noise register shifts each time its toggle goes high.
+            let rises = (expiries + !self.out[ch] as u32) / 2;
+            self.out[ch] ^= expiries & 1 != 0;
+            if ch == 3 {
+                for _ in 0..rises {
+                    self.shift_noise();
+                }
             }
         }
     }
@@ -319,6 +372,56 @@ mod tests {
         }
         p.write(0xe7); // white noise at tone 2's rate
         assert_eq!(p.counter[3], p.counter[2]);
+    }
+
+    #[test]
+    fn skipping_to_the_next_edge_matches_ticking() {
+        let mut seed = 0x1234_5678u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for new in [Psg::new, Psg::new_discrete] {
+            let (mut a, mut b) = (new(), new());
+            for i in 0..500 {
+                let v = random() as u8;
+                a.write(v);
+                b.write(v);
+                // Silence a channel half the time (often one left at period
+                // 0), and now and then switch Game Gear sides off.
+                let r = random();
+                if r & 1 != 0 {
+                    let silence = 0x9f | ((r >> 1 & 3) as u8) << 5;
+                    a.write(silence);
+                    b.write(silence);
+                }
+                if r & 0x18 == 0 {
+                    (a.stereo, b.stereo) = ((r >> 8) as u8, (r >> 8) as u8);
+                }
+                // The same number of ticks: `a` one at a time, `b` from edge
+                // to edge, with no output change on the ticks it skips. Some
+                // runs pass `MAX_SKIP` with every channel silent.
+                let mut n = random() % if i % 32 == 0 { 3 * MAX_SKIP } else { 3000 };
+                while n > 0 {
+                    let quiet = (b.next_edge() - 1).min(n);
+                    b.skip(quiet);
+                    for _ in 0..quiet {
+                        a.tick();
+                        assert_eq!(a.output(), b.output());
+                    }
+                    n -= quiet;
+                    if n > 0 {
+                        a.tick();
+                        b.tick();
+                        assert_eq!(a.output(), b.output());
+                        n -= 1;
+                    }
+                }
+                assert_eq!((a.counter, a.out, a.lfsr), (b.counter, b.out, b.lfsr));
+            }
+        }
     }
 
     #[test]

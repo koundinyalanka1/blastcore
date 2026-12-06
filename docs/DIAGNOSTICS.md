@@ -104,8 +104,10 @@ cartridge database names) gets the trigger from button 1 (B), aux A from
 button 2 (A) and Start from Start. Its aim sweeps the screen as a triangle
 wave, with periods of 240 frames in X and 180 in Y (`aim()`).
 
-Core options stay at the cores' defaults (no value), except GPGX's light gun
-input, which gets `lightgun`: GPGX reads a missing value as `touchscreen`.
+The harness explicitly requests the declared `lightgun` default. Set
+`GUN_INPUT=touchscreen` to drive the pointer on the Phaser, Menacer and both
+Justifier users with the same sweep. Button B supplies a single touch. Both
+cores use touchscreen input when a frontend omits the option value.
 GPGX's `check_variables` reuses one `retro_variable` for every key, so the
 frontend must set `value = NULL` for every key it does not answer. Otherwise
 the gun value leaks into other options, and The Castle hangs in `z80_run`.
@@ -339,3 +341,4 @@ records the case here so sweeps do not treat it as a regression:
 | YM2612 frame-boundary sample slip | Mega Drive FM audio-only titles (`Animaniacs (E)`, `Batman & Robin`, `Maou Renjishi`, `Lemmings (E)`, `Fatal Labyrinth`, etc.) | GPGX `core/sound/sound.c:477-520`: late-frame YM2612 accesses push `fm_cycles_start` past `frame_cycles`, and `sound_update()` discards the extra `fm_buffer[N]` sample and resets `fm_cycles_start = 0`, slipping 1 FM sample (~1,008 MCLK) every ~14 NTSC / ~28 PAL frames. Blastcore runs `SoundClock` continuously without dropping boundary samples. | `genesis::tests::sound_chips_run_to_each_access` |
 | Z80 `INI`/`IND`/`INIR`/`INDR` +4 T-state double-count | `King's Quest - Quest for the Crown (USA).sms` (`ram@240` on Button 2) | Real Z80 takes 16 T-states for `INI`/`IND` and 21/16 for repeating/final `INIR`/`INDR`. GPGX `core/z80/z80.c:281,356,1279,1342` sets `cc_ed[0xa2/0xaa/0xb2/0xba]` to `16*15` MCLK and also adds `CC(ex, 0xa2/0xaa)` (`+4*15`), charging 20/25 T-states. | `cpu::z80::tests::z80_zex` (`zexall` 67/67) |
 | 68000 odd-PC address error | Broken translations jumping to odd PCs (e.g. `Translations/Prince of Persia (U) [T+Rus].bin` at `$057E4B`) | Real 68000 traps vector 3 (Address Error) on an odd instruction fetch. GPGX `core/m68k/m68kconf.h:73` compiles Musashi with `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` and continues executing at an odd PC. | `tests::misaligned_and_unmapped_fetches_do_not_advance_pc` |
+| Level-2 EXT IRQ ack preserves pending H-INT | `Lethal Enforcers II - Gun Fighters (UJ) [!].bin` (`ram@803` when sweeping gun aim hits line 204) | On real VDP hardware, acknowledging a level-2 external (light-gun) interrupt clears only EXT and leaves a pending H-INT latched. GPGX `core/vdp_ctrl.c:1531-1569` (`vdp_68k_irq_ack(int int_level)`) ignores `int_level`, so a level-2 ack falls into its `else` branch and clears `hint_pending = 0`, dropping the next frame's line-261 H-INT. | `genesis::tests::level2_ext_ack_preserves_pending_hint` |

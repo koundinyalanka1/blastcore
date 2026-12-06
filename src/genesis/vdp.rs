@@ -152,6 +152,12 @@ pub struct Vdp {
     im2: bool,
     sprite_ovf: bool,
     sprite_col: bool,
+    /// GPGX's `linebuf[0]` sprite markers by buffer index (x + 32). Only the
+    /// visible part and plane B's fine-scroll strip are redrawn each line, so
+    /// a sprite pixel off either edge collides with any sprite drawn at that
+    /// spot before, even frames earlier (diagnostic builds only).
+    #[cfg(feature = "gpgx-parity")]
+    gpgx_lb: [bool; 0x200],
     odd: bool,
     hint_counter: i16,
     pub pal: bool,
@@ -234,6 +240,8 @@ impl Vdp {
             im2: false,
             sprite_ovf: false,
             sprite_col: false,
+            #[cfg(feature = "gpgx-parity")]
+            gpgx_lb: [false; 0x200],
             odd: false,
             hint_counter: 0xff,
             pal,
@@ -255,6 +263,14 @@ impl Vdp {
     }
     pub fn frame_active(&self) -> u16 {
         self.frame_active
+    }
+    /// Whether the current frame is interlaced (mode 1 or 2), latched at VBlank start.
+    pub fn interlaced(&self) -> bool {
+        self.interlaced
+    }
+    /// Field parity of the current interlaced frame: `false` even, `true` odd.
+    pub fn odd_field(&self) -> bool {
+        self.odd
     }
     pub fn v30(&self) -> bool {
         self.pal && self.regs[1] & 8 != 0
@@ -281,6 +297,12 @@ impl Vdp {
     fn inc(&self) -> u16 {
         self.regs[15] as u16
     }
+    /// Width the current H32/H40 mode draws Plane A and the Window to: the
+    /// frame's width unless the mode changed during the frame.
+    fn mode_width(&self) -> u32 {
+        (if self.h40() { 320 } else { 256 }).min(self.width as u32)
+    }
+
     fn sat_base(&self) -> usize {
         (self.regs[5] as usize) << 9 & if self.h40() { 0xfc00 } else { 0xfe00 }
     }
@@ -339,7 +361,9 @@ impl Vdp {
                 }
             }
             link = (self.sat[(e + 3) & mask] & 0x7f) as usize;
-            if link == 0 || link >= total {
+            // Fewer entries may be parsed, but a link can still reach the
+            // whole 64- or 80-entry table (GPGX bounds it by the width).
+            if link == 0 || link >= self.width / 4 {
                 break;
             }
         }
@@ -565,6 +589,8 @@ impl Vdp {
                     | (self.regs[21] as u32) << 1;
                 self.dma_len = len;
                 self.dma_mem = true;
+                // An earlier VRAM copy must not halve this transfer's rate.
+                self.dma_copy = false;
                 true
             }
         }
@@ -874,16 +900,19 @@ impl Vdp {
     }
 
     /// Line interrupt counter, clocked at the start of each line as in GPGX.
-    pub fn end_line(&mut self, line: u16) {
+    /// True when it raises the line interrupt.
+    pub fn end_line(&mut self, line: u16) -> bool {
         if line == self.frame_active || (!self.vblank_flag && line != self.total_lines() - 1) {
             self.hint_counter -= 1;
             if self.hint_counter < 0 {
                 self.hint_counter = self.regs[10] as i16;
                 self.hint_pending = true;
+                return true;
             }
         } else {
             self.hint_counter = self.regs[10] as i16;
         }
+        false
     }
 
     pub fn raise_vint(&mut self) {
@@ -1011,6 +1040,9 @@ impl Vdp {
         let bg = self.palette[rgb(bgc)];
         self.last_px_line = line;
         if !self.display_on() || !self.mode5() {
+            // GPGX blanks the visible part of its line buffer.
+            #[cfg(feature = "gpgx-parity")]
+            self.gpgx_lb[32..32 + w].fill(false);
             self.last_px[..MAX_W].fill(0x200);
             self.frame[row..row + MAX_W].fill(bg);
             return;
@@ -1047,26 +1079,12 @@ impl Vdp {
         }
         let frame = &mut self.frame[row..row + w];
         let tags = &mut self.last_px[..w];
+        let t = layer_tables();
         for x in 0..w {
-            let (pa, pb, ps) = (a[x], b[x], s[x]);
+            let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
             let (px, tag) = if !sh {
                 // Front to back: high-priority sprite, A, B, then low.
-                let lit = |p: u8| p & 15 != 0;
-                let top = if lit(ps) && ps & 0x40 != 0 {
-                    ps
-                } else if lit(pa) && pa & 0x40 != 0 {
-                    pa
-                } else if lit(pb) && pb & 0x40 != 0 {
-                    pb
-                } else if lit(ps) {
-                    ps
-                } else if lit(pa) {
-                    pa
-                } else if lit(pb) {
-                    pb
-                } else {
-                    0
-                };
+                let top = t.over[ps << 7 | t.over[pa << 7 | pb] as usize];
                 if top == 0 {
                     (backdrop[0], 0x40)
                 } else {
@@ -1074,7 +1092,7 @@ impl Vdp {
                     (colors[0][idx], idx as u16)
                 }
             } else {
-                let c = sh_merge(sh_bg(pb, pa), ps);
+                let c = t.sh_merge[(t.sh_bg[pb << 7 | pa] as usize) << 7 | ps];
                 let mode = [1usize, 0, 2][(c >> 6) as usize];
                 let idx = (c & 0x3f) as usize;
                 if idx == 0 {
@@ -1083,13 +1101,13 @@ impl Vdp {
                     (colors[mode][idx], (mode as u16) << 7 | idx as u16)
                 }
             };
-            if blank_left && x < 8 {
-                tags[x] = 0x200;
-                frame[x] = bg;
-            } else {
-                tags[x] = tag;
-                frame[x] = px;
-            }
+            tags[x] = tag;
+            frame[x] = px;
+        }
+        if blank_left {
+            let n = w.min(8);
+            tags[..n].fill(0x200);
+            frame[..n].fill(bg);
         }
     }
 
@@ -1162,6 +1180,7 @@ impl Vdp {
         // Window bug on Plane A: when the Window sits on the left (`start > 0`)
         // and Plane A has fine HScroll (`fine != 0`), the first `fine` pixels
         // of Plane A repeat the next 2-cell column (offset +16 pixels).
+        let mut width = self.width as u32;
         let (win_start, win_bug) = if which == 0 {
             let r18 = self.regs[18];
             let vp = (r18 & 0x1f) as u32 * 8;
@@ -1171,7 +1190,17 @@ impl Vdp {
                 screen_line < vp
             };
             let r17 = self.regs[17];
-            let hp = ((r17 & 0x1f) as u32 * 16).min(self.width as u32);
+            let hp = (r17 & 0x1f) as u32 * 16;
+            // Sharing a line with the Window, Plane A stops at the current
+            // mode's width (its last column overflowing by `fine`), or is
+            // off if the Window takes the line (GPGX `window_clip`).
+            let sw = self.mode_width();
+            width = if !in_v && (r17 & 0x80 == 0 && hp > sw || r17 & 0x80 != 0 && hp == 0) {
+                0
+            } else {
+                width.min(sw + fine)
+            };
+            let hp = hp.min(self.width as u32);
             if !in_v && r17 & 0x80 == 0 && hp > 0 && fine != 0 {
                 (hp, true)
             } else {
@@ -1182,7 +1211,6 @@ impl Vdp {
         };
         // Draw in runs that share a vertical scroll value and a horizontal
         // offset, one cell row at a time.
-        let width = self.width as u32;
         let mut x = 0;
         while x < width {
             let in_partial = if win_bug {
@@ -1242,13 +1270,15 @@ impl Vdp {
         let base = ((self.regs[3] as usize) & if h40 { 0x3c } else { 0x3e }) << 10;
         let wcells = if h40 { 64 } else { 32 };
         let rows = if im2 { 16 } else { 8 };
-        let width = self.width as u32;
+        // A full-line Window spans the frame; one sharing the line with
+        // Plane A stops at the current mode's width (GPGX `window_clip`).
+        let sw = self.mode_width();
         let (from, to) = if in_v {
-            (0, width)
+            (0, self.width as u32)
         } else if r17 & 0x80 != 0 {
-            (hp.min(width), width)
+            (hp.min(sw), sw)
         } else {
-            (0, hp.min(width))
+            (0, hp.min(sw))
         };
         let names = base + ((vline / rows) * wcells) as usize * 2;
         let mut x = from;
@@ -1271,6 +1301,8 @@ impl Vdp {
             n => n,
         };
         let (mut pixels, mut masked) = (0, false);
+        #[cfg(feature = "gpgx-parity")]
+        let mut ste = self.gpgx_line_buffer(line);
         for i in 0..self.obj_count[slot] as usize {
             let o = self.obj[slot][i];
             if o.xpos != 0 {
@@ -1311,6 +1343,12 @@ impl Vdp {
                     for px in 0..8 {
                         let x = x0 + px;
                         let c = (row >> (28 - 4 * px)) as u8 & 15;
+                        #[cfg(feature = "gpgx-parity")]
+                        if c != 0 && (x < 0 || x >= w) {
+                            let lb = ste.as_mut().unwrap_or(&mut self.gpgx_lb);
+                            let hit = std::mem::replace(&mut lb[(x + 32) as usize], true);
+                            self.sprite_col |= hit;
+                        }
                         if c == 0 || x < 0 || x >= w {
                             continue;
                         }
@@ -1329,6 +1367,29 @@ impl Vdp {
             }
         }
         self.spr_mask = false;
+    }
+
+    /// GPGX `render_bg_m5` before the sprites: the visible part of
+    /// `linebuf[0]` and, with plane B finely scrolled, a strip from 16 + the
+    /// scroll to the line end + the scroll are redrawn. In shadow/highlight
+    /// mode the sprites go to a buffer cleared to the width + 64, returned.
+    #[cfg(feature = "gpgx-parity")]
+    fn gpgx_line_buffer(&mut self, line: u16) -> Option<[bool; 0x200]> {
+        let w = self.width;
+        let hs_off = match self.regs[11] & 3 {
+            0 => 0,
+            1 => (line as usize & 7) * 4,
+            2 => (line as usize & !7) * 4,
+            _ => line as usize * 4,
+        };
+        let hs_base = ((self.regs[13] as usize) & 0x3f) << 10;
+        let shift = (self.word(hs_base + hs_off + 2) & 15) as usize;
+        self.gpgx_lb[32..32 + w].fill(false);
+        if shift != 0 {
+            self.gpgx_lb[16 + shift..32].fill(false);
+            self.gpgx_lb[32 + w..32 + w + shift].fill(false);
+        }
+        (self.regs[12] & 8 != 0).then_some([false; 0x200])
     }
 
     /// With the sprite limit off, draw what the hardware pass left out: the
@@ -1543,6 +1604,55 @@ fn put_cells(out: &mut [u8], row: u32, from: u32, pri: u8, attr: u8) {
     }
 }
 
+/// The pixel shown of two layers, `front` drawn over `back` where their
+/// priorities tie: an opaque high-priority pixel, then an opaque low one,
+/// else none (0). Pixels are d6 priority, d5-d4 palette and d3-d0 colour,
+/// 0 being transparent. Sprites over plane A over plane B is
+/// `over(s, over(a, b))`.
+fn over(front: u8, back: u8) -> u8 {
+    let lit = |p: u8| p & 15 != 0;
+    if lit(front) && front & 0x40 != 0 {
+        front
+    } else if lit(back) && back & 0x40 != 0 {
+        back
+    } else if lit(front) {
+        front
+    } else if lit(back) {
+        back
+    } else {
+        0
+    }
+}
+
+/// `over`, `sh_bg` and `sh_merge` for every pair of layer pixels, indexed
+/// by the first pixel shifted left by 7 bits, or'd with the second (GPGX
+/// merges its layers through such tables too).
+struct LayerTables {
+    over: Box<[u8; 1 << 14]>,
+    sh_bg: Box<[u8; 1 << 14]>,
+    sh_merge: Box<[u8; 1 << 15]>,
+}
+
+fn layer_tables() -> &'static LayerTables {
+    static TABLES: std::sync::OnceLock<LayerTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut t = LayerTables {
+            over: Box::new([0; 1 << 14]),
+            sh_bg: Box::new([0; 1 << 14]),
+            sh_merge: Box::new([0; 1 << 15]),
+        };
+        for i in 0..1 << 14 {
+            let (x, y) = ((i >> 7) as u8, (i & 0x7f) as u8);
+            t.over[i] = over(x, y);
+            t.sh_bg[i] = sh_bg(x, y);
+        }
+        for i in 0..1 << 15 {
+            t.sh_merge[i] = sh_merge((i >> 7) as u8, (i & 0x7f) as u8);
+        }
+        t
+    })
+}
+
 /// GPGX `make_lut_bg_ste`: the front plane pixel, with d7 set when either
 /// plane pixel has priority (the background is then not shadowed).
 fn sh_bg(bx: u8, ax: u8) -> u8 {
@@ -1581,7 +1691,42 @@ fn sh_merge(bx: u8, sx: u8) -> u8 {
 
 #[cfg(test)]
 mod sh_tests {
-    use super::{sh_bg, sh_merge};
+    use super::{layer_tables, over, sh_bg, sh_merge};
+
+    #[test]
+    fn layer_tables_match_the_priority_order() {
+        // Front to back: high-priority sprite, A, B, then the low ones.
+        let chain = |s: u8, a: u8, b: u8| {
+            let lit = |p: u8| p & 15 != 0;
+            [
+                (s, true),
+                (a, true),
+                (b, true),
+                (s, false),
+                (a, false),
+                (b, false),
+            ]
+            .into_iter()
+            .find(|&(p, high)| lit(p) && (p & 0x40 != 0) == high)
+            .map_or(0, |(p, _)| p)
+        };
+        let t = layer_tables();
+        for s in 0..0x80u8 {
+            for a in 0..0x80u8 {
+                for b in 0..0x80u8 {
+                    let i = (a as usize) << 7 | b as usize;
+                    let top = t.over[(s as usize) << 7 | t.over[i] as usize];
+                    assert_eq!(top, chain(s, a, b), "s={s:02x} a={a:02x} b={b:02x}");
+                    assert_eq!(top, over(s, over(a, b)));
+                }
+                let bg = sh_bg(s, a);
+                assert_eq!(t.sh_bg[(s as usize) << 7 | a as usize], bg);
+                for p in 0..0x80u8 {
+                    assert_eq!(t.sh_merge[(bg as usize) << 7 | p as usize], sh_merge(bg, p));
+                }
+            }
+        }
+    }
 
     #[test]
     fn shadow_highlight_follows_gpgx() {
@@ -1686,6 +1831,36 @@ mod sprite_limit_tests {
         let mut w = StateWriter::new();
         v.save(&mut w);
         (w.buf, v.frame[..MAX_W].to_vec(), v)
+    }
+
+    /// GPGX keeps sprite pixels drawn off the left edge in its line buffer's
+    /// margin, so a sprite there collides with itself on the next line unless
+    /// plane B's fine scroll redraws that strip (Madou Monogatari I).
+    #[cfg(feature = "gpgx-parity")]
+    #[test]
+    fn off_screen_sprite_pixels_collide_with_earlier_lines_in_gpgx() {
+        for (scroll, collides) in [(0, true), (4, false)] {
+            let mut v = Vdp::new(false);
+            v.regs[1] = 0x44;
+            v.regs[12] = 0x81;
+            v.regs[5] = 0x7c;
+            v.regs[13] = 0x3c;
+            v.width = 320;
+            v.frame_active = 224;
+            v.vram[32..96].fill(0x11);
+            v.vram_write(0xf003, scroll);
+            // One 8x16 sprite, 4 pixels off the left edge.
+            let base = v.sat_base();
+            for (k, w) in [0x0080u16, 0x0100, 0x0001, 124].into_iter().enumerate() {
+                v.vram_write(base + k * 2, (w >> 8) as u8);
+                v.vram_write(base + k * 2 + 1, w as u8);
+            }
+            v.parse_sprites(-1);
+            v.draw_line(0);
+            assert!(!v.sprite_col, "a lone sprite");
+            v.draw_line(1);
+            assert_eq!(v.sprite_col, collides, "plane B fine scroll {scroll}");
+        }
     }
 
     #[test]

@@ -18,6 +18,10 @@ libretro = []
 player = []
 # Opt-in instruction trace for differential debugging (see docs/DIAGNOSTICS.md).
 trace = []
+# Diagnostic builds only: reproduce GPGX's timing artifacts listed under
+# "Deliberate differences" in docs/DIAGNOSTICS.md, so that sweeps against GPGX
+# flag only real divergences. Never ship a core built with it.
+gpgx-parity = []
 
 # The FFI boundary catches Rust panics; do not build this adapter with abort.
 [profile.dev]

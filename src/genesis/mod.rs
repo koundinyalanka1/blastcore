@@ -29,11 +29,13 @@ const YM_DIV: u32 = 7 * 144;
 /// Master clocks per YM2612 internal clock.
 const YM_CLK: u32 = 7 * 6;
 const PSG_DIV: u32 = 15 * 16;
-const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x11";
-/// Earlier versions: 16 without I2C EEPROM / J-Cart state,
+const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x12";
+/// Earlier versions: 17 without the multi-game mapper's page,
+/// 16 also without I2C EEPROM / J-Cart state,
 /// 15 without band-limited PSG and full YM2612 state,
 /// 14 also without the Z80 MEMPTR, 13 also without the sound clock,
 /// 12 also without the output filter.
+const STATE_MAGIC_11: &[u8; 8] = b"SMGEN\x00\x00\x11";
 const STATE_MAGIC_10: &[u8; 8] = b"SMGEN\x00\x00\x10";
 const STATE_MAGIC_0F: &[u8; 8] = b"SMGEN\x00\x00\x0f";
 const STATE_MAGIC_0E: &[u8; 8] = b"SMGEN\x00\x00\x0e";
@@ -75,6 +77,21 @@ impl SoundClock {
             fm_delay: Delay::new(),
             ym_out: VecDeque::with_capacity(SOUND_QUEUE),
             psg_out: VecDeque::with_capacity(SOUND_QUEUE),
+        }
+    }
+
+    /// GPGX `sound_update`: the YM2612 samples rendered at or after the
+    /// first sample time from the frame end `end` on (by an access made past
+    /// the end) are dropped and rendered again in the next frame, so the
+    /// chip, timers included, runs one sample ahead each time.
+    #[cfg(feature = "gpgx-parity")]
+    fn gpgx_slip(&mut self, end: u32) {
+        if self.ym_next >= end + YM_DIV {
+            let k = (self.ym_next - end) / YM_DIV;
+            for _ in 0..k {
+                self.ym_out.pop_back();
+            }
+            self.ym_next -= k * YM_DIV;
         }
     }
 
@@ -158,6 +175,9 @@ pub struct Hw {
     /// Frame-relative master clock of the line start and the Z80's position.
     frame_mclk: u32,
     z80_cycle: u32,
+    /// The running Z80 instruction's start and PC while its access time
+    /// (`z80_cycle`) is still to be worked out (`z80_time`).
+    z80_instr: Option<(u32, u16)>,
     /// 68000-bus accesses made by the current Z80 instruction.
     z80_bus_wait: u32,
     /// Frame master clock the current 68000-memory DMA chunk ends at.
@@ -175,6 +195,9 @@ pub struct Hw {
     /// a VDP register write enables a pending interrupt (GPGX `m68k_set_irq_delay`).
     irq_hold: Option<(u8, u8)>,
     irq_delaying: bool,
+    /// A MOVE.L's VDP write enabled a pending interrupt: GPGX takes it inside
+    /// the instruction, with the E-clock phase of the instruction's start.
+    irq_mid: bool,
     /// After a delayed interrupt, GPGX keeps the level raised by the first
     /// write and ignores a change made by the delayed instruction until the
     /// next VDP interrupt event: (level seen, VDP level when it was stale).
@@ -230,18 +253,29 @@ impl Hw {
     fn psg_to(&mut self, t: u32) {
         let s = &mut self.snd;
         loop {
-            if s.psg_end <= s.psg_next && s.psg_end <= t {
+            // The next tick on which a PSG counter expires; the ticks before
+            // it just count down (`Psg::skip`) and change no output.
+            let quiet = self.psg.next_edge() - 1;
+            let edge = s.psg_next + quiet * PSG_DIV;
+            if s.psg_end <= edge && s.psg_end <= t {
                 s.psg_out.push_back(s.psg_blip.step());
                 s.psg_end += YM_DIV;
-            } else if s.psg_next < t && s.psg_next < s.psg_end {
-                let frac = YM_DIV.saturating_sub(s.psg_end - s.psg_next);
+            } else if edge < t && edge < s.psg_end {
+                let frac = YM_DIV.saturating_sub(s.psg_end - edge);
+                self.psg.skip(quiet);
                 self.psg.tick();
                 let (l, r) = self.psg.output();
                 s.psg_blip.set(psg::to_mix(l), psg::to_mix(r), frac, YM_DIV);
-                s.psg_next += PSG_DIV;
+                s.psg_next = edge + PSG_DIV;
             } else {
                 break;
             }
+        }
+        // The quiet ticks before `t`.
+        if s.psg_next < t {
+            let n = (t - s.psg_next).div_ceil(PSG_DIV);
+            self.psg.skip(n);
+            s.psg_next += n * PSG_DIV;
         }
     }
 
@@ -250,7 +284,14 @@ impl Hw {
     /// destination word keeps its contents and the last source word is lost.
     fn dma_latency(&self) -> bool {
         let src = self.vdp.regs[23];
-        (self.scd.is_some() && src & 0x70 == 0x10) || (self.svp.is_some() && src & 0x60 == 0)
+        // Word RAM is at `$200000`, or `$600000` in Mode 1.
+        let word_ram = self.scd.as_ref().map(|s| if s.mode1 { 0x30 } else { 0x10 });
+        word_ram == Some(src & 0x70) || (self.svp.is_some() && src & 0x60 == 0)
+    }
+
+    /// Whether the Mega-CD's boot ROM, not a cartridge, owns `$000000-$3FFFFF`.
+    fn cd_boot(&self) -> bool {
+        self.scd.as_ref().is_some_and(|s| !s.mode1)
     }
 
     /// BUSACK line: low only while the bus is granted and the Z80 is out of reset.
@@ -267,7 +308,11 @@ impl Hw {
         if !cpu && a & 0xe0 != 0 {
             return 0xffff;
         }
-        let cycle = if cpu { self.line_cycle } else { self.z80_cycle };
+        let cycle = if cpu {
+            self.line_cycle
+        } else {
+            self.z80_time()
+        };
         match a & 0x1c {
             0 => self.vdp.read_data(),
             4 if cpu => {
@@ -279,6 +324,11 @@ impl Hw {
             }
             4 => self.vdp.read_status(cycle, false) & 0x3ff | 0xfc00,
             8 | 0xc => self.vdp.hv_counter(cycle),
+            // Open bus, as at other unused 68000 addresses.
+            _ if cpu => {
+                let pc = self.pc & 0xff_fffe;
+                (self.peek(pc) as u16) << 8 | self.peek(pc + 1) as u16
+            }
             _ => 0xffff,
         }
     }
@@ -287,7 +337,11 @@ impl Hw {
         if !cpu && a & 0xe0 != 0 {
             return;
         }
-        let cycle = if cpu { self.line_cycle } else { self.z80_cycle };
+        let cycle = if cpu {
+            self.line_cycle
+        } else {
+            self.z80_time()
+        };
         match a & 0x1c {
             0 => {
                 // A later access in the same instruction sees the wait.
@@ -299,17 +353,26 @@ impl Hw {
             }
             4 => {
                 let before = self.vdp.ipl();
+                // GPGX sets the level the 68000 sees when a write switches
+                // the enable bit of a pending interrupt (`set_irq_line`).
                 if cpu && !self.irq_delaying && !self.vdp.pending() && v & 0xfe00 == 0x8000 {
-                    self.irq_stale = None;
+                    let (bit, pending) = if v & 0x100 == 0 {
+                        (0x10, self.vdp.hint_pending)
+                    } else {
+                        (0x20, self.vdp.vint_pending)
+                    };
+                    if pending && (self.vdp.regs[(v >> 8) as usize & 1] ^ v as u8) & bit != 0 {
+                        self.irq_stale = None;
+                    }
                 }
                 let dma = self.vdp.write_ctrl(v, cycle);
-                // MOVE.L may be mid-instruction, so GPGX raises its IRQ at once.
-                if cpu
-                    && !self.irq_delaying
-                    && self.op & 0xf000 != 0x2000
-                    && self.vdp.ipl() > before
-                {
-                    self.irq_hold = Some((before, self.vdp.ipl()));
+                if cpu && !self.irq_delaying && self.vdp.ipl() > before {
+                    if self.op & 0xf000 != 0x2000 {
+                        self.irq_hold = Some((before, self.vdp.ipl()));
+                    } else {
+                        // MOVE.L may be mid-instruction, so GPGX raises its IRQ at once.
+                        self.irq_mid = true;
+                    }
                 }
                 if dma {
                     if self.dma_latency() {
@@ -370,10 +433,13 @@ impl Hw {
 
     fn dma_read(&mut self, a: u32) -> u16 {
         let a = a & 0xff_fffe;
+        if let Some(s) = &mut self.scd
+            && let Some(m) = s.main_addr(a).filter(|&m| m < 0x40_0000)
+        {
+            return (s.hw.main_read8(m) as u16) << 8 | s.hw.main_read8(m + 1) as u16;
+        }
         if a < 0x40_0000 {
-            if let Some(s) = &mut self.scd {
-                (s.hw.main_read8(a) as u16) << 8 | s.hw.main_read8(a + 1) as u16
-            } else if let Some(w) = self.svp.as_ref().and_then(|s| s.read16(a)) {
+            if let Some(w) = self.svp.as_ref().and_then(|s| s.read16(a)) {
                 w
             } else {
                 (self.cart.read8(a) as u16) << 8 | self.cart.read8(a + 1) as u16
@@ -408,12 +474,36 @@ impl Hw {
     /// A 68000 access to the Z80 bus waits one CPU cycle.
     /// GPGX `z80_request_68k_bus_access`: a Z80 access to the 68000 bus
     /// (bank window or VDP) waits 3 Z80 cycles on average.
-    /// It first waits for a 68000-memory DMA to release the bus; `run_z80`
-    /// applies the waits after the instruction's own cycles, as GPGX does.
+    /// It first waits for a 68000-memory DMA to release the bus. Like
+    /// GPGX, the wait starts at the access time (after the instruction's
+    /// table cycles); `run_z80` adds the instruction's extra cycles (a
+    /// repeat, a taken branch) after it.
     fn z80_bus_access(&mut self) {
         let dma_end = self.dma_end.saturating_sub(self.frame_mclk);
-        self.z80_cycle = self.z80_cycle.max(dma_end) + 3 * 15;
+        let t = self.z80_time();
+        if t < dma_end && self.vdp.mem_dma_active() {
+            self.z80_dma_wait = true;
+        }
+        self.z80_cycle = t.max(dma_end) + 3 * 15;
+        self.z80_instr = None;
         self.z80_bus_wait += 1;
+    }
+
+    /// GPGX `m68k_update_irq`: an interrupt the VDP raises (enabled) adds
+    /// its level to the one the 68000 sees, which can still be stale after
+    /// a delayed interrupt. `before` is the VDP's level before the event.
+    fn irq_event(&mut self, before: u8, level: u8) {
+        let seen = match self.irq_stale {
+            Some((l, at)) if at == before => l,
+            _ => before,
+        };
+        // GPGX ORs the levels, so 2 and 4 make 6; the VDP gives the higher.
+        #[cfg(feature = "gpgx-parity")]
+        let seen = seen | level;
+        #[cfg(not(feature = "gpgx-parity"))]
+        let seen = seen.max(level);
+        let now = self.vdp.ipl();
+        self.irq_stale = (seen != now).then_some((seen, now));
     }
 
     fn z80_wait(&mut self) {
@@ -422,19 +512,33 @@ impl Hw {
     }
 
     fn peek(&self, a: u32) -> u8 {
-        match a & 0xff_ffff {
-            a @ 0..=0x3f_ffff => {
-                if let Some(s) = &self.scd {
-                    s.hw.main_peek8(a)
-                } else {
-                    self.cart.read8(a)
-                }
-            }
+        let a = a & 0xff_ffff;
+        if let Some(s) = &self.scd
+            && let Some(m) = s.main_addr(a).filter(|&m| m < 0x40_0000)
+        {
+            return s.hw.main_peek8(m);
+        }
+        match a {
+            a @ 0..=0x3f_ffff => self.cart.read8(a),
             a @ 0x40_0000..=0x7f_ffff if self.scd.is_none() => {
                 self.cart.linear_ext_read(a).unwrap_or(0)
             }
             a @ 0xe0_0000.. => self.ram[((a & 0xffff) ^ 1) as usize],
             _ => 0,
+        }
+    }
+
+    /// A database board's read with the open bus its handler falls back to:
+    /// the 68000's prefetch, even when the Z80 reads (GPGX's handlers call
+    /// `m68k_read_bus_8/16`).
+    fn board_value(&self, r: cart::BoardRead, a: u32) -> u32 {
+        match r {
+            cart::BoardRead::Data(d) => d,
+            cart::BoardRead::Bus8 => self.peek(self.pc | (a & 1)) as u32,
+            cart::BoardRead::Bus16 => {
+                let pc = self.pc & 0xff_fffe;
+                (self.peek(pc) as u32) << 8 | self.peek(pc + 1) as u32
+            }
         }
     }
 
@@ -458,15 +562,48 @@ impl Hw {
     }
 
     fn ym_time(&self, z80: bool) -> u32 {
-        self.frame_mclk + if z80 { self.z80_cycle } else { self.line_cycle }
+        self.frame_mclk
+            + if z80 {
+                self.z80_time()
+            } else {
+                self.line_cycle
+            }
+    }
+
+    /// Master clock at which the running Z80 instruction's accesses happen.
+    /// GPGX counts an instruction's cycles before running it, so they see
+    /// the time at its end. Worked out only when the Z80 makes such an
+    /// access, from the instruction's bytes, which no instruction changes
+    /// before it.
+    fn z80_time(&self) -> u32 {
+        let Some((start, pc)) = self.z80_instr else {
+            return self.z80_cycle;
+        };
+        let code = std::array::from_fn(|i| self.zram[(pc as usize + i) & 0x1fff]);
+        start + crate::cpu::z80::base_cycles(code) * 15
     }
 
     fn z80_area_write(&mut self, a: u32, v: u8, z80: bool) {
         match a & 0x7fff {
-            0..=0x3fff => self.zram[(a & 0x1fff) as usize] = v,
+            0..=0x3fff => {
+                #[cfg(feature = "trace")]
+                {
+                    let (who, t) = match (z80, self.z80_instr) {
+                        (true, Some((t, pc))) => (pc as u32 | 0x0100_0000, t),
+                        (true, None) => (0x01ff_ffff, self.z80_cycle),
+                        (false, _) => (self.pc, self.frame_mclk + self.line_cycle),
+                    };
+                    crate::trace::zwatch(who, t, a & 0x1fff, v);
+                }
+                self.zram[(a & 0x1fff) as usize] = v
+            }
             0x4000..=0x5fff => {
-                self.ym_to(self.ym_time(z80));
+                // Only a data write changes the sound, so only it brings the
+                // chip up to date (GPGX `YM2612_Write`): an address write
+                // just past the frame end must not render the next frame's
+                // first sample.
                 if a & 1 != 0 {
+                    self.ym_to(self.ym_time(z80));
                     self.ym_busy = (self.ym_time(z80).div_ceil(YM_CLK) + 32) * YM_CLK;
                 }
                 self.ym.write((a & 3) as u8, v)
@@ -510,18 +647,21 @@ impl Hw {
 struct MainBus<'a> {
     hw: &'a mut Hw,
     z80_ctl: Option<(bool, bool)>,
+    /// The Z80 through its bank window: unused addresses read $FF (GPGX
+    /// `zbank_unused_r`), not the 68000's prefetch.
+    z80: bool,
 }
 
 impl M68kBus for MainBus<'_> {
     fn read8(&mut self, addr: u32) -> u8 {
         let a = addr & 0xff_ffff;
         let hw = &mut *self.hw;
-        if let Some(s) = hw
-            .scd
-            .as_mut()
-            .filter(|_| a < 0x40_0000 || (0xa1_2000..=0xa1_20ff).contains(&a))
+        if let Some(s) = &mut hw.scd
+            && let Some(m) = s.main_addr(a)
         {
-            return s.hw.main_read8(a);
+            // GPGX's access time: the instruction's table cycles have passed.
+            let t = hw.line_cycle + crate::cpu::m68000::base_cycles(hw.op) * 7;
+            return s.main_read8_at(m, t);
         }
         if let Some(p) = hw.pico {
             match a {
@@ -539,12 +679,33 @@ impl M68kBus for MainBus<'_> {
         }) {
             return v;
         }
+        if let Some(v) = hw.cart.byte_mirror(a) {
+            return v;
+        }
+        if hw.cart.board_reads(a) {
+            let r = hw.cart.board_read(a, hw.io.buttons[0]);
+            let d = hw.board_value(r, a);
+            // GPGX's $A130xx handlers return a word; a byte read takes the
+            // half the address selects.
+            return if a >> 8 == 0xa130 && a & 1 == 0 {
+                (d >> 8) as u8
+            } else {
+                d as u8
+            };
+        }
         match a {
             0..=0x3f_ffff => hw
                 .cart
                 .read8_bus(a, hw.io.jcart_pads)
                 .unwrap_or_else(|| hw.peek(hw.pc | (a & 1))),
-            0x40_0000..=0x7f_ffff => hw.cart.linear_ext_read(a).unwrap_or(0xff),
+            0x40_0000..=0x7f_ffff if hw.scd.is_some() => hw.cart.linear_ext_read(a).unwrap_or(0xff),
+            0x40_0000..=0x7f_ffff => hw.cart.linear_ext_read(a).unwrap_or_else(|| {
+                if self.z80 {
+                    0xff
+                } else {
+                    hw.peek(hw.pc | (a & 1))
+                }
+            }),
             // Without the bus (or while Z80 is in reset), the Z80 area is open bus.
             0xa0_0000..=0xa0_ffff if hw.busack() => hw.peek(hw.pc | (a & 1)),
             0xa0_0000..=0xa0_ffff => {
@@ -563,7 +724,16 @@ impl M68kBus for MainBus<'_> {
                 if a & 1 == 0 { (w >> 8) as u8 } else { w as u8 }
             }
             0xe0_0000..=0xff_ffff => hw.ram[((a & 0xffff) ^ 1) as usize],
-            _ => 0xff,
+            // Unused and illegal addresses return the prefetched word at the
+            // 68000 PC: GPGX's open bus, and its lock-up areas with the
+            // default "System Lock-Ups" option, which forces DTACK.
+            _ => {
+                if self.z80 {
+                    0xff
+                } else {
+                    hw.peek(hw.pc | (a & 1))
+                }
+            }
         }
     }
 
@@ -590,8 +760,12 @@ impl M68kBus for MainBus<'_> {
         }) {
             return v;
         }
+        if hw.cart.board_reads(a) {
+            let r = hw.cart.board_read(a, hw.io.buttons[0]);
+            return hw.board_value(r, a) as u16;
+        }
         match a {
-            0..=0x3f_ffff if hw.scd.is_none() => {
+            0..=0x3f_ffff if !hw.cd_boot() => {
                 if let Some(w) = hw.cart.read16(a, hw.io.jcart_pads) {
                     w
                 } else {
@@ -628,18 +802,20 @@ impl M68kBus for MainBus<'_> {
     fn write8(&mut self, addr: u32, v: u8) {
         let a = addr & 0xff_ffff;
         let hw = &mut *self.hw;
-        if let Some(s) = hw
-            .scd
-            .as_mut()
-            .filter(|_| a < 0x40_0000 || (0xa1_2000..=0xa1_20ff).contains(&a))
+        if let Some(s) = &mut hw.scd
+            && let Some(m) = s.main_addr(a)
         {
-            return s.hw.main_write8(a, v);
+            let t = hw.line_cycle + crate::cpu::m68000::base_cycles(hw.op) * 7;
+            return s.main_write8_at(m, v, t);
         }
         if hw.pico.is_some() && (0x80_0000..=0xa1_ffff).contains(&a) {
             return;
         }
         if hw.svp.as_mut().is_some_and(|s| s.write8(a, v)) {
             return;
+        }
+        if hw.cart.board_writes(a) {
+            return hw.cart.board_write(a, v as u32, false);
         }
         match a {
             0..=0x3f_ffff => hw.cart.write8(a, v),
@@ -658,10 +834,15 @@ impl M68kBus for MainBus<'_> {
                 }
             }
             0xa1_30f0..=0xa1_30ff if a & 1 != 0 => hw.cart.write_reg(a, v),
+            0xa1_3000..=0xa1_305f if !hw.cd_boot() => hw.cart.write_time(a),
             0xc0_0000..=0xdf_ffff if a & 0xe7_00e0 == 0xc0_0000 => {
                 hw.vdp_write(a, v as u16 * 0x101, true, a & 1 == 0)
             }
-            0xe0_0000..=0xff_ffff => hw.ram[((a & 0xffff) ^ 1) as usize] = v,
+            0xe0_0000..=0xff_ffff => {
+                #[cfg(feature = "trace")]
+                crate::trace::watch(hw.pc, hw.frame_mclk + hw.line_cycle, a, v);
+                hw.ram[((a & 0xffff) ^ 1) as usize] = v
+            }
             _ => {}
         }
     }
@@ -669,13 +850,12 @@ impl M68kBus for MainBus<'_> {
     fn write16(&mut self, addr: u32, v: u16) {
         let a = addr & 0xff_fffe;
         let hw = &mut *self.hw;
-        if let Some(s) = hw
-            .scd
-            .as_mut()
-            .filter(|_| a < 0x40_0000 || (0xa1_2000..=0xa1_20ff).contains(&a))
+        if let Some(s) = &mut hw.scd
+            && let Some(m) = s.main_addr(a)
         {
-            s.hw.main_write8(a, (v >> 8) as u8);
-            return s.hw.main_write8(a | 1, v as u8);
+            let t = hw.line_cycle + crate::cpu::m68000::base_cycles(hw.op) * 7;
+            s.main_write8_at(m, (v >> 8) as u8, t);
+            return s.main_write8_at(m | 1, v as u8, t);
         }
         if hw.pico.is_some() && (0x80_0000..=0xa1_ffff).contains(&a) {
             return;
@@ -688,10 +868,19 @@ impl M68kBus for MainBus<'_> {
                 return;
             }
         }
+        if hw.cart.board_writes(a) {
+            return hw.cart.board_write(a, v as u32, true);
+        }
         match a {
             0..=0x3f_ffff if hw.cart.write16(a, v) => {}
             0xc0_0000..=0xdf_ffff if a & 0xe7_00e0 == 0xc0_0000 => hw.vdp_write(a, v, true, false),
             0xe0_0000..=0xff_ffff => {
+                #[cfg(feature = "trace")]
+                {
+                    let t = hw.frame_mclk + hw.line_cycle;
+                    crate::trace::watch(hw.pc, t, a, (v >> 8) as u8);
+                    crate::trace::watch(hw.pc, t, a | 1, v as u8);
+                }
                 let i = (a & 0xffff) as usize;
                 hw.ram[i] = v as u8;
                 hw.ram[i + 1] = (v >> 8) as u8;
@@ -706,6 +895,7 @@ impl M68kBus for MainBus<'_> {
                 }
             }
             0xa1_30f0..=0xa1_30ff => hw.cart.write_reg(a | 1, v as u8),
+            0xa1_3000..=0xa1_305f if !hw.cd_boot() => hw.cart.write_time(a),
             0xa0_0000..=0xa0_ffff if hw.busack() => {}
             0xa0_0000..=0xa0_ffff => {
                 hw.z80_wait();
@@ -774,7 +964,12 @@ impl Z80Bus for ZBus<'_> {
                         w as u8
                     };
                 }
-                MainBus { hw, z80_ctl: None }.read8(addr)
+                MainBus {
+                    hw,
+                    z80_ctl: None,
+                    z80: true,
+                }
+                .read8(addr)
             }
         }
     }
@@ -796,7 +991,12 @@ impl Z80Bus for ZBus<'_> {
                 hw.vdp_write(addr, v as u16 * 0x101, false, addr & 1 == 0);
                 return;
             }
-            MainBus { hw, z80_ctl: None }.write8(addr, v);
+            MainBus {
+                hw,
+                z80_ctl: None,
+                z80: true,
+            }
+            .write8(addr, v);
         }
     }
 
@@ -851,6 +1051,7 @@ impl Genesis {
             (true, false)
         });
         let mut io = Io::new(export, pal);
+        io.read_gun_profile(&cart.rom);
         io.six_default = cart
             .rom
             .get(0x190..0x19e)
@@ -874,6 +1075,7 @@ impl Genesis {
             pc: 0,
             frame_mclk: 0,
             z80_cycle: 0,
+            z80_instr: None,
             z80_bus_wait: 0,
             dma_end: 0,
             z80_dma_wait: false,
@@ -882,6 +1084,7 @@ impl Genesis {
             op: 0,
             irq_hold: None,
             irq_delaying: false,
+            irq_mid: false,
             irq_stale: None,
             pico: pico.then_some(Pico {
                 pen_x: 0x3c,
@@ -928,7 +1131,8 @@ impl Genesis {
         self.master_hz() as f64 / YM_DIV as f64
     }
 
-    /// Sega CD with a boot ROM (BIOS) of at most 128 KiB; no disc support yet.
+    /// Sega CD with a boot ROM (BIOS) of at most 128 KiB and an empty tray;
+    /// a disc goes in with `Scd::insert`.
     pub fn new_cd(bios: &[u8], region: Option<(bool, bool)>) -> Result<Self, String> {
         if !(0x200..=0x20000).contains(&bios.len()) {
             return Err("Sega CD BIOS must be 512 bytes to 128 KiB".into());
@@ -941,6 +1145,34 @@ impl Genesis {
         g.hw.scd = Some(Box::new(Scd::new(bios, hz)));
         g.reset();
         Ok(g)
+    }
+
+    /// Mode 1: attach the Mega-CD (boot ROM `bios`, at most 128 KiB, and
+    /// `disc`) to this cartridge, at `$400000-$7FFFFF`, and power on again.
+    /// MSU-MD hacks and the few cartridges made for the add-on use it.
+    pub fn attach_cd(
+        &mut self,
+        bios: &[u8],
+        disc: Option<crate::scd::cd::Disc>,
+    ) -> Result<(), String> {
+        if !(0x200..=0x20000).contains(&bios.len()) {
+            return Err("Sega CD BIOS must be 512 bytes to 128 KiB".into());
+        }
+        if self.hw.pico.is_some() || self.hw.svp.is_some() {
+            return Err("this cartridge cannot take the Mega-CD".into());
+        }
+        let hz = if self.hw.vdp.pal {
+            53_203_424
+        } else {
+            53_693_175
+        };
+        let mut s = Scd::new(bios, hz);
+        s.mode1 = true;
+        s.insert(disc);
+        self.hw.io.scd = true;
+        self.hw.scd = Some(Box::new(s));
+        self.reset();
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -973,6 +1205,7 @@ impl Genesis {
         self.hw.stall = 0;
         self.hw.irq_hold = None;
         self.hw.irq_delaying = false;
+        self.hw.irq_mid = false;
         self.hw.irq_stale = None;
         if let Some(p) = &mut self.hw.pico {
             *p = Pico {
@@ -986,6 +1219,7 @@ impl Genesis {
         let mut bus = MainBus {
             hw: &mut self.hw,
             z80_ctl: None,
+            z80: false,
         };
         self.cpu.reset(&mut bus);
         // The reset exception itself takes 40 CPU cycles.
@@ -998,7 +1232,11 @@ impl Genesis {
     }
 
     fn run_until(&mut self, target: u32) {
-        while self.cpu_mclk < target {
+        // An interrupt that an SR write lets through is taken at once, even
+        // past `target`, so before the next line raises its own interrupts
+        // (GPGX `m68ki_set_sr`).
+        let mut sr_irq = false;
+        while self.cpu_mclk < target || std::mem::take(&mut sr_irq) {
             let held = self.hw.irq_hold.take();
             self.hw.irq_delaying = held.is_some();
             let vdp = self.hw.vdp.ipl();
@@ -1013,6 +1251,11 @@ impl Genesis {
             // The bus refresh stalls the next instruction fetch by 2 cycles
             // every 128 CPU cycles (GPGX's model of Mega Drive DRAM refresh).
             let fetch = self.cpu.next_is_instruction();
+            #[cfg(feature = "trace")]
+            if fetch {
+                let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, self.cpu_mclk);
+                crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
+            }
             if fetch && held.is_none() && self.cpu_mclk >= self.refresh {
                 self.refresh = self.cpu_mclk + REFRESH_MCLK;
                 self.cpu_mclk += 2 * 7;
@@ -1042,6 +1285,7 @@ impl Genesis {
             let mut bus = MainBus {
                 hw: &mut self.hw,
                 z80_ctl: None,
+                z80: false,
             };
             let c = self.cpu.step(&mut bus).max(4);
             let var_cycles = if fetch {
@@ -1053,50 +1297,102 @@ impl Genesis {
                 self.refresh += REFRESH_MCLK;
             }
             if held.is_some() && fetch {
-                if let Some(v) = var_cycles {
-                    self.prev_start = start + v * 7;
-                }
+                let at = handler_cycles(self.cpu.opcode(), c) * 7;
+                self.prev_start = start.wrapping_add_signed(at);
             }
             if let Some((reset, on)) = bus.z80_ctl {
                 self.z80_control(reset, on, start);
+            }
+            let mid = std::mem::take(&mut self.hw.irq_mid);
+            if mid {
+                // The E-clock phase is this instruction's start.
+                self.prev_ipl = self.hw.vdp.ipl();
+            }
+            self.cpu_mclk += c * 7 + std::mem::take(&mut self.hw.stall);
+            #[cfg(feature = "gpgx-parity")]
+            if let Some((before, _)) = held
+                && fetch
+                && writes_sr(self.cpu.opcode())
+                && before > (self.cpu.sr() >> 8) as u8 & 7
+            {
+                // Musashi checks the level from before the VDP write inside
+                // an SR write it lets through: that interrupt is entered (its
+                // acknowledge clears whichever one the VDP gives first) and
+                // the delayed level preempts it at once.
+                self.cpu.ipl = before;
+                self.hw.irq_mclk =
+                    self.frame_line as i64 * LINE_MCLK as i64 + self.prev_start as i32 as i64;
+                self.hw.line_cycle = self.cpu_mclk;
+                let mut bus = MainBus {
+                    hw: &mut self.hw,
+                    z80_ctl: None,
+                    z80: false,
+                };
+                let e = self.cpu.step(&mut bus) * 7;
+                let e = e + std::mem::take(&mut self.hw.stall);
+                self.cpu_mclk += e;
+                self.prev_start = self.prev_start.wrapping_add(e);
             }
             if let Some((_, raised)) = held {
                 let now = self.hw.vdp.ipl();
                 self.hw.irq_stale = (now != raised).then_some((raised, now));
             }
-            self.cpu_mclk += c * 7 + std::mem::take(&mut self.hw.stall);
+            // GPGX takes an interrupt a VDP write raises inside that write
+            // (after the instruction it lets through), even past `target`.
+            if self.cpu_mclk >= target
+                && fetch
+                && (held.is_some() || mid || writes_sr(self.cpu.opcode()))
+            {
+                let vdp = self.hw.vdp.ipl();
+                let ipl = match self.hw.irq_stale {
+                    Some((level, at)) if at == vdp => level,
+                    _ => vdp,
+                };
+                sr_irq = ipl > (self.cpu.sr() >> 8) as u8 & 7;
+            }
         }
         self.run_z80(target);
-        if let Some(s) = &mut self.hw.scd {
+        // `gpgx-parity`: GPGX runs the Mega-CD only to the end of each line
+        // (`scd_update`), not to the VINT point.
+        let cd = !cfg!(feature = "gpgx-parity") || target == LINE_MCLK;
+        if let Some(s) = &mut self.hw.scd
+            && cd
+        {
             s.run(target);
         }
-    }
-
-    /// Master clocks into the next Z80 instruction at which its accesses
-    /// happen: GPGX counts the instruction's cycles before running it.
-    fn z80_access_offset(&self) -> u32 {
-        let z = &self.z80;
-        if z.halted || (z.irq && z.iff1) || z.pc >= 0x4000 {
-            return 0;
-        }
-        let pc = z.pc as usize;
-        let code = std::array::from_fn(|i| self.hw.zram[(pc + i) & 0x1fff]);
-        crate::cpu::z80::base_cycles(code) * 15
     }
 
     fn run_z80(&mut self, target: u32) {
         while self.z80_mclk < target {
             if self.hw.z80_running() {
                 self.z80.irq = self.hw.z80_irq;
-                self.hw.z80_cycle = self.z80_mclk + self.z80_access_offset();
+                #[cfg(feature = "trace")]
+                {
+                    let z = &self.z80;
+                    let mclk = self.frame_line * LINE_MCLK + self.z80_mclk;
+                    crate::trace::z80(self.frames, z.pc, mclk, z.a, z.irq, z.iff1);
+                }
+                // A HALT, an interrupt being taken and code outside Z80 RAM
+                // access at the instruction's start.
+                let z = &self.z80;
+                if z.halted || (z.irq && z.iff1) || z.pc >= 0x4000 {
+                    (self.hw.z80_cycle, self.hw.z80_instr) = (self.z80_mclk, None);
+                } else {
+                    self.hw.z80_instr = Some((self.z80_mclk, z.pc));
+                }
+                let instr = self.hw.z80_instr;
                 let c = self.z80.step(&mut ZBus(&mut self.hw));
-                self.z80_mclk += c * 15;
-                let dma_end = self.hw.dma_end.saturating_sub(self.hw.frame_mclk);
-                for _ in 0..std::mem::take(&mut self.hw.z80_bus_wait) {
-                    if dma_end > self.z80_mclk && self.hw.vdp.mem_dma_active() {
-                        self.hw.z80_dma_wait = true;
-                    }
-                    self.z80_mclk = self.z80_mclk.max(dma_end) + 3 * 15;
+                if std::mem::take(&mut self.hw.z80_bus_wait) > 0 {
+                    // The instruction resumes after its last 68000-bus
+                    // access with the cycles GPGX counts after the accesses.
+                    let table = instr.map_or(0, |(_, pc)| {
+                        let code =
+                            std::array::from_fn(|i| self.hw.zram[(pc as usize + i) & 0x1fff]);
+                        crate::cpu::z80::base_cycles(code)
+                    });
+                    self.z80_mclk = self.hw.z80_cycle + c.saturating_sub(table) * 15;
+                } else {
+                    self.z80_mclk += c * 15;
                 }
             } else {
                 self.z80_mclk = target;
@@ -1152,8 +1448,9 @@ impl Genesis {
             });
             // GPGX's levels, measured: 32 per YM2612 DAC step, 4,200 per PSG
             // channel at full volume (ROADMAP, 2026-12-04 audio entry). The
-            // Sega CD's PCM and CD-DA levels are not yet measured.
-            let (dl, dr) = snd.fm_delay.push((fl * 32 + cl / 2, fr * 32 + cr / 2));
+            // Sega CD's PCM and CD-DA mix 1:1 with them as 16-bit samples
+            // (GPGX `pcm_run`, `cdd_read_audio`, `blip_mix_samples`).
+            let (dl, dr) = snd.fm_delay.push((fl * 32 + cl, fr * 32 + cr));
             let (l, r) = self.hp.output(dl + pl, dr + pr);
             self.audio.push(l);
             self.audio.push(r);
@@ -1185,7 +1482,6 @@ impl Genesis {
                 self.hw.dma_end = 0;
             }
             let vint = self.hw.vdp.begin_line(line, k == 0) && !self.fresh;
-            self.hw.irq_stale = None;
             self.gun_line(line);
             self.hw.io.line();
             // Memory DMA resumes where fill/copy does and holds the 68000.
@@ -1200,12 +1496,19 @@ impl Genesis {
             }
             // Like GPGX, the line is drawn after its DMA chunk.
             self.hw.vdp.draw_active_line();
-            self.hw.vdp.end_line(line);
+            let before = self.hw.vdp.ipl();
+            if self.hw.vdp.end_line(line) && self.hw.vdp.regs[0] & 0x10 != 0 {
+                self.hw.irq_event(before, 4);
+            }
             self.hw.z80_irq = false;
             if vint {
                 // GPGX's VBlank-flag-to-VINT delay.
                 self.run_until(if self.hw.vdp.h40() { 788 } else { 770 });
                 self.hw.vdp.raise_vint();
+                // GPGX `m68k_set_irq(6)`.
+                if self.hw.vdp.regs[1] & 0x20 != 0 {
+                    self.hw.irq_stale = None;
+                }
                 self.hw.z80_irq = true;
             }
             self.run_until(LINE_MCLK);
@@ -1222,6 +1525,8 @@ impl Genesis {
             }
             self.mix_audio(self.hw.frame_mclk + LINE_MCLK);
         }
+        #[cfg(feature = "gpgx-parity")]
+        self.hw.snd.gpgx_slip(total as u32 * LINE_MCLK);
         self.hw.snd.rebase(total as u32 * LINE_MCLK);
         self.hw.ym_busy = self.hw.ym_busy.saturating_sub(total as u32 * LINE_MCLK);
         self.hw.io.end_frame(total as u32 * LINE_MCLK);
@@ -1237,18 +1542,23 @@ impl Genesis {
         }
         let (x, y) = io.gun_xy[io.gun_index()];
         let vdp = &mut self.hw.vdp;
-        if y >= 0 && y as u16 == line && line < vdp.frame_active() {
+        let (dx, dy) = match io.gun_profile {
+            Some((_, offset)) => offset,
+            None if io.gun == Gun::Menacer => (64, 0),
+            None => (0, 0),
+        };
+        if i32::from(y) + i32::from(dy) == i32::from(line) && line < vdp.frame_active() {
             if !io.gun_hl() {
                 return;
             }
-            let (x, offset) = match io.gun {
-                Gun::Menacer => (
-                    x as i32 * if self.hw.scd.is_some() { 304 } else { 289 } / 320,
-                    64,
-                ),
-                _ => (x as i32, 0),
+            let x = if io.gun == Gun::Menacer {
+                i32::from(x) * if self.hw.scd.is_some() { 304 } else { 289 } / 320
+            } else {
+                i32::from(x)
             };
-            if vdp.regs[11] & 8 != 0 {
+            let index = x / 2 + i32::from(dx);
+            let ext = (vdp.regs[11] & 8 != 0).then(|| vdp.ipl());
+            if ext.is_some() {
                 vdp.ext_pending = true;
             }
             let base = if vdp.regs[0] & 2 != 0 {
@@ -1257,13 +1567,16 @@ impl Genesis {
                 0x20000
             };
             let h = if vdp.h40() {
-                let i = (x / 2 + offset).rem_euclid(210) as u32;
+                let i = index.rem_euclid(210) as u32;
                 if i < 183 { i } else { 0xe5 + i - 183 }
             } else {
-                let i = (x / 2 + offset).rem_euclid(171) as u32;
+                let i = index.rem_euclid(171) as u32;
                 if i < 148 { i } else { 0xe9 + i - 148 }
             };
             vdp.hv_latch = base | (line as u32) << 8 | h;
+            if let Some(before) = ext {
+                self.hw.irq_event(before, 2);
+            }
         } else if vdp.hv_latch & 0x20000 != 0 {
             vdp.hv_latch = 0;
         }
@@ -1333,7 +1646,8 @@ impl Genesis {
 
     fn load_state_inner(&mut self, data: &[u8], allow_zero_pad: bool) -> bool {
         let version = match &data[..data.len().min(8)] {
-            m if m == STATE_MAGIC => 17,
+            m if m == STATE_MAGIC => 18,
+            m if m == STATE_MAGIC_11 => 17,
             m if m == STATE_MAGIC_10 => 16,
             m if m == STATE_MAGIC_0F => 15,
             m if m == STATE_MAGIC_0E => 14,
@@ -1363,7 +1677,7 @@ impl Genesis {
         r.bytes_into(&mut cart_banks);
         let cart_sram_wp = if version >= 16 { r.bool() } else { false };
         let cart_extra = if version >= 17 {
-            Some(self.hw.cart.load_extra(&mut r))
+            Some(self.hw.cart.load_extra(&mut r, version >= 18))
         } else {
             None
         };
@@ -1491,11 +1805,16 @@ mod tests;
 
 const REFRESH_MCLK: u32 = 128 * 7;
 
-/// For instructions whose variable-length part can cover a refresh slot, the
-/// CPU cycles that part ends at; a refresh due by then is skipped (GPGX).
-fn refresh_skip(op: u16, cycles: u32) -> Option<u32> {
-    let (mode, reg) = ((op >> 3) & 7, op & 7);
-    let ea = || match (mode, reg) {
+/// MOVE to SR, ANDI, ORI and EORI to SR, RTE and STOP: the instructions
+/// after which Musashi checks for an interrupt at once (`m68ki_set_sr`).
+fn writes_sr(op: u16) -> bool {
+    op & 0xffc0 == 0x46c0 || matches!(op, 0x007c | 0x027c | 0x0a7c | 0x4e72 | 0x4e73)
+}
+
+/// Time of a word operand's effective address, the only part of MULU, MULS,
+/// DIVU and DIVS in Musashi's per-opcode table.
+fn ea_word(op: u16) -> u32 {
+    match ((op >> 3) & 7, op & 7) {
         (0 | 1, _) => 0,
         (2 | 3, _) => 4,
         (4, _) => 6,
@@ -1503,7 +1822,23 @@ fn refresh_skip(op: u16, cycles: u32) -> Option<u32> {
         (6, _) | (7, 3) => 10,
         (7, 1) => 12,
         _ => 4,
+    }
+}
+
+/// MOVEM's time before its registers are transferred.
+fn movem_base(op: u16) -> u32 {
+    let extra = match ((op >> 3) & 7, op & 7) {
+        (5, _) | (7, 0 | 2) => 4,
+        (6, _) | (7, 3) => 6,
+        (7, 1) => 8,
+        _ => 0,
     };
+    (if op & 0x400 != 0 { 12 } else { 8 }) + extra
+}
+
+/// For instructions whose variable-length part can cover a refresh slot, the
+/// CPU cycles that part ends at; a refresh due by then is skipped (GPGX).
+fn refresh_skip(op: u16, cycles: u32) -> Option<u32> {
     let var = |base: u32| cycles.checked_sub(base);
     match op {
         // ASd/LSd/ROXd/ROd with a register count.
@@ -1511,20 +1846,43 @@ fn refresh_skip(op: u16, cycles: u32) -> Option<u32> {
             var(if (op >> 6) & 3 == 2 { 8 } else { 6 })
         }
         // DIVU: skipped unless the quotient overflows or the divisor is zero.
-        _ if op & 0xf1c0 == 0x80c0 => var(ea()).filter(|&v| v >= 76),
+        _ if op & 0xf1c0 == 0x80c0 => var(ea_word(op)).filter(|&v| v >= 76),
         // DIVS: skipped unless the divisor is zero (a 38-cycle trap).
-        _ if op & 0xf1c0 == 0x81c0 => var(ea()).filter(|&v| v != 38),
+        _ if op & 0xf1c0 == 0x81c0 => var(ea_word(op)).filter(|&v| v != 38),
         // MOVEM.L
-        _ if op & 0xfbc0 == 0x48c0 => {
-            let extra = match (mode, reg) {
-                (5, _) | (7, 0 | 2) => 4,
-                (6, _) | (7, 3) => 6,
-                (7, 1) => 8,
-                _ => 0,
-            };
-            var(if op & 0x400 != 0 { 12 } else { 8 } + extra)
-        }
+        _ if op & 0xfbc0 == 0x48c0 => var(movem_base(op)),
         0x4e70 if cycles >= 132 => Some(132),
         _ => None,
+    }
+}
+
+/// The CPU cycles Musashi (GPGX) charges inside an opcode's handler, before
+/// the opcode's fixed table time: the part of `cycles` that depends on the
+/// operands or the condition. A delayed interrupt (`m68k_set_irq_delay`)
+/// works out its E-clock phase at that point of the instruction it lets
+/// through. Negative for a looping DBcc and a Bcc.B not taken, which are two
+/// cycles shorter than their table time.
+fn handler_cycles(op: u16, cycles: u32) -> i32 {
+    let c = cycles as i32;
+    match op {
+        // DBcc and Scc Dn.
+        _ if op & 0xf0f8 == 0x50c8 => c - 12,
+        _ if op & 0xf0f8 == 0x50c0 => c - 4,
+        // Bcc other than BRA and BSR.
+        _ if op & 0xf000 == 0x6000 && op & 0x0e00 != 0 => c - 10,
+        // Shifts with a register count.
+        _ if op & 0xf020 == 0xe020 && (op >> 6) & 3 != 3 => {
+            c - if (op >> 6) & 3 == 2 { 8 } else { 6 }
+        }
+        // MULU, MULS, DIVU and DIVS (with the zero-divide trap).
+        _ if matches!(op & 0xf1c0, 0x80c0 | 0x81c0 | 0xc0c0 | 0xc1c0) => c - ea_word(op) as i32,
+        _ if op & 0xfb80 == 0x4880 && (op >> 3) & 7 >= 2 => c - movem_base(op) as i32,
+        // BCHG, BCLR and BSET on a data register take 2 more cycles for bits
+        // 16-31: with zeroed registers `base_cycles` runs bit 0.
+        _ if (op & 0xf138 == 0x0100 || op & 0xff38 == 0x0800) && op & 0xc0 != 0 => {
+            c - crate::cpu::m68000::base_cycles(op) as i32
+        }
+        0x4e70 => c - 4,
+        _ => 0,
     }
 }

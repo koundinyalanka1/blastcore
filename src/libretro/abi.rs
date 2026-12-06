@@ -18,6 +18,7 @@ pub const SET_INPUT_DESCRIPTORS: c_uint = 11;
 pub const SET_SUPPORT_ACHIEVEMENTS: c_uint = 0x1002a;
 pub const SET_MEMORY_MAPS: c_uint = 0x10024;
 pub const MEMDESC_SYSTEM_RAM: u64 = 1 << 2;
+pub const DEVICE_NONE: c_uint = 0;
 pub const DEVICE_JOYPAD: c_uint = 1;
 pub const DEVICE_POINTER: c_uint = 6;
 pub const DEVICE_MOUSE: c_uint = 2;

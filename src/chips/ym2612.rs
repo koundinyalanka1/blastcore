@@ -229,6 +229,11 @@ pub struct Ym2612 {
     eg_div: u8,
     dac: u8,
     dac_on: bool,
+    /// Each operator's phase increment without LFO vibrato, and its key
+    /// code, as the registers give them; worked out again at the next
+    /// sample after a register write, a reset or a state load. Not saved.
+    freq: [[(u32, u8); 4]; 6],
+    freq_stale: bool,
 }
 
 impl Default for Ym2612 {
@@ -263,12 +268,15 @@ impl Ym2612 {
             eg_div: 0,
             dac: 0x80,
             dac_on: false,
+            freq: [[(0, 0); 4]; 6],
+            freq_stale: true,
         };
         y.reset();
         y
     }
 
     pub fn reset(&mut self) {
+        self.freq_stale = true;
         self.regs = [[0; 256]; 2];
         self.addr = 0;
         self.fn_h = 0;
@@ -333,6 +341,11 @@ impl Ym2612 {
     }
 
     fn apply(&mut self, part: usize, r: u8, v: u8) {
+        // The phase increments and key codes follow the CH3 mode, DT/MUL
+        // and the F-numbers and blocks.
+        if matches!(r, 0x27 | 0x30..=0x3f | 0xa0..=0xaf) {
+            self.freq_stale = true;
+        }
         match r {
             0x22 => {
                 self.lfo_on = v & 8 != 0;
@@ -572,8 +585,7 @@ impl Ym2612 {
                 if o.ssg & 8 == 0 || o.att < 0x200 || !o.eg.active() {
                     continue;
                 }
-                let (fnum, block) = self.op_freq(c, s);
-                let kc = Self::keycode(fnum, block);
+                let kc = self.freq[c][s].1;
                 let o = &mut self.ch[c].ops[s];
                 if o.ssg & 1 != 0 {
                     // Hold mode
@@ -601,12 +613,11 @@ impl Ym2612 {
     fn update_eg(&mut self) {
         for c in 0..6 {
             for s in 0..4 {
-                let (fnum, block) = self.op_freq(c, s);
-                let kc = Self::keycode(fnum, block);
                 let o = self.ch[c].ops[s];
                 if o.eg == Eg::Off {
                     continue;
                 }
+                let kc = self.freq[c][s].1;
                 let sl = Self::sl_level(o.sl);
                 let r = match o.eg {
                     Eg::Attack => Self::rate(o.ar, kc, o.ks),
@@ -694,6 +705,17 @@ impl Ym2612 {
     /// channels' 9-bit DAC levels, including the discrete YM2612's crossover
     /// ("ladder") offsets.
     pub fn clock(&mut self) -> (i32, i32) {
+        if self.freq_stale {
+            self.freq_stale = false;
+            for c in 0..6 {
+                for slot in 0..4 {
+                    let (fnum, block) = self.op_freq(c, slot);
+                    let kc = Self::keycode(fnum, block);
+                    self.freq[c][slot] = (self.phase_inc(c, slot, 0), kc);
+                }
+            }
+        }
+
         // 1. Update SSG-EG transitions before generating the sample.
         self.update_ssg_eg();
 
@@ -828,33 +850,15 @@ impl Ym2612 {
         // Advance phase counters AFTER output calculations (LFO PM at 12-bit precision;
         // block and keycode are unmodified by LFO PM).
         for slot in 0..4 {
-            let (fnum, block) = self.op_freq(c, slot);
-            let kc = Self::keycode(fnum, block);
-            let o = self.ch[c].ops[slot];
-            let dt = DT[(o.dt & 3) as usize][kc as usize] as u32;
-            let pm_off = if ch.pms != 0 {
+            let inc = if ch.pms != 0 {
+                let fnum = self.op_freq(c, slot).0;
                 let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + (ch.pms as usize) * 32 + pm_step;
-                t.lfo_pm[idx] as i32
+                self.phase_inc(c, slot, t.lfo_pm[idx] as i32)
             } else {
-                0
+                self.freq[c][slot].0
             };
-            let mut base = if pm_off != 0 {
-                let fn12 = (((fnum as i32) << 1) + pm_off) as u32 & 0xfff;
-                (fn12 << block) >> 2
-            } else {
-                ((fnum as u32) << block) >> 1
-            };
-            base = if o.dt & 4 != 0 {
-                base.wrapping_sub(dt)
-            } else {
-                base + dt
-            } & 0x1ffff;
-            let inc = if o.mul == 0 {
-                base >> 1
-            } else {
-                base * o.mul as u32
-            };
-            self.ch[c].ops[slot].phase = (o.phase + inc) & 0xfffff;
+            let o = &mut self.ch[c].ops[slot];
+            o.phase = (o.phase + inc) & 0xfffff;
         }
 
         match ch.alg {
@@ -862,6 +866,31 @@ impl Ym2612 {
             4 => out2 + out4,
             5 | 6 => out3 + out2 + out4,
             _ => out1 + out3 + out2 + out4,
+        }
+    }
+
+    /// An operator's phase increment per sample, with the LFO vibrato
+    /// offset `pm_off` (12-bit F-number units).
+    fn phase_inc(&self, c: usize, slot: usize, pm_off: i32) -> u32 {
+        let (fnum, block) = self.op_freq(c, slot);
+        let kc = Self::keycode(fnum, block);
+        let o = &self.ch[c].ops[slot];
+        let dt = DT[(o.dt & 3) as usize][kc as usize] as u32;
+        let mut base = if pm_off != 0 {
+            let fn12 = (((fnum as i32) << 1) + pm_off) as u32 & 0xfff;
+            (fn12 << block) >> 2
+        } else {
+            ((fnum as u32) << block) >> 1
+        };
+        base = if o.dt & 4 != 0 {
+            base.wrapping_sub(dt)
+        } else {
+            base + dt
+        } & 0x1ffff;
+        if o.mul == 0 {
+            base >> 1
+        } else {
+            base * o.mul as u32
         }
     }
 
@@ -1046,6 +1075,39 @@ impl Ym2612 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_phase_increments_follow_every_register_write() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut y = Ym2612::new();
+        for _ in 0..20_000 {
+            let r = random();
+            // Mostly F-numbers, DT/MUL and the CH3 mode, on either part.
+            let reg = match r & 3 {
+                0 => 0xa0 + (r >> 2) as u8 % 16,
+                1 => 0x30 + (r >> 2) as u8 % 16,
+                2 => 0x27,
+                _ => (r >> 2) as u8,
+            };
+            let part = (r >> 10 & 2) as u8;
+            y.write(part, reg);
+            y.write(part + 1, (r >> 16) as u8);
+            y.clock();
+            for c in 0..6 {
+                for slot in 0..4 {
+                    let (fnum, block) = y.op_freq(c, slot);
+                    let fresh = (y.phase_inc(c, slot, 0), Ym2612::keycode(fnum, block));
+                    assert_eq!(y.freq[c][slot], fresh, "channel {c} slot {slot}");
+                }
+            }
+        }
+    }
 
     fn setup_sine(y: &mut Ym2612) {
         // Channel 1, algorithm 7, only OP4 audible at full level, A4 ~ 440 Hz.

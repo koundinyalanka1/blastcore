@@ -20,7 +20,7 @@ use crate::cpu::z80::{Z80, Z80Bus};
 use crate::genesis::{NTSC_MCLK, PAL_MCLK, io::button};
 use crate::state::{StateReader, StateWriter};
 pub use carts::Console;
-use carts::{Board, Region};
+use carts::{Board, Mapper, Region};
 use eeprom::Eeprom;
 use vdp::{Kind, Vdp};
 
@@ -38,22 +38,22 @@ pub(crate) fn power_on_mclk(total_lines: u16, pal: bool) -> u32 {
 /// Version 6 had no FM, version 7 no output filter, version 8 no EEPROM or
 /// Z80 MEMPTR, version 9 no band-limited PSG, version 10 single-slot VDP
 /// sprites and no Game Gear I/O registers.
-const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0b";
+const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0c";
 
 const GG_IO_RESET: [u8; 6] = [0x00, 0x7f, 0xff, 0x00, 0xff, 0x00];
+
+/// A `read_map` entry reading system RAM; without it, the cartridge ROM.
+const RAM_PAGE: u32 = 1 << 31;
+/// A `read_map` entry whose reads `Hw::peek_slow` decodes.
+const SLOW_PAGE: u32 = u32::MAX;
+/// A `rom_map` entry for a page no ROM answers: it reads $FF.
+const NO_ROM: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
     Sg1000,
     MasterSystem,
     GameGear,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mapper {
-    None,
-    Sega,
-    Codemasters,
 }
 
 /// A write to the sound chips, held until the audio has run to its time.
@@ -68,6 +68,12 @@ enum AudioWrite {
 #[derive(Clone)]
 pub struct Hw {
     pub model: Model,
+    /// `gpgx-parity`: GPGX's Z80 IRQ line held high after the instruction
+    /// that follows a line interrupt raised on the line boundary
+    /// (`system_frame_sms`), until a status read or an interrupt-enable
+    /// change recomputes it.
+    #[cfg(feature = "gpgx-parity")]
+    sticky: bool,
     /// Sega Mark III (Japanese 315-5124 console with FM-70 port decoding).
     pub mark3: bool,
     /// Game Gear running a cartridge in Master System mode.
@@ -97,15 +103,31 @@ pub struct Hw {
     board: Board,
     /// 93C46 EEPROM board; its words are the first 128 bytes of `sram`.
     eeprom: Option<Eeprom>,
+    /// The mapper's registers (GPGX `fcr[1..4]`): for the Sega mapper
+    /// $FFFD-$FFFF, for Codemasters $0000, $4000 and $8000.
     banks: [u8; 3],
-    /// ROM offset of the page each 16 KiB slot banks in, from `banks` and
-    /// `ram_ctrl` (derived; recomputed by `rebank`).
-    bank_base: [usize; 3],
+    /// Where each 1 KiB page of the address space reads from (`page_source`),
+    /// rebuilt by `remap` whenever what a read sees can change.
+    read_map: [u32; 64],
+    /// ROM offset of each 1 KiB page at $0000-$BFFF, or `NO_ROM` (derived
+    /// from the mapper registers; recomputed by `rebank`).
+    rom_map: [u32; 48],
+    /// The mapper's first register (GPGX `fcr[0]`): the Sega mapper's
+    /// $FFFC RAM control, or another mapper's mode.
     ram_ctrl: u8,
     io_ctrl: u8,
     /// Master System memory control (port $3E): bit 6 disables the
-    /// cartridge slot, bit 2 the I/O chip. $A8 is the value the BIOS leaves.
+    /// cartridge slot, bit 3 the BIOS, bit 2 the I/O chip. $A8 is the value
+    /// the BIOS leaves.
     mem_ctrl: u8,
+    /// The cartridge has disabled its own slot, so it is a boot ROM run as
+    /// content: like GPGX (`sms_cart_switch`), it answers as the BIOS from
+    /// then on, and the cartridge slot is empty.
+    bios: bool,
+    /// The last opcode byte the Z80 fetched, which a data read of an empty
+    /// slot returns (GPGX `z80_last_fetch`), and whether a fetch is under way.
+    last_fetch: u8,
+    fetching: bool,
     /// Game Gear I/O ports $00-$05 (`io_reg[0..6]`).
     gg_io: [u8; 6],
     japan: bool,
@@ -120,6 +142,9 @@ pub struct Hw {
     /// Pad state using the `genesis::io::button` bits (B = button 1, C = button 2).
     pub buttons: [u16; 2],
     pub devices: [Device; 2],
+    /// Port 1 peripheral auto-selected from the cartridge database, if any.
+    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
+    pub(crate) title_device: Option<Device>,
     /// Paddle / Sports Pad position (0-255) and Light Phaser aim in screen pixels.
     pub analog: [(u8, u8); 2],
     pub gun_xy: [(i16, i16); 2],
@@ -134,8 +159,9 @@ pub struct Hw {
     pub tablet: Option<(u8, bool)>,
     line: u16,
     line_cycle: u32,
-    /// Line cycle at which the current instruction's port accesses happen.
-    access: u32,
+    /// The running instruction's start cycle and PC, and whether its port
+    /// accesses happen at its start (a HALT, or an interrupt being taken).
+    instr: (u32, u16, bool),
     /// The current instruction's write to the PSG, the Game Gear stereo
     /// register or the YM2413 (an instruction makes at most one).
     audio_write: Option<AudioWrite>,
@@ -172,21 +198,230 @@ impl Device {
 }
 
 impl Hw {
-    /// The byte at `off` in the page slot `slot` banks in.
-    fn bank(&self, slot: usize, off: u16) -> u8 {
-        self.rom[self.bank_base[slot] + (off as usize & 0x3fff)]
+    /// Recompute `rom_map` after a change to the mapper registers.
+    fn rebank(&mut self) {
+        self.rom_map = self.rom_pages();
+        self.remap();
     }
 
-    /// Recompute `bank_base` after a change to `banks` or `ram_ctrl`.
-    fn rebank(&mut self) {
-        let pages = (self.rom.len() / 0x4000).max(1);
-        for (base, &bank) in self.bank_base.iter_mut().zip(&self.banks) {
-            let mut page = bank as usize % pages;
-            if self.mapper == Mapper::Sega && self.ram_ctrl & 3 != 0 {
-                page = (page + ((4 - (self.ram_ctrl as usize & 3)) << 3)) % pages;
+    /// The ROM offset of each 1 KiB page at $0000-$BFFF for the mapper and
+    /// its registers, as GPGX's `mapper_reset` maps them.
+    fn rom_pages(&self) -> [u32; 48] {
+        /// `count` KiB of ROM from offset `base` at page `first`.
+        fn put(m: &mut [u32; 48], first: usize, count: usize, base: usize) {
+            for (i, e) in m[first..first + count].iter_mut().enumerate() {
+                *e = (base + (i << 10)) as u32;
             }
-            *base = page * 0x4000;
         }
+        let kb = self.rom_kb;
+        let [f0, f1, f2, f3] = [self.ram_ctrl, self.banks[0], self.banks[1], self.banks[2]];
+        // The offset of page `n` of `size` KiB: GPGX counts the ROM's pages
+        // rounded up and wraps the number at that count.
+        let page = |n: u8, size: usize| ((n as usize % kb.div_ceil(size)) * size) << 10;
+        let mut m = [NO_ROM; 48];
+        match self.mapper {
+            // $0000-$7FFF repeats the ROM, $8000-$BFFF its part past 32 KiB.
+            Mapper::None => {
+                for (p, e) in m.iter_mut().enumerate() {
+                    let src = match p {
+                        ..0x20 => p % kb,
+                        _ if kb <= 0x20 => continue,
+                        _ => 0x20 + (p - 0x20) % (kb - 0x20),
+                    };
+                    *e = (src << 10) as u32;
+                }
+            }
+            Mapper::Korea8k
+            | Mapper::Msx8k
+            | Mapper::Nemesis
+            | Mapper::Multi8k
+            | Mapper::Multi4x8k
+            | Mapper::Zemina4x8k => {
+                let bank = |r: u8| page(r, 8);
+                put(&mut m, 0, 16, 0);
+                put(&mut m, 32, 8, bank(f0));
+                put(&mut m, 40, 8, bank(f1));
+                put(&mut m, 16, 8, bank(f2));
+                put(&mut m, 24, 8, bank(f3));
+                match self.mapper {
+                    Mapper::Nemesis => put(&mut m, 0, 8, bank(15)),
+                    Mapper::Multi8k => put(&mut m, 8, 8, bank(f1)),
+                    // Bit 7 clear maps page 60 at $0000-$3FFF.
+                    Mapper::Zemina4x8k => {
+                        put(&mut m, 0, 8, bank(if f0 & 0x80 != 0 { f0 } else { 0x3c }));
+                        put(&mut m, 8, 8, bank(if f1 & 0x80 != 0 { f1 } else { 0x3c }));
+                    }
+                    _ => {}
+                }
+            }
+            Mapper::Multi32k | Mapper::Hicom => {
+                let base = page(f0, 32);
+                put(&mut m, 0, 32, base);
+                put(&mut m, 32, 16, base);
+            }
+            // A 2 MiB board whose mode (`f1`) also maps its fixed pages: the
+            // MSX BIOS at 1 MiB and the last 16 or 8 KiB.
+            Mapper::Multi32k16k => {
+                // The two 16 KiB halves of the selected 32 KiB page; odd
+                // modes take the upper one.
+                let (lo, hi) = (page(f0, 32), page(f0, 32) + 0x4000);
+                let half = if f1 & 1 != 0 { hi } else { lo };
+                let (msx, last16, last8) = (0x10_0000, 0x1f_c000, 0x1f_e000);
+                // The source of each 8 KiB area of $0000-$BFFF.
+                let areas = match f1 & 0xf {
+                    0 | 1 => [half, half + 0x2000, half, half + 0x2000, last8, last8],
+                    2 | 3 => [lo, lo + 0x2000, hi, hi + 0x2000, last8, last8],
+                    4 | 5 => [msx, msx + 0x2000, half, half + 0x2000, last8, last8],
+                    6 | 7 => [
+                        msx,
+                        msx + 0x2000,
+                        last16,
+                        last16 + 0x2000,
+                        half,
+                        half + 0x2000,
+                    ],
+                    8 | 9 => [msx, msx + 0x2000, half, half + 0x2000, half + 0x2000, half],
+                    0xa => [msx, msx + 0x2000, lo, lo + 0x2000, hi, hi + 0x2000],
+                    0xb => [msx, msx + 0x2000, hi, hi + 0x2000, lo, lo + 0x2000],
+                    _ => [last8; 6],
+                };
+                for (k, base) in areas.into_iter().enumerate() {
+                    put(&mut m, k * 8, 8, base);
+                }
+            }
+            // 16 KiB pages at $0000, $4000 and $8000 from `f1`-`f3`.
+            _ => {
+                // The Sega mapper's $FFFC bits 0-1 shift the page numbers.
+                let shift = match self.mapper {
+                    Mapper::Sega if f0 & 3 != 0 => (4 - (f0 as usize & 3)) << 3,
+                    _ => 0,
+                };
+                let pages = kb.div_ceil(16);
+                let bank = |r: u8| ((r as usize % pages + shift) % pages) << 14;
+                put(&mut m, 0, 16, bank(f1));
+                put(&mut m, 16, 16, bank(f2));
+                put(&mut m, 32, 16, bank(f3));
+                match self.mapper {
+                    // The first 1 KiB stays.
+                    Mapper::Sega | Mapper::SegaX => m[0] = 0,
+                    // $8000-$BFFF repeats $4000-$7FFF with its halves
+                    // swapped, in one mode; in the others nothing is there.
+                    Mapper::Multi2x16kV1 | Mapper::Multi2x16kV2 => {
+                        let on = if self.mapper == Mapper::Multi2x16kV1 {
+                            1
+                        } else {
+                            3
+                        };
+                        if f0 == on {
+                            put(&mut m, 32, 8, bank(f2) + 0x2000);
+                            put(&mut m, 40, 8, bank(f2));
+                        } else {
+                            m[32..].fill(NO_ROM);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        m
+    }
+
+    /// Whether $FFFC maps cartridge RAM: the Sega mapper and the boards that
+    /// copy it, but not an EEPROM board, whose $FFFC drives the EEPROM.
+    fn ram_regs(&self) -> bool {
+        matches!(
+            self.mapper,
+            Mapper::Sega | Mapper::SegaX | Mapper::Korea16kV2
+        ) && self.eeprom.is_none()
+            && !self.sram.is_empty()
+    }
+
+    /// Janggun-ui Adeul's protected pages, where data reads (not opcode or
+    /// operand fetches) return the ROM's bits reversed (GPGX
+    /// `read_mapper_korea_8k`): $4000-$7FFF with bit 7 of the $4000 page,
+    /// $8000-$BFFF with bit 7 of the $8000 page.
+    fn reversed(&self, addr: u16) -> bool {
+        self.mapper == Mapper::Korea8k
+            && match addr >> 14 {
+                1 => self.banks[1] & 0x80 != 0,
+                2 => self.ram_ctrl & 0x80 != 0,
+                _ => false,
+            }
+    }
+
+    /// The registers a mapper starts with (GPGX `sms_cart_reset`), as
+    /// `[ram_ctrl, banks..]`.
+    fn reset_regs(&self) -> [u8; 4] {
+        match self.mapper {
+            Mapper::Sega | Mapper::SegaX if self.eeprom.is_none() => [0, 0, 1, 2],
+            Mapper::None => [0, 0, 1, 2],
+            Mapper::Zemina16k32k => [0, 0, 1, 1],
+            Mapper::Zemina4x8k => [3, 2, 1, 0],
+            Mapper::Korea8k
+            | Mapper::Msx8k
+            | Mapper::Nemesis
+            | Mapper::Msx16k
+            | Mapper::Multi4x8k
+            | Mapper::Multi8k => [0; 4],
+            _ => [0, 0, 1, 0],
+        }
+    }
+
+    /// Rebuild `read_map`: after a mapper or memory-control write, a reset,
+    /// a state load or a change to the ROM patches.
+    fn remap(&mut self) {
+        for p in 0..64 {
+            self.read_map[p] = self.page_source(p);
+        }
+    }
+
+    /// Where every read in the 1 KiB page `p` comes from: an offset into
+    /// `rom`, or with `RAM_PAGE` into `ram`, the same for all 1,024
+    /// addresses; or `SLOW_PAGE` where `peek_slow` must decode each read.
+    fn page_source(&self, p: usize) -> u32 {
+        let addr = (p << 10) as u16;
+        let decoded = self.board_ram(addr).is_some()
+            || (p == 0x20 && self.eeprom.is_some_and(|e| e.enabled))
+            || (matches!(p, 0x20 | 0x28) && self.tablet.is_some())
+            || self.reversed(addr);
+        if decoded {
+            return SLOW_PAGE;
+        }
+        if addr >= 0xc000 {
+            if self.ram_regs() && self.ram_ctrl & 0x10 != 0 {
+                return SLOW_PAGE;
+            }
+            return RAM_PAGE | ((p << 10) & self.ram_mask) as u32;
+        }
+        let cart_ram = (addr >= 0x8000 && self.ram_regs() && self.ram_ctrl & 8 != 0)
+            || (addr >= 0xa000 && self.mapper == Mapper::Codemasters && self.banks[1] & 0x80 != 0);
+        if self.slot_empty() || !self.rom_patches.is_empty() || cart_ram {
+            return SLOW_PAGE;
+        }
+        // Pages past the ROM's end (and `NO_ROM`) read $FF there.
+        match self.rom_map[p] {
+            o if (o as usize).saturating_add(0x400) <= self.rom.len() => o,
+            _ => SLOW_PAGE,
+        }
+    }
+
+    /// The ROM byte `rom_map` puts at `addr` (below $C000), or $FF.
+    fn rom_at(&self, addr: u16) -> u8 {
+        match self.rom_map[addr as usize >> 10] {
+            NO_ROM => 0xff,
+            o => self
+                .rom
+                .get(o as usize | (addr as usize & 0x3ff))
+                .copied()
+                .unwrap_or(0xff),
+        }
+    }
+
+    /// Replace the ROM patches (cheats), which reads must then decode.
+    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
+    pub(crate) fn set_rom_patches(&mut self, patches: Vec<(u16, u8, Option<u8>)>) {
+        self.rom_patches = patches;
+        self.remap();
     }
 
     /// Index in `ram` of an SG-1000 cartridge RAM address (GPGX `sms_cart.c`).
@@ -199,19 +434,6 @@ impl Hw {
             (Board::Ram2K, 0x8000..0xc000) => Some(0x2000 + (a & 0x7ff)),
             _ => None,
         }
-    }
-
-    /// ROM without a mapper, mirrored in 1 KiB pages as GPGX maps it:
-    /// $0000-$7FFF repeats the ROM, $8000-$BFFF its part past 32 KiB.
-    fn plain_rom(&self, addr: u16) -> u8 {
-        let (page, off) = (addr as usize >> 10, addr as usize & 0x3ff);
-        let n = self.rom_kb;
-        let page = match page {
-            ..0x20 => page % n,
-            _ if n <= 0x20 => return 0xff,
-            _ => 0x20 + (page - 0x20) % (n - 0x20),
-        };
-        self.rom[page << 10 | off]
     }
 
     pub fn set_device(&mut self, p: usize, d: Device) {
@@ -233,7 +455,21 @@ impl Hw {
     }
 
     fn h_counter(&self) -> u8 {
-        self.h_counter_at(self.access)
+        self.h_counter_at(self.access())
+    }
+
+    /// Line cycle at which the running instruction's port accesses happen.
+    /// GPGX counts an instruction's cycles before running it, so they see
+    /// the time at its end (its untaken path). Worked out only when a port
+    /// is accessed, from the instruction's bytes, which no instruction
+    /// changes before its port access.
+    fn access(&self) -> u32 {
+        let (start, pc, at_start) = self.instr;
+        if at_start {
+            return start;
+        }
+        let code = std::array::from_fn(|i| self.peek_mem(pc.wrapping_add(i as u16)).0);
+        start + crate::cpu::z80::base_cycles(code)
     }
 
     fn effective_line(&self) -> u16 {
@@ -365,7 +601,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 impl Hw {
     /// GPGX `terebi_oekaki.c`: $8000 = busy/pen-up/0, $A000 = selected axis.
-    fn tablet_read(&mut self, addr: u16) -> u8 {
+    fn tablet_data(&self, addr: u16) -> u8 {
         let Some((axis, busy)) = self.tablet else {
             return 0xff;
         };
@@ -374,7 +610,6 @@ impl Hw {
         if self.buttons[0] & button::B == 0 {
             data |= 0x100;
         }
-        self.tablet = Some((axis, false));
         if addr == 0x8000 {
             (data >> 8) as u8
         } else {
@@ -406,6 +641,18 @@ impl Z80Bus for Hw {
         self.bus
     }
 
+    fn read_op(&mut self, addr: u16) -> u8 {
+        self.last_fetch = self.read_arg(addr);
+        self.last_fetch
+    }
+
+    fn read_arg(&mut self, addr: u16) -> u8 {
+        self.fetching = true;
+        let v = self.read(addr);
+        self.fetching = false;
+        v
+    }
+
     fn input(&mut self, port: u16) -> u8 {
         self.read_port(port as u8)
     }
@@ -420,39 +667,88 @@ impl Z80Bus for Hw {
 }
 
 impl Hw {
+    /// Whether no ROM answers below $C000: the cartridge slot is disabled,
+    /// or, once the cartridge has become the BIOS, the BIOS is disabled or
+    /// the (now empty) cartridge slot is enabled.
+    fn slot_empty(&self) -> bool {
+        if self.bios {
+            self.mem_ctrl & 0x48 != 0x40
+        } else {
+            self.mem_ctrl & 0x40 != 0
+        }
+    }
+
     fn read_mem(&mut self, addr: u16) -> u8 {
+        let (v, tablet) = self.peek_mem(addr);
+        if tablet {
+            // Reading the tablet's data clears its busy flag.
+            self.tablet = self.tablet.map(|(axis, _)| (axis, false));
+        }
+        v
+    }
+
+    /// What a read of `addr` returns, without the read's side effects, and
+    /// whether it reads the Terebi Oekaki tablet.
+    fn peek_mem(&self, addr: u16) -> (u8, bool) {
+        let page = self.read_map[addr as usize >> 10];
+        if page == SLOW_PAGE {
+            return self.peek_slow(addr);
+        }
+        let i = (page & !RAM_PAGE) as usize | (addr as usize & 0x3ff);
+        (
+            if page & RAM_PAGE != 0 {
+                self.ram[i]
+            } else {
+                self.rom[i]
+            },
+            false,
+        )
+    }
+
+    /// `peek_mem` decoding the address in full. Opcode and operand fetches
+    /// (`fetching`) read the memory map and skip a board's read handlers,
+    /// as GPGX's `cpu_readop`.
+    fn peek_slow(&self, addr: u16) -> (u8, bool) {
         if let Some(i) = self.board_ram(addr) {
-            return self.ram[i];
+            return (self.ram[i], false);
         }
-        if addr == 0x8000 && self.eeprom.is_some_and(|e| e.enabled) {
-            return self.eeprom.map_or(0xff, |e| e.read());
+        if !self.fetching {
+            if addr == 0x8000 && self.eeprom.is_some_and(|e| e.enabled) {
+                return (self.eeprom.map_or(0xff, |e| e.read()), false);
+            }
+            if matches!(addr, 0x8000 | 0xa000) && self.tablet.is_some() {
+                return (self.tablet_data(addr), true);
+            }
         }
-        let rom = match (self.mapper, addr) {
-            (_, 0x8000 | 0xa000) if self.tablet.is_some() => return self.tablet_read(addr),
-            (Mapper::Sega, 0xc000..) if self.ram_ctrl & 0x10 != 0 && self.eeprom.is_none() => {
-                return self.sram[addr as usize & 0x3fff];
+        if addr >= 0xc000 {
+            if self.ram_regs() && self.ram_ctrl & 0x10 != 0 {
+                return (self.sram[addr as usize & 0x3fff], false);
             }
-            (_, 0xc000..) => return self.ram[addr as usize & self.ram_mask],
-            _ if self.mem_ctrl & 0x40 != 0 => return 0xff,
-            (Mapper::None, _) => self.plain_rom(addr),
-            (Mapper::Sega, ..0x400) => self.rom[addr as usize],
-            (Mapper::Sega, 0x8000..) if self.ram_ctrl & 8 != 0 => {
-                return self.sram
-                    [((self.ram_ctrl as usize >> 2) & 1) * 0x4000 + (addr as usize & 0x3fff)];
-            }
-            (Mapper::Codemasters, 0xa000..0xc000) if self.banks[1] & 0x80 != 0 => {
-                return self.sram[addr as usize & 0x3fff];
-            }
-            _ => self.bank(addr as usize >> 14, addr),
-        };
-        if self.rom_patches.is_empty() {
-            return rom;
+            return (self.ram[addr as usize & self.ram_mask], false);
         }
-        self.rom_patches
+        // Opcodes and operands fetched there are $FF; data reads find the
+        // last opcode.
+        if self.slot_empty() {
+            return (if self.fetching { 0xff } else { self.last_fetch }, false);
+        }
+        if addr >= 0x8000 && self.ram_regs() && self.ram_ctrl & 8 != 0 {
+            let bank = ((self.ram_ctrl as usize >> 2) & 1) * 0x4000;
+            return (self.sram[bank + (addr as usize & 0x3fff)], false);
+        }
+        if addr >= 0xa000 && self.mapper == Mapper::Codemasters && self.banks[1] & 0x80 != 0 {
+            return (self.sram[addr as usize & 0x3fff], false);
+        }
+        let rom = self.rom_at(addr);
+        let v = self
+            .rom_patches
             .iter()
             .rev()
             .find(|&&(a, _, compare)| a == addr && compare.is_none_or(|c| c == rom))
-            .map_or(rom, |&(_, data, _)| data)
+            .map_or(rom, |&(_, data, _)| data);
+        if self.reversed(addr) && !self.fetching {
+            return (v.reverse_bits(), false);
+        }
+        (v, false)
     }
 
     fn write_mem(&mut self, addr: u16, v: u8) {
@@ -464,38 +760,131 @@ impl Hw {
             e.write(v, &mut self.sram);
             return;
         }
-        match (self.mapper, addr) {
-            (_, 0x6000) if self.tablet.is_some() => self.tablet = Some(((v & 1) ^ 1, true)),
-            (_, 0xc000..) => {
-                if self.mapper == Mapper::Sega && self.ram_ctrl & 0x10 != 0 && self.eeprom.is_none()
-                {
-                    self.sram[addr as usize & 0x3fff] = v;
-                } else {
-                    self.ram[addr as usize & self.ram_mask] = v;
-                }
-                if self.mapper == Mapper::Sega && addr >= 0xfffc {
-                    match (addr, &mut self.eeprom) {
-                        // EEPROM boards have no cartridge RAM.
-                        (0xfffc, Some(e)) => e.control(v),
-                        (0xfffc, None) => self.ram_ctrl = v,
-                        _ => self.banks[(addr - 0xfffd) as usize] = v,
-                    }
-                    self.rebank();
-                }
+        if addr == 0x6000 && self.tablet.is_some() {
+            self.tablet = Some(((v & 1) ^ 1, true));
+            return;
+        }
+        // A mapper register below $C000 takes the write; one in RAM also
+        // lets RAM keep it, with the new mapping (GPGX `write_mapper_*`).
+        let mut v = v;
+        if !self.slot_empty()
+            && let Some(ram) = self.mapper_write(addr, v)
+        {
+            self.rebank();
+            if addr < 0xc000 {
+                return;
             }
-            (Mapper::Sega, 0x8000..) if self.ram_ctrl & 8 != 0 => {
-                self.sram[((self.ram_ctrl as usize >> 2) & 1) * 0x4000 + (addr as usize & 0x3fff)] =
-                    v
+            v = ram;
+        }
+        let a = addr as usize;
+        match addr {
+            0xc000.. if self.ram_regs() && self.ram_ctrl & 0x10 != 0 => self.sram[a & 0x3fff] = v,
+            0xc000.. => self.ram[a & self.ram_mask] = v,
+            0x8000.. if self.ram_regs() && self.ram_ctrl & 8 != 0 => {
+                self.sram[((self.ram_ctrl as usize >> 2) & 1) * 0x4000 + (a & 0x3fff)] = v;
             }
-            (Mapper::Codemasters, 0xa000..0xc000) if self.banks[1] & 0x80 != 0 => {
-                self.sram[addr as usize & 0x3fff] = v;
-            }
-            (Mapper::Codemasters, 0x0000 | 0x4000 | 0x8000) => {
-                self.banks[addr as usize >> 14] = v;
-                self.rebank();
+            0xa000.. if self.mapper == Mapper::Codemasters && self.banks[1] & 0x80 != 0 => {
+                self.sram[a & 0x3fff] = v;
             }
             _ => {}
         }
+    }
+
+    /// Decode a write to the mapper's registers (`ram_ctrl` and `banks`,
+    /// GPGX's `fcr`). For a register, the value RAM at `addr` then holds:
+    /// the one written, or under `gpgx-parity` the one GPGX stores for the
+    /// two boards that change it.
+    fn mapper_write(&mut self, addr: u16, v: u8) -> Option<u8> {
+        let mut f = [self.ram_ctrl, self.banks[0], self.banks[1], self.banks[2]];
+        let mut ram = v;
+        match (self.mapper, addr) {
+            (Mapper::Sega, 0xfffc) if self.eeprom.is_some() => {
+                // An EEPROM board's $FFFC drives the EEPROM.
+                self.eeprom.as_mut()?.control(v);
+                return Some(v);
+            }
+            (Mapper::Sega | Mapper::SegaX | Mapper::Korea16kV2, 0xfffc..) => {
+                f[addr as usize & 3] = v;
+            }
+            (Mapper::Codemasters, 0x0000 | 0x4000 | 0x8000) => f[1 + (addr as usize >> 14)] = v,
+            (Mapper::Korea16kV1, 0xa000) => f[3] = v,
+            (Mapper::Korea16kV2, 0x4000) => f[2] = v,
+            (Mapper::Korea16kV2, 0x8000) | (Mapper::Msx16k, 0x8000..0xc000) => f[3] = v,
+            (Mapper::Multi16k, 0x3ffe) => f[1] = v,
+            (Mapper::Multi16k, 0x7fff) => f[2] = v,
+            (Mapper::Multi16k, 0xbfff) => f[3] = (f[1] & 0x30).wrapping_add(v),
+            // Two 16 KiB pages, or one at $4000 with page 0 at $0000.
+            (Mapper::Multi2x16kV1, 0xfffe) => {
+                f[0] = v >> 5 & 3;
+                let d = v & if f[0] & 2 != 0 { 0x1e } else { 0x1f };
+                (f[1], f[2]) = if f[0] & 2 != 0 { (d, d + 1) } else { (0, d) };
+                if cfg!(feature = "gpgx-parity") {
+                    ram = d;
+                }
+            }
+            (Mapper::Multi2x16kV2, 0xbffc) => {
+                f[0] = v >> 6;
+                (f[1], f[2]) = match f[0] {
+                    0 => (v & 0x3e, (v & 0x3e) + 1),
+                    1 => (v & 0x3f, v & 0x3f),
+                    _ => (0x20, v & 0x3f),
+                };
+            }
+            // A 32 KiB base (`f[0]`), then 16 KiB pages within it.
+            (Mapper::Multi16k32kV1, _) if addr & 0xbfef == 0xbfe5 => {
+                f[0] = v << 1;
+                (f[1], f[2], f[3]) = (f[0], f[0].wrapping_add(1), f[0].wrapping_add(1));
+            }
+            (Mapper::Multi16k32kV1, _) if addr & 0xbfee == 0xbfee => {
+                let d = v & if f[0] >= 0x20 { 0x1f } else { 0x0f };
+                f[2 + (addr as usize & 1)] = f[0].wrapping_add(d);
+            }
+            (Mapper::Multi16k32kV2, 0xfff0) => {
+                f[0] = v << 1;
+                (f[1], f[2], f[3]) = (f[0], f[0].wrapping_add(1), f[0]);
+            }
+            (Mapper::Multi16k32kV2, 0xfffe | 0xffff) => {
+                f[2 + (addr as usize & 1)] = f[0].wrapping_add(v & 0xf);
+            }
+            (Mapper::Zemina16k32k, 0x0000) => {
+                let d = ((v ^ 0xf0) & 0xf0) >> 3;
+                (f[2], f[3]) = if d == 0 { (1, 1) } else { (d, d + 1) };
+            }
+            (Mapper::Hwasung, 0x2000) => (f[2], f[3]) = if v & 1 != 0 { (3, 4) } else { (1, 2) },
+            (Mapper::Korea8k, 0x4000) => f[2] = v,
+            (Mapper::Korea8k, 0x6000) => f[3] = v,
+            (Mapper::Korea8k, 0x8000) => f[0] = v,
+            (Mapper::Korea8k, 0xa000) => f[1] = v,
+            (Mapper::Korea8k, 0xfffe) => (f[2], f[3]) = (v << 1, v << 1 | 1),
+            (Mapper::Korea8k, 0xffff) => (f[0], f[1]) = (v << 1, v << 1 | 1),
+            (Mapper::Msx8k | Mapper::Nemesis, 0..4) => f[addr as usize] = v,
+            // $0000-$03FF: bits 8-9 pick $8000, $4000, $A000 or $6000.
+            (Mapper::Multi8k, ..0x400) => f[[0, 2, 1, 3][addr as usize >> 8]] = v,
+            (Mapper::Multi4x8k, 0x2000) => f = [v ^ 0x1d, v ^ 0x1c, v ^ 0x1f, v ^ 0x1e],
+            (Mapper::Zemina4x8k, 0x8000) => {
+                let d = if f[3] == 0xff { v ^ 0x22 } else { v };
+                f = [d ^ 3, d ^ 2, d ^ 1, d];
+            }
+            (Mapper::Multi32k, 0x2000) | (Mapper::Hicom, 0xffff) => f[0] = v,
+            // `f[1]` holds the mode, `f[0]` the 32 KiB page.
+            (Mapper::Multi32k16k, 0xfff3) => {
+                f[1] = f[1] & 0x0e | v & 1;
+                f[0] = f[0] & 0x20 | (v & 0x3e) >> 1;
+                if cfg!(feature = "gpgx-parity") {
+                    ram = f[0];
+                }
+            }
+            (Mapper::Multi32k16k, 0xfffc) => {
+                f[1] = (v & 0xe0) >> 4 | f[1] & 1;
+                f[0] = (v & 0x10) << 1 | f[0] & 0x1f;
+                if cfg!(feature = "gpgx-parity") {
+                    ram = f[0];
+                }
+            }
+            _ => return None,
+        }
+        [self.ram_ctrl, self.banks[0], self.banks[1], self.banks[2]] = f;
+        Some(ram)
     }
 
     /// A 3-D glasses game showing the left lens frame ($FFFB bit 0), which
@@ -537,33 +926,54 @@ impl Hw {
     }
 
     fn vdp_status_read(&mut self) -> u8 {
-        if self.access >= LINE_CYCLES {
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.sticky = false;
+        }
+        let access = self.access();
+        if access >= LINE_CYCLES {
             self.late_status();
         }
         let line = self.effective_line();
-        let hc = self.h_counter_at(self.access + 1);
+        let hc = self.h_counter_at(access + 1);
         self.vdp.read_status_at(line, hc)
     }
 
     fn vdp_data_write(&mut self, v: u8) {
-        if self.vdp.kind != Kind::Tms && self.vdp.code() < 3 && self.access >= LINE_CYCLES {
+        if self.vdp.kind != Kind::Tms && self.vdp.code() < 3 && self.access() >= LINE_CYCLES {
             self.late_render();
         }
         self.vdp.write_data(v);
     }
 
     fn vdp_ctrl_write(&mut self, v: u8) {
+        let access = self.access();
         if self.vdp.kind != Kind::Tms
             && self.vdp.peek_ctrl_reg(v) == Some(8)
-            && self.access + 1 >= LINE_CYCLES
+            && access + 1 >= LINE_CYCLES
         {
             self.late_render();
         }
         let written = self.vdp.write_ctrl(v);
+        // GPGX `vdp_reg_w` recomputes the IRQ line when a pending
+        // interrupt's enable bit changes.
+        #[cfg(feature = "gpgx-parity")]
+        if let Some((r, old, d)) = written {
+            let (line, frame) = self.vdp.pending();
+            if (r == 0 && (old ^ d) & 0x10 != 0 && line)
+                || (r == 1 && (old ^ d) & 0x20 != 0 && frame)
+            {
+                self.sticky = false;
+            }
+        }
+        // GPGX redraws these lines even on a left-lens frame it otherwise
+        // skips (only its late renders check the glasses), which puts a line
+        // of the left picture into the right one; Blastcore leaves the
+        // skipped frame whole.
         if let Some((r, old, d)) = written
             && self.line < self.vdp.height()
-            && self.access * 15 <= 860
-            && !self.left_lens()
+            && access * 15 <= 860
+            && (cfg!(feature = "gpgx-parity") || !self.left_lens())
         {
             match r {
                 1 if (old ^ d) & 0x40 != 0 => self.vdp.render_line(self.line as usize),
@@ -576,7 +986,7 @@ impl Hw {
     }
 
     fn v_counter_read(&self) -> u8 {
-        if self.access >= LINE_CYCLES {
+        if self.access() >= LINE_CYCLES {
             let next = (self.line + 1) % self.vdp.total_lines();
             self.vdp.v_counter(next)
         } else {
@@ -705,7 +1115,12 @@ impl Hw {
             // Japanese SMS (315-5297) decodes only $3E/$3F in $00-$3F (GPGX `z80_ms_port_w`).
             0x00 | 0x01
                 if self.model == Model::MasterSystem && self.japan && (port & 0xfe) != 0x3e => {}
-            0x00 if self.model == Model::MasterSystem => self.mem_ctrl = v,
+            0x00 if self.model == Model::MasterSystem => {
+                // Only a boot ROM disables the cartridge slot it runs from.
+                self.bios |= v & 0x40 != 0 && self.rom.len() <= 0x10_0000;
+                self.mem_ctrl = v;
+                self.remap();
+            }
             // The Game Gear I/O chip decodes only $3F (G-LOC writes others).
             0x01 if self.model == Model::GameGear && port != 0x3f => {}
             0x01 => {
@@ -799,8 +1214,11 @@ impl Sms {
         if rom.len() < 0x400 || rom.len() > 0x40_0000 {
             return Err("ROM must be 1 KiB to 4 MiB");
         }
-        // Drop a 512-byte copier header.
-        let rom = if rom.len() % 0x4000 == 512 {
+        // Drop a 512-byte copier header: like GPGX, from any file of an odd
+        // number of 512-byte blocks without "SEGA" at $100 (an 8, 24 or
+        // 40 KiB SG-1000 dump has one too).
+        let blocks = rom.len() / 512;
+        let rom = if rom.len() % 512 == 0 && blocks % 2 == 1 && &rom[0x100..0x104] != b"SEGA" {
             &rom[512..]
         } else {
             rom
@@ -857,7 +1275,7 @@ impl Sms {
             _ if cart.is_none() => None,
             Board::Sega | Board::Eeprom => Some(Mapper::Sega),
             Board::Codemasters => Some(Mapper::Codemasters),
-            Board::Other => None,
+            Board::Mapper(m) => Some(m),
             _ => Some(Mapper::None),
         };
         let mapper = mapper.unwrap_or(if rom.len() <= 0xc000 {
@@ -894,11 +1312,6 @@ impl Sms {
             Model::GameGear if gg_sms => Kind::GgSms,
             Model::GameGear => Kind::Gg,
         };
-        let initial_banks = if mapper == Mapper::Codemasters {
-            [0, 1, 0]
-        } else {
-            [0, 1, 2]
-        };
         let mut vdp = if mark3 {
             Vdp::new_mark3(pal)
         } else {
@@ -925,11 +1338,15 @@ impl Sms {
                 mapper,
                 board,
                 eeprom: (board == Board::Eeprom).then(Eeprom::default),
-                banks: initial_banks,
-                bank_base: [0; 3],
+                banks: [0; 3],
+                read_map: [SLOW_PAGE; 64],
+                rom_map: [NO_ROM; 48],
                 ram_ctrl: 0,
                 io_ctrl: 0xff,
                 mem_ctrl: 0xa8,
+                bios: false,
+                last_fetch: 0xff,
+                fetching: false,
                 gg_io: GG_IO_RESET,
                 japan,
                 vdp,
@@ -947,6 +1364,7 @@ impl Sms {
                     cart.and_then(|c| c.device).unwrap_or(Device::Pad),
                     Device::Pad,
                 ],
+                title_device: cart.and_then(|c| c.device),
                 analog: [(128, 128); 2],
                 gun_xy: [(-1000, -1000); 2],
                 tap_pads: [0; 8],
@@ -963,9 +1381,11 @@ impl Sms {
                 tablet,
                 line: 0,
                 line_cycle: 0,
-                access: 0,
+                instr: (0, 0, true),
                 audio_write: None,
                 rom_patches: Vec::new(),
+                #[cfg(feature = "gpgx-parity")]
+                sticky: false,
             },
             pal,
             debt: 0,
@@ -979,8 +1399,11 @@ impl Sms {
             audio: Vec::new(),
             frames: 0,
         };
-        // Japanese SMS/Mark III RAM powers up with $F0, which some Korean games rely on.
-        if model == Model::MasterSystem && japan {
+        // Mark III and Japanese 60 Hz Master System RAM powers up with $F0,
+        // which some Korean games rely on (GPGX `gen_reset`: not the Mega
+        // Drive's Power Base Converter).
+        let master_system = matches!(console, Console::MasterSystem | Console::MasterSystem2);
+        if mark3 || (master_system && japan && !pal) {
             sms.hw.ram.fill(0xf0);
         }
         sms.reset();
@@ -992,21 +1415,15 @@ impl Sms {
 
     pub fn reset(&mut self) {
         // A Z80 reset leaves AF and SP as they were.
-        let (a, f, sp) = (self.z80.a, self.z80.f, self.z80.sp);
         self.z80.reset();
-        (self.z80.a, self.z80.f, self.z80.sp) = (a, f, sp);
         let h = &mut self.hw;
-        h.banks = if h.mapper == Mapper::Codemasters {
-            [0, 1, 0]
-        } else {
-            [0, 1, 2]
-        };
-        h.ram_ctrl = 0;
-        h.rebank();
+        [h.ram_ctrl, h.banks[0], h.banks[1], h.banks[2]] = h.reset_regs();
         h.io_ctrl = 0xff;
-        h.mem_ctrl = 0xa8;
+        // A boot ROM run as content starts again as the BIOS (GPGX `io_reset`).
+        h.mem_ctrl = if h.bios { 0xe0 } else { 0xa8 };
+        h.rebank();
         h.gg_io = GG_IO_RESET;
-        if h.model == Model::MasterSystem && !h.mark3 {
+        if h.model == Model::MasterSystem && !h.mark3 && !h.bios {
             // Without a BIOS, mirror the port $3E value the BIOS leaves at $C000.
             h.ram[0] = 0xa8;
         }
@@ -1021,8 +1438,12 @@ impl Sms {
         h.bus = 0xff;
         h.line = 0;
         h.line_cycle = 0;
-        h.access = 0;
+        h.instr = (0, 0, true);
         h.audio_write = None;
+        #[cfg(feature = "gpgx-parity")]
+        {
+            h.sticky = false;
+        }
         if h.tablet.is_some() {
             (h.tablet, h.analog[0]) = (Some(TABLET_RESET), (128, 128));
         }
@@ -1122,23 +1543,39 @@ impl Sms {
             // GPGX: a line interrupt raised exactly on the line boundary is
             // latched only after the next instruction.
             let mut hold = hint && !was && self.debt == 0;
+            // GPGX asserts the IRQ line after that instruction whatever
+            // it did.
+            #[cfg(feature = "gpgx-parity")]
+            let mut sticky_next = hint && self.debt == 0;
+            // Cycles the sound chips still have to run. Nothing reads them,
+            // so they run only before a sound write and at the line's end.
+            let mut audio = 0;
             while self.hw.line_cycle < LINE_CYCLES {
                 self.z80.irq = if hold {
                     self.hw.vdp.frame_irq()
                 } else {
                     self.hw.vdp.irq()
                 };
+                #[cfg(feature = "gpgx-parity")]
+                {
+                    self.z80.irq |= self.hw.sticky;
+                }
                 hold = false;
                 #[cfg(feature = "trace")]
                 {
                     let index = (line + total - active) % total;
                     let mclk = (index as u32 * LINE_CYCLES + self.hw.line_cycle) * 15;
                     let z = &self.z80;
-                    crate::trace::z80(z.pc, mclk, z.a, z.irq, z.iff1);
+                    crate::trace::z80(self.frames, z.pc, mclk, z.a, z.irq, z.iff1);
                 }
-                self.hw.access = self.hw.line_cycle + self.access_offset();
                 let start = self.hw.line_cycle;
+                let z = &self.z80;
+                self.hw.instr = (start, z.pc, z.halted || (z.irq && z.iff1));
                 let c = self.z80.step(&mut self.hw);
+                #[cfg(feature = "gpgx-parity")]
+                if std::mem::take(&mut sticky_next) {
+                    self.hw.sticky = true;
+                }
                 // The SG-1000 PSG's wait states follow the write.
                 let wait = self.hw.line_cycle - start;
                 self.hw.line_cycle += c;
@@ -1147,35 +1584,27 @@ impl Sms {
                         // GPGX writes at the access time, after the sound
                         // ticks strictly before it (measured, ROADMAP
                         // 2026-12-04).
-                        let at = (self.hw.access - start).clamp(1, c) - 1;
-                        self.clock_audio(at);
+                        let at = (self.hw.access() - start).clamp(1, c) - 1;
+                        self.clock_audio(audio + at);
                         self.hw.write_sound(w);
                         if matches!(w, AudioWrite::Psg(_) | AudioWrite::Stereo(_)) {
                             self.push_psg();
                         }
-                        self.clock_audio(c - at + wait);
+                        audio = c - at + wait;
                     }
-                    None => self.clock_audio(c + wait),
+                    None => audio += c + wait,
                 }
+            }
+            if audio > 0 {
+                self.clock_audio(audio);
             }
             self.debt = self.hw.line_cycle - LINE_CYCLES;
         }
+        #[cfg(feature = "gpgx-parity")]
+        self.hw
+            .vdp
+            .gpgx_end_frame(self.hw.model == Model::MasterSystem);
         self.frames += 1;
-    }
-
-    /// GPGX counts an instruction's cycles before running it, so its port
-    /// accesses see the time at the instruction's end.
-    fn access_offset(&mut self) -> u32 {
-        let z = &self.z80;
-        if z.halted || (z.irq && z.iff1) {
-            return 0;
-        }
-        let pc = z.pc;
-        let mut code = [0; 4];
-        for (i, b) in code.iter_mut().enumerate() {
-            *b = self.hw.read(pc.wrapping_add(i as u16));
-        }
-        crate::cpu::z80::base_cycles(code)
     }
 
     fn push_psg(&mut self) {
@@ -1195,7 +1624,10 @@ impl Sms {
             self.push_psg();
         }
         while cycles > 0 {
-            let to_psg = 16 - self.psg_acc;
+            // Only a PSG tick on which a counter expires can change the
+            // output; the ticks before it just count down (`Psg::skip`).
+            let edge = 16 * self.hw.psg.next_edge();
+            let to_psg = edge - self.psg_acc;
             let to_sample = SAMPLE_CYCLES - self.sample_cyc;
             let to_fm = if self.hw.fm_enabled {
                 72 - self.hw.fm_cycles as u32
@@ -1241,12 +1673,17 @@ impl Sms {
                 self.audio.push(ol);
                 self.audio.push(or);
             }
-            if self.psg_acc >= 16 {
-                self.psg_acc -= 16;
+            if self.psg_acc >= edge {
+                self.psg_acc -= edge;
+                self.hw.psg.skip(edge / 16 - 1);
                 self.hw.psg.tick();
                 self.push_psg();
             }
         }
+        // The ticks passed since the last one that could change the output.
+        let quiet = self.psg_acc / 16;
+        self.hw.psg.skip(quiet);
+        self.psg_acc -= 16 * quiet;
     }
 
     pub fn save_state(&self) -> Vec<u8> {
@@ -1285,6 +1722,7 @@ impl Sms {
         self.psg_blip.save(&mut w);
         self.fm_delay.save(&mut w);
         w.bytes(&h.gg_io);
+        w.bool(h.bios);
         w.buf
     }
 
@@ -1305,7 +1743,7 @@ impl Sms {
             Some(m) if m[..7] == STATE_MAGIC[..7] => m[7],
             _ => return false,
         };
-        if !(6..=11).contains(&version) {
+        if !(6..=12).contains(&version) {
             return false;
         }
         let legacy = version == 6;
@@ -1394,6 +1832,7 @@ impl Sms {
         if version >= 11 {
             r.bytes_into(&mut next.hw.gg_io);
         }
+        next.hw.bios = version >= 12 && r.bool();
         if r.bad
             || (!r.at_end() && !(allow_zero_pad && r.trailing_zero()))
             || next.debt > 313 * LINE_CYCLES

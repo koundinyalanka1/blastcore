@@ -247,6 +247,75 @@ impl M68kBus for WriteLogBus {
     }
 }
 
+/// Logs data byte accesses; instruction words come from `mem`.
+struct ByteLogBus {
+    mem: Vec<u8>,
+    reads8: Vec<u32>,
+    writes8: Vec<(u32, u8)>,
+}
+
+impl M68kBus for ByteLogBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.reads8.push(addr);
+        0
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        let a = addr as usize & 0xfffe;
+        u16::from_be_bytes([self.mem[a], self.mem[a + 1]])
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.writes8.push((addr, v));
+    }
+    fn write16(&mut self, _: u32, _: u16) {}
+}
+
+#[test]
+fn scc_and_clr_write_memory_without_reading_it() {
+    // As in GPGX, neither makes the 68000's read before the write: on the
+    // Mega Drive's Z80 bus it would cost a second wait cycle (Universal
+    // Driver Demo, Boogerman and other sound drivers set Z80 flags with ST).
+    for (op, v) in [(0x50f9u16, 0xff), (0x4239, 0)] {
+        let mut bus = ByteLogBus {
+            mem: vec![0; 0x10000],
+            reads8: Vec::new(),
+            writes8: Vec::new(),
+        };
+        // ST $A00004 / CLR.B $A00004
+        for (i, w) in [op, 0x00a0, 0x0004].iter().enumerate() {
+            bus.mem[0x1000 + 2 * i..][..2].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut cpu = M68000::new();
+        cpu.pc = 0x1000;
+        assert_eq!(cpu.step(&mut bus), 20, "{op:04x}");
+        assert!(bus.reads8.is_empty(), "{op:04x} reads {:x?}", bus.reads8);
+        assert_eq!(bus.writes8, [(0xa0_0004, v)], "{op:04x}");
+    }
+}
+
+#[test]
+fn divide_overflow_sets_v_and_n_and_clears_z_except_in_gpgx_parity() {
+    let parity = cfg!(feature = "gpgx-parity");
+    // DIVU #4, D3 and DIVS #-1, D3, each after a result of zero set Z.
+    for (op, imm, d3) in [(0x86fc, 4, 0x4_0000), (0x87fc, 0xffff, 0x8000_0000)] {
+        let mut bus = WriteLogBus::new();
+        bus.put16(0x1000, op);
+        bus.put16(0x1002, imm);
+        let mut cpu = M68000::new();
+        cpu.pc = 0x1000;
+        cpu.d[3] = d3;
+        cpu.sr = 0x2704; // Z
+        cpu.step(&mut bus);
+        let signed_min = op == 0x87fc && parity;
+        // GPGX makes $80000000 / -1 a zero quotient rather than overflow.
+        let want = if signed_min {
+            (0, 0x2704)
+        } else {
+            (d3, 0x270a | if parity { 4 } else { 0 })
+        };
+        assert_eq!((cpu.d[3], cpu.sr), want, "{op:04x}");
+    }
+}
+
 #[test]
 fn move_long_predecrement_writes_low_word_before_high_word() {
     let mut bus = WriteLogBus::new();
@@ -330,15 +399,18 @@ fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     assert_eq!(cpu.step(&mut bus), 40);
     assert_eq!(cpu.pc, 0x3200);
 
-    // MOVEM.L (A0)+, A0 (0x4cd8, mask 0x0100) keeps the loaded value in A0.
+    // MOVEM.L (A0)+, D0/A0 (0x4cd8, mask 0x0101) loads D0, then A0 ends with
+    // the incremented address, not the loaded value (Ex-Mutants clears its
+    // registers this way from a table at $986E).
     bus.put16(0x1020, 0x4cd8);
-    bus.put16(0x1022, 0x0100);
-    bus.put32(0x2000, 0xdead_beef);
+    bus.put16(0x1022, 0x0101);
+    bus.put32(0x2000, 0x1234_5678);
+    bus.put32(0x2004, 0xdead_beef);
     cpu.set_state(0x2700, 0x4000, 0x5000);
     cpu.pc = 0x1020;
     cpu.a[0] = 0x2000;
     cpu.step(&mut bus);
-    assert_eq!(cpu.a[0], 0xdead_beef);
+    assert_eq!([cpu.d[0], cpu.a[0]], [0x1234_5678, 0x2008]);
 
     // Double fault on odd Address Error vector halts the CPU instead of looping.
     bus.put16(0x1030, 0x3010); // MOVE.W (A0), D0

@@ -1,6 +1,6 @@
 //! Sega CD drive (CDD command/status protocol), the LC8951 CD controller (CDC)
-//! with its 16 KiB sector buffer, and CUE/ISO disc images. CD-DA output is not
-//! emulated yet: subcode and mode-2 sectors.
+//! with its 16 KiB sector buffer, CD-DA playback through the fader, and
+//! CUE/ISO disc images. Not emulated yet: subcode and mode-2 sectors.
 use crate::state::{StateReader, StateWriter};
 use std::sync::Arc;
 
@@ -28,7 +28,6 @@ const MODRQ: u8 = 0x08;
 const FORMRQ: u8 = 0x04;
 const SHDREN: u8 = 0x01;
 const VALST: u8 = 0x80;
-pub(crate) const AR_MASK: u8 = 0x0f;
 /// Sub-CPU clocks (12.5 MHz) a decoder interrupt stays asserted (GPGX 267000 / 4).
 const DECI_CLOCKS: u64 = 66_750;
 pub const MAIN_ACCESS: u8 = 0x42;
@@ -36,6 +35,39 @@ pub const SUB_ACCESS: u8 = 0x43;
 const SYNC: [u8; 12] = [
     0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0,
 ];
+
+/// The CD unit, told apart by its boot ROM's name as GPGX does (`load_bios`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Model {
+    #[default]
+    Standard,
+    /// Victor WonderMega: a CXD2554M filter takes a 7-bit volume.
+    WonderMega,
+    /// WonderMega M2 / X'Eye: an SM5841A filter and an LC89513K controller.
+    WonderMega2,
+    /// CDX / Multi-Mega: an LC89513K controller.
+    Cdx,
+}
+
+impl Model {
+    pub fn detect(bios: &[u8]) -> Self {
+        match bios.get(0x120..0x130) {
+            Some(b"WONDER-MEGA BOOT") => Self::WonderMega,
+            Some(b"WONDERMEGA2 BOOT") => Self::WonderMega2,
+            Some(b"CDX BOOT ROM    ") => Self::Cdx,
+            _ => Self::Standard,
+        }
+    }
+
+    /// The controller's register index: the LC89513K has 32 registers (the
+    /// upper 16 read $FF), the LC8951 16.
+    pub fn ar_mask(self) -> u8 {
+        match self {
+            Self::WonderMega2 | Self::Cdx => 0x1f,
+            Self::Standard | Self::WonderMega => 0x0f,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
@@ -52,6 +84,24 @@ pub struct Track {
 pub struct Disc {
     pub tracks: Vec<Track>,
     files: Vec<Arc<[u8]>>,
+}
+
+/// The 'data' chunk of a RIFF WAVE file (16-bit stereo at 44.1 kHz is
+/// assumed, as GPGX does).
+fn wave_data(b: &[u8]) -> Option<std::ops::Range<usize>> {
+    if b.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let mut at = 12;
+    while let Some(head) = b.get(at..at + 8) {
+        let len = u32::from_le_bytes(head[4..].try_into().ok()?) as usize;
+        at += 8;
+        if &head[..4] == b"data" {
+            return Some(at..b.len().min(at.saturating_add(len)));
+        }
+        at = at.checked_add(len + (len & 1))?;
+    }
+    None
 }
 
 fn msf(s: &str) -> Option<i32> {
@@ -98,11 +148,20 @@ impl Disc {
                 "FILE" => {
                     origin = d.close_file(origin, shift)?;
                     let rest = line[4..].trim_start();
-                    let name = match rest.strip_prefix('"') {
-                        Some(q) => q.split('"').next()?,
-                        None => rest.split_whitespace().next()?,
+                    let (name, kind) = match rest.strip_prefix('"') {
+                        Some(q) => q.split_once('"')?,
+                        None => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
                     };
-                    d.files.push(open(name)?.into());
+                    let mut bytes = open(name)?;
+                    // Like GPGX, look into anything not declared raw for a
+                    // WAVE file, and play its 'data' chunk.
+                    let kind = kind.trim().to_ascii_uppercase();
+                    if kind != "BINARY" && kind != "MOTOROLA" && bytes.starts_with(b"RIFF") {
+                        let data = wave_data(&bytes)?;
+                        bytes.truncate(data.end);
+                        bytes.drain(..data.start);
+                    }
+                    d.files.push(bytes.into());
                 }
                 "TRACK" => {
                     let mode = words.nth(1)?.to_ascii_uppercase();
@@ -250,12 +309,14 @@ pub struct Cd {
     dma_clock: u32,
     /// Set when a level-5 interrupt should be raised.
     pub irq5: bool,
+    pub model: Model,
 }
 
 impl Cd {
-    pub fn new(disc: Option<Disc>) -> Self {
+    pub fn new(disc: Option<Disc>, model: Model) -> Self {
         let status = if disc.is_some() { CD_TOC } else { NO_DISC };
         let mut c = Self {
+            model,
             disc,
             status,
             index: 0,
@@ -284,13 +345,23 @@ impl Cd {
             ar: 0,
             host: 0,
             out: 0,
-            dma_addr: 0,
+            dma_addr: 0xffff,
             cycles: 0,
             dma_clock: 0,
             irq5: false,
         };
         c.cdc_reset();
         c
+    }
+
+    /// The drive part of the sub-CPU's peripheral reset (GPGX `cdd_reset`):
+    /// it stops at the start of the disc, with the fader at full volume.
+    pub fn drive_reset(&mut self) {
+        self.status = if self.disc.is_some() { CD_TOC } else { NO_DISC };
+        (self.index, self.lba, self.latency, self.pending) = (0, 0, 0, 0);
+        (self.dm, self.scan_dir) = (1, 0);
+        self.fader = [0x400; 2];
+        self.fader_reg = 0;
     }
 
     pub fn cdc_reset(&mut self) {
@@ -424,11 +495,7 @@ impl Cd {
             }
             _ => {}
         }
-        if self.disc.is_none() && cmd[0] != 0x0d {
-            *rs = [NO_DISC, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            self.status = NO_DISC;
-            self.pending = 0;
-        }
+        // Without a disc the drive answers from an empty TOC, as GPGX does.
         let sum = rs[..9].iter().fold(0u8, |s, &n| s.wrapping_add(n));
         rs[9] = !sum & 15;
     }
@@ -508,7 +575,7 @@ impl Cd {
             }
             self.latency += (lba - self.lba).unsigned_abs() * 120 / 270_000;
             self.lba = lba;
-            let tracks = &self.disc.as_ref().unwrap().tracks;
+            let tracks = self.disc.as_ref().map_or(&[][..], |d| &d.tracks[..]);
             self.index = tracks
                 .iter()
                 .position(|t| t.end > lba)
@@ -701,7 +768,7 @@ impl Cd {
 
     fn next_ar(&mut self) {
         if self.ar != 0 {
-            self.ar = (self.ar + 1) & AR_MASK;
+            self.ar = (self.ar + 1) & self.model.ar_mask();
         }
     }
 
@@ -735,11 +802,22 @@ impl Cd {
         v
     }
 
-    /// Sub `$FF8034/5` byte write: the LC7883 takes the upper 12 bits.
+    /// Sub `$FF8034/5` byte write: the LC7883 takes the upper 12 bits; the
+    /// WonderMegas' 8-bit filters latch only the upper byte (GPGX `scd.c`).
     pub fn fader_write(&mut self, hi: bool, v: u8) {
         let sh = if hi { 8 } else { 0 };
         self.fader_reg = (self.fader_reg & !(0xff << sh)) | (v as u16) << sh;
-        self.fader[1] = self.fader_reg >> 4;
+        match self.model {
+            Model::Standard | Model::Cdx => self.fader[1] = self.fader_reg >> 4,
+            // CXD2554M: a 7-bit volume.
+            Model::WonderMega if hi => self.fader[1] = ((v & 0x7f) as u32 * 1024 / 127) as u16,
+            // SM5841A: bit 0 clear sets the attenuation, bits 1-7 LSB first.
+            Model::WonderMega2 if hi && v & 1 == 0 => {
+                let att = (v.reverse_bits() & 0x7f) as u32;
+                self.fader[1] = ((127 - att) * 1024 / 127) as u16;
+            }
+            _ => {}
+        }
     }
 
     /// One CD-DA output sample at `rate` Hz, resampled from 44.1 kHz and
@@ -866,7 +944,7 @@ impl Cd {
         !r.bad
             && self.cdda.len() == 2352
             && self.index <= self.last()
-            && self.ar <= AR_MASK
+            && self.ar <= self.model.ar_mask()
             && self.fader[0] <= 0x400
             && self.fader[1] <= 0x400
     }

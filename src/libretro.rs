@@ -89,7 +89,17 @@ struct Session {
     settings: Settings,
     /// Previous output frame (packed rows), for the LCD ghosting filter.
     lcd: Vec<u32>,
-    /// Output pixels when the frame needs converting or filtering.
+    /// Combined even/odd fields (packed rows of `interlace_size.0`) for
+    /// Mega Drive double-field output. Empty when inactive or invalidated.
+    interlace: Vec<u32>,
+    /// Single-field `(width, height)` currently held in `interlace`.
+    interlace_size: (usize, usize),
+    /// Highest `max_height` already advertised through `retro_get_system_av_info`
+    /// or `SET_SYSTEM_AV_INFO` for this session.
+    max_height: c_uint,
+    /// Reusable packed XRGB8888 scratch buffer for NTSC output and crosshairs.
+    packed: Vec<u32>,
+    /// Output pixels when converting to RGB565 / 0RGB1555.
     video: Vec<u8>,
     /// Frames skipped in a row by frameskip.
     skipped: u16,
@@ -210,18 +220,25 @@ fn picture<'a>(machine: &'a Machine, s: &Settings) -> (&'a [u32], usize, usize, 
         }
         Machine::Ms(m) => {
             let vdp = &m.hw.vdp;
-            let (mut x, mut y, mut w, mut h) = vdp.view();
-            if m.hw.model == Model::GameGear && s.gg_extra {
-                (x, y, w, h) = (0, 0, 256, y * 2 + h);
-            }
-            let full = w;
-            if s.left_border > 0 && m.hw.model == Model::MasterSystem && vdp.regs[0] & 0x20 != 0 {
-                x += 8;
-                w -= 8 * s.left_border as usize;
-            }
+            let (x, y, w, h, full) = sms_view(m, s);
             (&vdp.frame[y * MAX_W + x..], w, h, full)
         }
     }
+}
+
+/// Visible rectangle in VDP coordinates, plus the uncropped width for the dot clock.
+fn sms_view(m: &crate::sms::Sms, s: &Settings) -> (usize, usize, usize, usize, usize) {
+    let vdp = &m.hw.vdp;
+    let (mut x, mut y, mut w, mut h) = vdp.view();
+    if m.hw.model == Model::GameGear && s.gg_extra {
+        (x, y, w, h) = (0, 0, 256, y * 2 + h);
+    }
+    let full = w;
+    if s.left_border > 0 && m.hw.model == Model::MasterSystem && vdp.regs[0] & 0x20 != 0 {
+        x += 8;
+        w -= 8 * s.left_border as usize;
+    }
+    (x, y, w, h, full)
 }
 
 /// Display aspect ratio as GPGX computes it: the region's pixel aspect from
@@ -245,18 +262,78 @@ fn aspect(machine: &Machine, s: &Settings, w: usize, h: usize, full: usize) -> f
     (rate / dot * w / (h * 2.0)) as f32
 }
 
-/// GPGX's LCD ghosting: a channel getting darker keeps 80% of the
-/// difference from the previous output.
-fn ghost(frame: &[u32], w: usize, h: usize, prev: &mut Vec<u32>) -> Vec<u32> {
-    let mut out = Vec::with_capacity(w * h);
-    for row in frame.chunks(MAX_W).take(h) {
+/// Field parity (`false` even, `true` odd) when double-field interlaced
+/// output is active for the current frame.
+fn double_field_odd(machine: &Machine, s: &Settings) -> Option<bool> {
+    match machine {
+        Machine::Md(g) if s.double_field && g.hw.vdp.interlaced() => Some(g.hw.vdp.odd_field()),
+        _ => None,
+    }
+}
+
+fn max_height_for(machine: &Machine, s: &Settings) -> c_uint {
+    if matches!(machine, Machine::Md(_)) && s.double_field {
+        480
+    } else {
+        240
+    }
+}
+
+/// Combine successive interlaced fields into a packed `w x (h * 2)` buffer:
+/// even fields update rows `2*y`, odd fields update rows `2*y + 1`. On the
+/// first frame after entering interlace (or after a resize, reset, state load
+/// or option toggle), seed both rows from the current field so the missing
+/// opposite field is never black or stale.
+fn weave(
+    frame: &[u32],
+    w: usize,
+    h: usize,
+    odd: bool,
+    buf: &mut Vec<u32>,
+    size: &mut (usize, usize),
+) {
+    let needed = w * h * 2;
+    if buf.len() != needed || *size != (w, h) {
+        buf.resize(needed, 0);
+        *size = (w, h);
+        for y in 0..h {
+            let src = &frame[y * MAX_W..y * MAX_W + w];
+            let even = y * 2 * w;
+            buf[even..even + w].copy_from_slice(src);
+            buf[even + w..even + 2 * w].copy_from_slice(src);
+        }
+        return;
+    }
+    let offset = usize::from(odd);
+    for y in 0..h {
+        let src = &frame[y * MAX_W..y * MAX_W + w];
+        let dst = (y * 2 + offset) * w;
+        buf[dst..dst + w].copy_from_slice(src);
+    }
+}
+
+fn pack_frame_into(frame: &[u32], stride: usize, w: usize, h: usize, out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(w * h);
+    for row in frame.chunks(stride).take(h) {
         out.extend_from_slice(&row[..w]);
     }
-    if prev.len() == out.len() {
-        for (p, &old) in out.iter_mut().zip(prev.iter()) {
+}
+
+/// GPGX's LCD ghosting: a channel getting darker keeps 80% of the difference
+/// from the previous output. Updates `prev` in place to avoid per-frame
+/// allocations and extra copies.
+fn ghost_into(frame: &[u32], stride: usize, w: usize, h: usize, prev: &mut Vec<u32>) {
+    if prev.len() != w * h {
+        pack_frame_into(frame, stride, w, h, prev);
+        return;
+    }
+    for (src_row, dst_row) in frame.chunks(stride).take(h).zip(prev.chunks_exact_mut(w)) {
+        for (dst, &new_px) in dst_row.iter_mut().zip(&src_row[..w]) {
+            let old_px = *dst;
             let mut v = 0;
             for shift in [16, 8, 0] {
-                let (new, old) = ((*p >> shift) & 0xff, (old >> shift) & 0xff);
+                let (new, old) = ((new_px >> shift) & 0xff, (old_px >> shift) & 0xff);
                 let c = if old > new {
                     new + ((204 * (old - new)) >> 8)
                 } else {
@@ -264,11 +341,9 @@ fn ghost(frame: &[u32], w: usize, h: usize, prev: &mut Vec<u32>) -> Vec<u32> {
                 };
                 v |= c << shift;
             }
-            *p = v;
+            *dst = v;
         }
     }
-    prev.clone_from(&out);
-    out
 }
 
 static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
@@ -554,19 +629,25 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut AvInfo) {
 }
 
 fn av_info() -> AvInfo {
-    let (fps, rate, w, h, ratio) =
+    let (fps, rate, w, h, max_h, ratio) =
         core()
             .session
             .as_ref()
-            .map_or((NTSC_FPS, NTSC_RATE, 320, 224, 0.0), |s| {
+            .map_or((NTSC_FPS, NTSC_RATE, 320, 224, 240, 0.0), |s| {
                 let (fps, rate) = s.machine.timing();
                 let (_, w, h, full) = picture(&s.machine, &s.settings);
                 let ratio = aspect(&s.machine, &s.settings, w, h, full);
+                let output_h = if double_field_odd(&s.machine, &s.settings).is_some() {
+                    h * 2
+                } else {
+                    h
+                };
                 (
                     fps,
                     rate,
                     s.settings.ntsc.width(w, full) as c_uint,
-                    h as c_uint,
+                    output_h as c_uint,
+                    max_height_for(&s.machine, &s.settings),
                     ratio,
                 )
             });
@@ -575,13 +656,21 @@ fn av_info() -> AvInfo {
             base_width: w,
             base_height: h,
             max_width: 640,
-            max_height: 240,
+            max_height: max_h,
             aspect_ratio: ratio,
         },
         timing: Timing {
             fps,
             sample_rate: rate,
         },
+    }
+}
+
+fn select_title_gun(machine: &mut Machine) {
+    if let Machine::Md(g) = machine
+        && let Some((gun, _)) = g.hw.io.gun_profile
+    {
+        g.hw.io.set_gun(gun);
     }
 }
 
@@ -593,7 +682,7 @@ fn update_options(callback: Option<Environment>) {
         return;
     }
     let settings = Settings::read(callback);
-    let (rebuilt, frameskip) = {
+    let (av_changed, frameskip) = {
         let mut core = core();
         let ports = core.ports;
         let Some(s) = core.session.as_mut() else {
@@ -603,17 +692,23 @@ fn update_options(callback: Option<Environment>) {
         let mut rebuilt = false;
         if settings.setup != old.setup {
             let next = if !s.rom.is_empty() {
-                Machine::load_with(&s.rom, s.path.as_deref(), settings.setup)
+                cartridge(
+                    &s.rom,
+                    s.path.as_deref(),
+                    settings.setup,
+                    s.sys_dir.as_deref(),
+                )
             } else if let (Some(path), Some(sys_dir)) = (s.path.as_deref(), s.sys_dir.as_deref()) {
                 Machine::load_cd_with(path, sys_dir, settings.setup)
             } else {
                 None
             };
             if let Some(mut machine) = next {
+                select_title_gun(&mut machine);
                 machine.adopt(&mut s.machine, &mut s.retired_mem);
                 for (port, device) in ports.iter().enumerate() {
                     if let Some(device) = *device {
-                        port_device(&mut machine, port, device);
+                        port_device(&mut machine, port, device, settings.gun_touchscreen);
                     }
                 }
                 s.state_size = machine.save_state().len();
@@ -624,24 +719,46 @@ fn update_options(callback: Option<Environment>) {
                 s.cheats.apply_rom(&mut s.machine);
                 s.halted = false;
                 s.lcd.clear();
+                s.interlace.clear();
+                s.interlace_size = (0, 0);
                 rebuilt = true;
             }
         }
         if !settings.lcd {
             s.lcd.clear();
         }
+        if settings.double_field != old.double_field {
+            s.interlace.clear();
+            s.interlace_size = (0, 0);
+        }
+        if !rebuilt && settings.gun_touchscreen != old.gun_touchscreen {
+            for (port, device) in ports.iter().enumerate() {
+                if let Some(device) = *device {
+                    port_device(&mut s.machine, port, device, settings.gun_touchscreen);
+                }
+            }
+        }
         if let Machine::Ms(m) = &mut s.machine {
             m.set_fm(settings.fm);
         }
         s.machine.set_sprite_limit(!settings.no_sprite_limit);
         let fps = s.machine.timing().0;
+        let av_changed = rebuilt || max_height_for(&s.machine, &settings) > s.max_height;
         (
-            rebuilt,
+            av_changed,
             (rebuilt || settings.frameskip != old.frameskip).then_some(fps),
         )
     };
-    if rebuilt {
+    if av_changed {
         let mut info = av_info();
+        if let Some(s) = core().session.as_mut() {
+            s.max_height = info.geometry.max_height;
+            s.geometry = (
+                info.geometry.base_width as usize,
+                info.geometry.base_height as usize,
+                info.geometry.aspect_ratio,
+            );
+        }
         environment(callback, SET_SYSTEM_AV_INFO, &mut info);
     }
     if let Some(fps) = frameskip {
@@ -711,11 +828,13 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 // SAFETY: frontend guarantees size readable bytes for this call.
                 rom = unsafe { std::slice::from_raw_parts(info.data.cast::<u8>(), info.size) }
                     .to_vec();
-                Machine::load_with(&rom, path, settings.setup)
+                sys_dir = system_dir(callback);
+                cartridge(&rom, path, settings.setup, sys_dir.as_deref())
             };
             let Some(mut machine) = machine else {
                 return false;
             };
+            select_title_gun(&mut machine);
             if let Machine::Ms(m) = &mut machine {
                 m.set_fm(settings.fm);
             }
@@ -733,6 +852,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
             environment(callback, SET_SUPPORT_ACHIEVEMENTS, &mut true);
             input_descriptors(callback);
             controller_info(callback, matches!(machine, Machine::Ms(_)));
+            let max_height = max_height_for(&machine, &settings);
             let mut core = core();
             core.format = format;
             core.ports = [None; 2];
@@ -747,6 +867,10 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 retired_mem: Vec::new(),
                 settings,
                 lcd: Vec::new(),
+                interlace: Vec::new(),
+                interlace_size: (0, 0),
+                max_height,
+                packed: Vec::new(),
                 video: Vec::new(),
                 skipped: 0,
                 latency: Some(latency),
@@ -765,14 +889,34 @@ fn sega_cd(
     path: &str,
     setup: crate::machine::Setup,
 ) -> Option<(Machine, std::path::PathBuf)> {
+    let dir = system_dir(callback)?;
+    Some((Machine::load_cd_with(path, &dir, setup)?, dir))
+}
+
+/// A cartridge, with the Mega-CD attached in Mode 1 when it wants one and a
+/// boot ROM is in `sys_dir` (MSU-MD).
+fn cartridge(
+    rom: &[u8],
+    path: Option<&str>,
+    setup: crate::machine::Setup,
+    sys_dir: Option<&std::path::Path>,
+) -> Option<Machine> {
+    let mut machine = Machine::load_with(rom, path, setup)?;
+    if let Some(dir) = sys_dir {
+        machine.attach_cd(path, dir);
+    }
+    Some(machine)
+}
+
+/// The frontend's system directory, where BIOS files live.
+fn system_dir(callback: Option<Environment>) -> Option<std::path::PathBuf> {
     let mut dir: *const std::ffi::c_char = ptr::null();
     if !environment(callback, GET_SYSTEM_DIRECTORY, &mut dir) || dir.is_null() {
         return None;
     }
     // SAFETY: the frontend returns a NUL-terminated path valid during the call.
     let dir = unsafe { std::ffi::CStr::from_ptr(dir) }.to_str().ok()?;
-    let dir = std::path::PathBuf::from(dir);
-    Some((Machine::load_cd_with(path, &dir, setup)?, dir))
+    Some(std::path::PathBuf::from(dir))
 }
 
 #[unsafe(no_mangle)]
@@ -790,6 +934,8 @@ pub extern "C" fn retro_reset() {
                     m.refresh(&s.machine);
                 }
                 s.lcd.clear();
+                s.interlace.clear();
+                s.interlace_size = (0, 0);
                 s.skipped = 0;
                 s.halted = false;
             }
@@ -808,29 +954,98 @@ fn convert(
     out: &mut Vec<u8>,
 ) -> usize {
     let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
-    out.clear();
-    out.reserve(w * h * bpp);
-    for row in frame.chunks(stride).take(h) {
+    let total = w * h * bpp;
+    out.resize(total, 0);
+    let mut dst_rows = out.chunks_exact_mut(w * bpp);
+    for (row, dst) in frame.chunks(stride).take(h).zip(&mut dst_rows) {
         let row = &row[..w];
         match format {
-            FORMAT_XRGB8888 => out.extend(row.iter().flat_map(|p| p.to_ne_bytes())),
-            FORMAT_RGB565 => out.extend(row.iter().flat_map(|&p| {
-                {
-                    let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
-                    ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) as u16
+            FORMAT_XRGB8888 => {
+                for (d, &p) in dst.chunks_exact_mut(4).zip(row) {
+                    d.copy_from_slice(&p.to_ne_bytes());
                 }
-                .to_ne_bytes()
-            })),
-            _ => out.extend(row.iter().flat_map(|&p| {
-                {
-                    let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
-                    ((r >> 3) << 10 | (g >> 3) << 5 | b >> 3) as u16
+            }
+            FORMAT_RGB565 => {
+                for (d, &p) in dst.chunks_exact_mut(2).zip(row) {
+                    let v =
+                        (((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f)) as u16;
+                    d.copy_from_slice(&v.to_ne_bytes());
                 }
-                .to_ne_bytes()
-            })),
+            }
+            _ => {
+                for (d, &p) in dst.chunks_exact_mut(2).zip(row) {
+                    let v =
+                        (((p >> 9) & 0x7c00) | ((p >> 6) & 0x03e0) | ((p >> 3) & 0x001f)) as u16;
+                    d.copy_from_slice(&v.to_ne_bytes());
+                }
+            }
         }
     }
     w * bpp
+}
+
+#[derive(Clone, Copy, Default)]
+struct GunInput {
+    aim: Option<(i16, i16)>,
+    buttons: u16,
+}
+
+impl GunInput {
+    fn poll(state: InputState, user: c_uint, touchscreen: bool) -> Self {
+        let device = if touchscreen {
+            DEVICE_POINTER
+        } else {
+            DEVICE_LIGHTGUN
+        };
+        // SAFETY: synchronous query of the registered input callback without the core lock.
+        let query = |id| unsafe { state(user, device, 0, id) };
+        if touchscreen {
+            let extra = match query(3) {
+                2 => button::B,
+                3 => button::START,
+                4 => button::C,
+                _ => 0,
+            };
+            Self {
+                aim: Some((query(0), query(1))),
+                buttons: extra | if query(2) != 0 { button::A } else { 0 },
+            }
+        } else {
+            let buttons = [
+                (2, button::A),
+                (3, button::B),
+                (4, button::C),
+                (6, button::START),
+            ]
+            .into_iter()
+            .filter(|&(id, _)| query(id) != 0)
+            .fold(0, |buttons, (_, b)| buttons | b);
+            Self {
+                aim: (query(15) == 0).then(|| (query(13), query(14))),
+                buttons,
+            }
+        }
+    }
+
+    /// Hardware aim follows GPGX's scale. The positive endpoint falls just
+    /// beyond the last active dot or scanline, which games can detect.
+    fn aim_at(self, w: usize, h: usize) -> Option<(i16, i16)> {
+        let (x, y) = self.aim?;
+        let scale = |v: i16, size: usize| ((i32::from(v) + 0x7fff) * size as i32 / 0xfffe) as i16;
+        Some((scale(x, w), scale(y, h)))
+    }
+}
+
+fn draw_crosshair(frame: &mut [u32], width: usize, x: i16, y: i16, color: u32) {
+    let height = frame.len() / width;
+    for delta in -3..=3 {
+        let pixel = if delta & 1 == 0 { 0xffffff } else { color };
+        for (x, y) in [(x + delta, y), (x, y + delta)] {
+            if (0..width as i16).contains(&x) && (0..height as i16).contains(&y) {
+                frame[y as usize * width + x as usize] = pixel;
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -851,41 +1066,36 @@ pub extern "C" fn retro_run() {
                 // SAFETY: registered callback, no state lock is held.
                 unsafe { poll() };
             }
-            let (taps, gun, sms, act, xe, jcart) = match core().session.as_ref().map(|s| &s.machine)
-            {
-                Some(Machine::Md(g)) => {
-                    let io = &g.hw.io;
-                    (
-                        io.tap,
-                        io.gun,
-                        None,
-                        io.activator,
-                        io.xe,
-                        g.hw.cart.has_jcart(),
-                    )
+            let (settings, taps, gun, sms, act, xe, jcart) = {
+                let core = core();
+                let Some(s) = &core.session else { return };
+                match &s.machine {
+                    Machine::Md(g) => {
+                        let io = &g.hw.io;
+                        (
+                            s.settings,
+                            io.tap,
+                            io.gun,
+                            None,
+                            io.activator,
+                            io.xe,
+                            g.hw.cart.has_jcart(),
+                        )
+                    }
+                    Machine::Ms(m) => (
+                        s.settings,
+                        [Tap::None; 2],
+                        Gun::None,
+                        Some(m.hw.devices),
+                        [false; 2],
+                        [false; 2],
+                        false,
+                    ),
                 }
-                Some(Machine::Ms(m)) => (
-                    [Tap::None; 2],
-                    Gun::None,
-                    Some(m.hw.devices),
-                    [false; 2],
-                    [false; 2],
-                    false,
-                ),
-                None => (
-                    [Tap::None; 2],
-                    Gun::None,
-                    None,
-                    [false; 2],
-                    [false; 2],
-                    false,
-                ),
             };
             let mut xe_axes = [(128u8, 128u8, 128u8); 2];
-            // SMS per port: analog X/Y, phaser off-screen, raw aim X/Y, trigger, board buttons.
-            // Paddle/pad X and Y, gun off screen, gun X and Y, and the buttons of a
-            // port the joypad does not drive (light gun, graphic board).
-            let mut sms_in = [(128u8, 128u8, true, 0i16, 0i16, 0u16); 2];
+            // Paddle or board position and the board's own buttons.
+            let mut sms_in = [(128u8, 128u8, 0u16); 2];
             // Frontend users in order: (multitap pad?, pad index).
             let mut users = Vec::new();
             if let Some(devs) = sms {
@@ -909,8 +1119,7 @@ pub extern "C" fn retro_run() {
             let mut pads = [0u16; 2];
             let mut tap_pads = [0u16; 8];
             let mut jcart_pads = [0u16; 2];
-            // Per gun: off-screen, raw screen X/Y, buttons.
-            let mut guns = [(true, 0i16, 0i16, 0u16); 2];
+            let mut guns = [GunInput::default(); 2];
             let mut pointer = (0, 0, false);
             let mut mice = [(0i16, 0i16, 0u16); 2];
             if let Some(state) = callbacks.input_state {
@@ -931,9 +1140,10 @@ pub extern "C" fn retro_run() {
                         .iter()
                         .filter(|&&(id, _)| q(id) != 0)
                         .fold(0, |a, b| a | b.1);
+                    let y = q(1).clamp(-255, 255);
                     *m = (
                         q(0).clamp(-255, 255),
-                        q(1).saturating_neg().clamp(-255, 255),
+                        if settings.invert_mouse { y } else { -y },
                         buttons,
                     );
                 }
@@ -954,19 +1164,7 @@ pub extern "C" fn retro_run() {
                 };
                 for (k, g) in guns.iter_mut().enumerate().take(gun_count) {
                     let user = if k == 0 { gun_user } else { users.len() } as c_uint;
-                    // SAFETY: registered callback, no state lock is held.
-                    let q = |id| unsafe { state(user, DEVICE_LIGHTGUN, 0, id) };
-                    let b = [
-                        (2, button::A),
-                        (3, button::B),
-                        (4, button::C),
-                        (6, button::START),
-                    ];
-                    let buttons = b
-                        .iter()
-                        .filter(|&&(id, _)| q(id) != 0)
-                        .fold(0, |a, b| a | b.1);
-                    *g = (q(15) != 0, q(13), q(14), buttons);
+                    *g = GunInput::poll(state, user, settings.gun_touchscreen);
                 }
                 for (p, d) in sms.iter().flatten().enumerate() {
                     let u = users.iter().position(|&u| u == (false, p)).unwrap_or(p) as c_uint;
@@ -981,21 +1179,8 @@ pub extern "C" fn retro_run() {
                             );
                         }
                         Device::Phaser => {
-                            // SAFETY: registered callback, no state lock is held.
-                            let q = |id| unsafe { state(u, DEVICE_LIGHTGUN, 0, id) };
-                            // As in GPGX: trigger, aux A, aux B and start
-                            // replace the port's pad buttons (Start pauses).
-                            let b = [
-                                (2, button::A),
-                                (3, button::B),
-                                (4, button::C),
-                                (6, button::START),
-                            ];
-                            (i.2, i.3, i.4) = (q(15) != 0, q(13), q(14));
-                            i.5 = b
-                                .iter()
-                                .filter(|&&(id, _)| q(id) != 0)
-                                .fold(0, |a, b| a | b.1);
+                            guns[p] = GunInput::poll(state, u, settings.gun_touchscreen);
+                            i.2 = guns[p].buttons;
                         }
                         Device::GraphicBoard => {
                             // SAFETY: registered callback, no state lock is held.
@@ -1004,7 +1189,7 @@ pub extern "C" fn retro_run() {
                                 |id| ((q(DEVICE_POINTER, id) as i32 + 0x7fff) * 255 / 0xfffe) as u8;
                             (i.0, i.1) = (a(0), a(1));
                             // Mouse right, middle, left = Menu, Do, Pen.
-                            i.5 = [3, 6, 2]
+                            i.2 = [3, 6, 2]
                                 .iter()
                                 .enumerate()
                                 .filter(|&(_, &id)| q(DEVICE_MOUSE, id) != 0)
@@ -1082,15 +1267,10 @@ pub extern "C" fn retro_run() {
                     if let Machine::Md(g) = &mut s.machine {
                         g.hw.io.tap_pads = tap_pads;
                         g.hw.io.jcart_pads = jcart_pads;
-                        let (w, h) = (g.hw.vdp.width as i32, g.hw.vdp.height as i32);
-                        for (k, &(off, x, y, b)) in guns.iter().enumerate() {
-                            let scale = |v: i16, n: i32| ((v as i32 + 0x7fff) * n / 0xfffe) as i16;
-                            g.hw.io.gun_xy[k] = if off {
-                                (-1000, -1000)
-                            } else {
-                                (scale(x, w), scale(y, h))
-                            };
-                            g.hw.io.gun_buttons[k] = b;
+                        let (w, h) = (g.hw.vdp.width, g.hw.vdp.height);
+                        for (k, gun) in guns.iter().enumerate() {
+                            g.hw.io.gun_xy[k] = gun.aim_at(w, h).unwrap_or((-1000, -1000));
+                            g.hw.io.gun_buttons[k] = gun.buttons;
                         }
                         for (p, &(x, y, b)) in mice.iter().enumerate() {
                             if g.hw.io.mouse[p] {
@@ -1104,19 +1284,15 @@ pub extern "C" fn retro_run() {
                     }
                     if let Machine::Ms(m) = &mut s.machine {
                         m.hw.tap_pads = tap_pads;
-                        let (_, _, w, h) = m.hw.vdp.view();
-                        let scale =
-                            |v: i16, n: usize| ((v as i32 + 0x7fff) * n as i32 / 0xfffe) as i16;
-                        for (p, &(x, y, off, gx, gy, own)) in sms_in.iter().enumerate() {
+                        let (left, top, w, h, _) = sms_view(m, &s.settings);
+                        for (p, &(x, y, own)) in sms_in.iter().enumerate() {
                             if matches!(m.hw.devices[p], Device::GraphicBoard | Device::Phaser) {
                                 pads[p] = own;
                             }
                             m.hw.analog[p] = (x, y);
-                            m.hw.gun_xy[p] = if off {
-                                (-1000, -1000)
-                            } else {
-                                (scale(gx, w), scale(gy, h))
-                            };
+                            m.hw.gun_xy[p] = guns[p]
+                                .aim_at(w, h)
+                                .map_or((-1000, -1000), |(x, y)| (x + left as i16, y + top as i16));
                         }
                     }
                     let audio = if s.halted {
@@ -1133,36 +1309,82 @@ pub extern "C" fn retro_run() {
                     let (frame, w, h, full) = picture(&s.machine, &s.settings);
                     let ratio = aspect(&s.machine, &s.settings, w, h, full);
                     let output_w = s.settings.ntsc.width(w, full);
-                    let resized = s.geometry != (output_w, h, ratio);
-                    s.geometry = (output_w, h, ratio);
+                    let doubled = double_field_odd(&s.machine, &s.settings);
+                    let output_h = if doubled.is_some() { h * 2 } else { h };
+                    let resized = s.geometry != (output_w, output_h, ratio);
+                    s.geometry = (output_w, output_h, ratio);
+                    let (source, stride) = match doubled {
+                        Some(odd) => {
+                            if skip {
+                                if s.interlace_size != (w, h) {
+                                    s.interlace.clear();
+                                    s.interlace_size = (0, 0);
+                                }
+                                (&[][..], w)
+                            } else {
+                                weave(frame, w, h, odd, &mut s.interlace, &mut s.interlace_size);
+                                (s.interlace.as_slice(), w)
+                            }
+                        }
+                        None => {
+                            s.interlace.clear();
+                            s.interlace_size = (0, 0);
+                            (frame, MAX_W)
+                        }
+                    };
                     let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
+                    let cursor = s.settings.gun_cursor && guns.iter().any(|g| g.aim.is_some());
                     let (video, pitch) = if skip {
                         (ptr::null(), output_w * bpp)
-                    } else if format == FORMAT_XRGB8888
-                        && !s.settings.lcd
-                        && s.settings.ntsc == ntsc::Ntsc::Disabled
-                    {
-                        // The frame buffer already holds XRGB8888 pixels: pass it
-                        // as it is. `lifecycle` keeps the machine unchanged until
-                        // the callback returns.
-                        (frame.as_ptr().cast(), MAX_W * 4)
                     } else {
-                        let ghosted;
-                        let (source, stride) = if s.settings.lcd {
-                            ghosted = ghost(frame, w, h, &mut s.lcd);
-                            (&ghosted[..], w)
+                        let (src, st) = if s.settings.lcd {
+                            ghost_into(source, stride, w, output_h, &mut s.lcd);
+                            (s.lcd.as_slice(), w)
                         } else {
-                            (frame, MAX_W)
+                            (source, stride)
                         };
-                        let pitch = if s.settings.ntsc == ntsc::Ntsc::Disabled {
-                            convert(source, stride, w, h, format, &mut s.video)
+                        let use_packed = s.settings.ntsc != ntsc::Ntsc::Disabled || cursor;
+                        if s.settings.ntsc != ntsc::Ntsc::Disabled {
+                            s.settings.ntsc.render_into(
+                                src,
+                                st,
+                                w,
+                                output_h,
+                                output_w,
+                                &mut s.packed,
+                            );
+                        } else if cursor {
+                            pack_frame_into(src, st, w, output_h, &mut s.packed);
+                        }
+                        if cursor {
+                            for (gun, color) in guns.iter().zip([0x0000ff, 0xff0000]) {
+                                if let Some((x, y)) = gun.aim_at(output_w, output_h) {
+                                    draw_crosshair(
+                                        &mut s.packed,
+                                        output_w,
+                                        x.min(output_w as i16 - 1),
+                                        y.min(output_h as i16 - 1),
+                                        color,
+                                    );
+                                }
+                            }
+                        }
+                        let (src, st) = if use_packed {
+                            (s.packed.as_slice(), output_w)
                         } else {
-                            let filtered = s.settings.ntsc.render(source, stride, w, h, output_w);
-                            convert(&filtered, output_w, output_w, h, format, &mut s.video)
+                            (src, st)
                         };
-                        (s.video.as_ptr().cast(), pitch)
+                        if format == FORMAT_XRGB8888 {
+                            // `src` already holds XRGB8888 pixels in the machine,
+                            // weave, LCD or packed scratch buffer; `lifecycle`
+                            // keeps the session unchanged until the callback returns.
+                            (src.as_ptr().cast(), st * 4)
+                        } else {
+                            let pitch = convert(src, st, output_w, output_h, format, &mut s.video);
+                            (s.video.as_ptr().cast(), pitch)
+                        }
                     };
-                    (video, pitch, output_w, h, audio, resized)
+                    (video, pitch, output_w, output_h, audio, resized)
                 })
             };
             let Some((frame, pitch, w, h, audio, resized)) = output else {
@@ -1278,6 +1500,8 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
             }
             if ok {
                 s.lcd.clear();
+                s.interlace.clear();
+                s.interlace_size = (0, 0);
                 s.halted = false;
             }
             ok
@@ -1325,7 +1549,8 @@ pub extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint)
                 let mut core = core();
                 core.ports[port as usize] = Some(device);
                 if let Some(s) = core.session.as_mut() {
-                    port_device(&mut s.machine, port as usize, device);
+                    let gun_touchscreen = s.settings.gun_touchscreen;
+                    port_device(&mut s.machine, port as usize, device, gun_touchscreen);
                 }
             }
         })
@@ -1333,7 +1558,7 @@ pub extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint)
 }
 
 /// Connect `device` (a libretro device id) to port `p` of `machine`.
-fn port_device(machine: &mut Machine, p: usize, device: c_uint) {
+fn port_device(machine: &mut Machine, p: usize, device: c_uint, gun_touchscreen: bool) {
     if let Machine::Ms(m) = machine {
         let d = match device {
             DEVICE_PADDLE => Device::Paddle,
@@ -1341,6 +1566,13 @@ fn port_device(machine: &mut Machine, p: usize, device: c_uint) {
             DEVICE_PHASER => Device::Phaser,
             DEVICE_GRAPHIC_BOARD => Device::GraphicBoard,
             DEVICE_MASTER_TAP => Device::MasterTap,
+            // Frontends without a per-game gun picker declare port 0 as a generic
+            // joypad; keep a database-selected Light Phaser active in touchscreen mode.
+            DEVICE_JOYPAD
+                if p == 0 && gun_touchscreen && m.hw.title_device == Some(Device::Phaser) =>
+            {
+                Device::Phaser
+            }
             _ => Device::Pad,
         };
         if m.hw.devices[p] != d {
@@ -1348,6 +1580,16 @@ fn port_device(machine: &mut Machine, p: usize, device: c_uint) {
         }
     }
     if let Machine::Md(g) = machine {
+        // Frontends without a per-game gun picker leave port B unassigned
+        // (`DEVICE_NONE`) for single-player launches; keep a title's calibrated
+        // Menacer/Justifiers active on port B in touchscreen mode until a real
+        // controller replaces it.
+        let title_gun = (p == 1 && device == DEVICE_NONE && gun_touchscreen)
+            .then(|| g.hw.io.gun_profile.map(|(gun, _)| gun))
+            .flatten();
+        // GPGX `NO_SYSTEM`: RetroPal declares every port it does not use
+        // as empty.
+        g.hw.io.empty[p] = device == DEVICE_NONE && title_gun.is_none();
         g.hw.io.six_button[p] = match device {
             DEVICE_PAD3 => false,
             DEVICE_PAD6 => true,
@@ -1370,7 +1612,7 @@ fn port_device(machine: &mut Machine, p: usize, device: c_uint) {
         let gun = match device {
             DEVICE_MENACER if p == 1 => Gun::Menacer,
             DEVICE_JUSTIFIERS if p == 1 => Gun::Justifiers,
-            _ => Gun::None,
+            _ => title_gun.unwrap_or(Gun::None),
         };
         let act = device == DEVICE_ACTIVATOR;
         if g.hw.io.activator[p] != act {

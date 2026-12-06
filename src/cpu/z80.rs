@@ -4,6 +4,15 @@ use crate::state::{StateReader, StateWriter};
 
 pub trait Z80Bus {
     fn read(&mut self, addr: u16) -> u8;
+    /// An opcode fetch (M1 cycle): an instruction's first byte, or the one
+    /// after a prefix. A plain read unless the bus tells them apart.
+    fn read_op(&mut self, addr: u16) -> u8 {
+        self.read(addr)
+    }
+    /// An operand fetch: an instruction's displacement or immediate byte.
+    fn read_arg(&mut self, addr: u16) -> u8 {
+        self.read(addr)
+    }
     fn write(&mut self, addr: u16, value: u8);
     fn input(&mut self, port: u16) -> u8;
     fn output(&mut self, port: u16, value: u8);
@@ -48,7 +57,8 @@ pub fn base_cycles(code: [u8; 4]) -> u32 {
                     let mut z = Z80::new();
                     z.set_bc(bc);
                     z.f = f;
-                    min = min.min(z.step(&mut Flat(mem)));
+                    // `step_inner`: without the time GPGX adds after the accesses.
+                    min = min.min(z.step_inner(&mut Flat(mem)));
                 }
                 min as u8
             })
@@ -128,21 +138,36 @@ pub struct Z80 {
     /// Level-triggered maskable interrupt line.
     pub irq: bool,
     nmi_pending: bool,
-    ei_delay: bool,
+    /// Interrupts held until the next instruction ends: `HOLD_INT` after
+    /// `EI`, `HOLD_ALL` inside a DD/FD prefix chain.
+    hold: u8,
     q: u8,
     /// MEMPTR, the internal address latch: `BIT n,(HL)` copies its high
     /// byte's bits 5 and 3 into the flags. Set as in GPGX (MAME's core).
     pub wz: u16,
     pub cycles: u64,
+    /// `gpgx-parity`: T-states GPGX adds after the instruction's accesses.
+    #[cfg(feature = "gpgx-parity")]
+    gpgx_extra: u32,
 }
 
+/// `Z80::hold` after `EI`: the maskable interrupt waits one instruction.
+const HOLD_INT: u8 = 1;
+/// `Z80::hold` after a DD/FD prefix that another prefix follows: no
+/// interrupt, not even NMI, is taken before the instruction ends.
+const HOLD_ALL: u8 = 2;
+
 impl Z80 {
+    /// Power-on: AF and SP read `$FFFF` on an NMOS Z80.
     pub fn new() -> Self {
         let mut z = Self::default();
         z.reset();
+        (z.a, z.f, z.sp) = (0xff, 0xff, 0xffff);
         z
     }
 
+    /// The /RESET line clears only PC, I, R, the interrupt state and HALT;
+    /// AF, SP and the other registers keep their values (GPGX `z80_reset`).
     pub fn reset(&mut self) {
         self.pc = 0;
         self.i = 0;
@@ -151,11 +176,8 @@ impl Z80 {
         self.iff2 = false;
         self.im = 0;
         self.halted = false;
-        self.ei_delay = false;
+        self.hold = 0;
         self.nmi_pending = false;
-        self.a = 0xff;
-        self.f = 0xff;
-        self.sp = 0xffff;
         self.wz = 0;
     }
 
@@ -193,7 +215,14 @@ impl Z80 {
     }
 
     fn fetch<B: Z80Bus>(&mut self, bus: &mut B) -> u8 {
-        let v = bus.read(self.pc);
+        let v = bus.read_arg(self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        v
+    }
+
+    /// An opcode byte (M1 cycle).
+    fn fetch_op<B: Z80Bus>(&mut self, bus: &mut B) -> u8 {
+        let v = bus.read_op(self.pc);
         self.pc = self.pc.wrapping_add(1);
         v
     }
@@ -487,24 +516,31 @@ impl Z80 {
     /// Execute one instruction or interrupt response; returns T-states.
     pub fn step<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
         let t = self.step_inner(bus);
+        #[cfg(feature = "gpgx-parity")]
+        let t = t + std::mem::take(&mut self.gpgx_extra);
         self.cycles += t as u64;
         t
     }
 
     fn step_inner<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
-        if self.nmi_pending && !self.ei_delay {
+        // `EI` holds back only the maskable interrupt (Zilog UM0080; GPGX
+        // and MAME take an NMI right after it).
+        if self.nmi_pending && self.hold != HOLD_ALL {
             self.nmi_pending = false;
             self.halted = false;
             self.iff1 = false;
+            // GPGX's MAME core does not count the acknowledge's M1 cycle.
+            #[cfg(not(feature = "gpgx-parity"))]
             self.inc_r();
             self.push(bus, self.pc);
             (self.pc, self.wz) = (0x66, 0x66);
             return 11;
         }
-        if self.irq && self.iff1 && !self.ei_delay {
+        if self.irq && self.iff1 && self.hold == 0 {
             self.halted = false;
             self.iff1 = false;
             self.iff2 = false;
+            #[cfg(not(feature = "gpgx-parity"))]
             self.inc_r();
             let vector = bus.irq_vector();
             let t = match self.im {
@@ -528,7 +564,7 @@ impl Z80 {
             self.wz = self.pc;
             return t;
         }
-        self.ei_delay = false;
+        self.hold = 0;
         if self.halted {
             self.inc_r();
             return 4;
@@ -542,18 +578,18 @@ impl Z80 {
 
     fn exec<B: Z80Bus>(&mut self, bus: &mut B, _prev_q: u8) -> u32 {
         self.inc_r();
-        let mut op = self.fetch(bus);
+        let mut op = self.fetch_op(bus);
         let mut x = Idx::Hl;
         let mut t = 0;
         if op == 0xdd || op == 0xfd {
             x = if op == 0xdd { Idx::Ix } else { Idx::Iy };
             t = 4;
-            op = self.fetch(bus);
+            op = self.fetch_op(bus);
             if op == 0xdd || op == 0xfd {
                 // Chained DD/FD prefix: act as a 4 T-state NOP and defer interrupts
                 // so an unbounded stream of prefixes cannot hang `step()`.
                 self.pc = self.pc.wrapping_sub(1);
-                self.ei_delay = true;
+                self.hold = HOLD_ALL;
                 return 4;
             }
             self.inc_r();
@@ -858,7 +894,7 @@ impl Z80 {
                     7 => {
                         self.iff1 = true;
                         self.iff2 = true;
-                        self.ei_delay = true;
+                        self.hold = HOLD_INT;
                         4
                     }
                     _ => unreachable!("CB prefix handled earlier"),
@@ -925,7 +961,7 @@ impl Z80 {
             return 19;
         }
         self.inc_r();
-        let op = self.fetch(bus);
+        let op = self.fetch_op(bus);
         let y = (op >> 3) & 7;
         let z = op & 7;
         let mem = z == 6;
@@ -952,7 +988,7 @@ impl Z80 {
 
     fn exec_ed<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
         self.inc_r();
-        let op = self.fetch(bus);
+        let op = self.fetch_op(bus);
         let xx = op >> 6;
         let y = (op >> 3) & 7;
         let z = op & 7;
@@ -1116,6 +1152,11 @@ impl Z80 {
                 let v;
                 let k;
                 if z == 2 {
+                    // GPGX charges INI and IND 4 more T-states, after the read.
+                    #[cfg(feature = "gpgx-parity")]
+                    {
+                        self.gpgx_extra = 4;
+                    }
                     v = bus.input(self.bc());
                     self.wz = step(self.bc());
                     bus.write(hl, v);
@@ -1170,7 +1211,7 @@ impl Z80 {
         w.bool(self.halted);
         w.bool(self.irq);
         w.bool(self.nmi_pending);
-        w.bool(self.ei_delay);
+        w.u8(self.hold);
         w.u8(self.q);
         w.u64(self.cycles);
         w.u16(self.wz);
@@ -1203,7 +1244,8 @@ impl Z80 {
         self.halted = r.bool();
         self.irq = r.bool();
         self.nmi_pending = r.bool();
-        self.ei_delay = r.bool();
+        // States before the prefix hold stored a bool: 1 was `EI`'s hold.
+        self.hold = r.u8().min(HOLD_ALL);
         self.q = r.u8();
         self.cycles = r.u64();
         self.wz = 0;

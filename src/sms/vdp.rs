@@ -12,8 +12,8 @@ pub enum Kind {
     Sms,
     Gg,
     /// Game Gear VDP in Master System mode: Master System colours and
-    /// screen, Game Gear power-on registers, TMS9918 modes take their
-    /// colours from the second CRAM palette.
+    /// screen, Game Gear power-on registers. As in Game Gear mode, TMS9918
+    /// modes take their colours from the second CRAM palette.
     GgSms,
 }
 
@@ -23,7 +23,7 @@ const TMS: [u32; 16] = [
     0xff7978, 0xd4c154, 0xe6ce80, 0x21b03b, 0xc95bb4, 0xcccccc, 0xffffff,
 ];
 
-/// Fixed 6-bit (BBGGRR) colours the SMS and Game Gear VDPs use for TMS9918 modes.
+/// Fixed 6-bit (BBGGRR) colours the Master System VDPs use for TMS9918 modes.
 const TMS_SMS: [u8; 16] = [
     0x00, 0x00, 0x08, 0x0c, 0x10, 0x30, 0x01, 0x3c, 0x02, 0x03, 0x05, 0x0f, 0x04, 0x33, 0x15, 0x3f,
 ];
@@ -74,6 +74,13 @@ pub struct Vdp {
     /// Active height latched at the start of the frame, as GPGX does.
     height: u16,
     pub frame: Vec<u32>,
+    /// `gpgx-parity`: a height change waiting for the next frame (GPGX
+    /// `bitmap.viewport.changed & 2`), and register 0 as GPGX's libretro
+    /// layer saw it at the end of the last frame.
+    #[cfg(feature = "gpgx-parity")]
+    resize: bool,
+    #[cfg(feature = "gpgx-parity")]
+    reg0_seen: u8,
 }
 
 impl Vdp {
@@ -125,6 +132,10 @@ impl Vdp {
             last_idx: [0x40; 256],
             height: 192,
             frame: vec![0; MAX_W * 240],
+            #[cfg(feature = "gpgx-parity")]
+            resize: false,
+            #[cfg(feature = "gpgx-parity")]
+            reg0_seen: 0,
         }
     }
 
@@ -163,8 +174,28 @@ impl Vdp {
 
     /// Latch the active height; mode changes take effect next frame.
     pub fn begin_frame(&mut self) -> u16 {
-        self.height = self.active_lines();
+        #[cfg(feature = "gpgx-parity")]
+        let resize = std::mem::take(&mut self.resize);
+        #[cfg(not(feature = "gpgx-parity"))]
+        let resize = true;
+        if resize {
+            self.height = self.active_lines();
+        }
         self.height
+    }
+
+    /// `gpgx-parity`: when register 0 changed during a Master System frame,
+    /// GPGX's libretro layer overwrites its viewport flags ("Force viewport
+    /// update when SMS border changes" in `retro_run`) and so drops a height
+    /// change made in that frame: Micro Machines, Cosmic Spacehead and
+    /// Fantastic Dizzy stay at 192 lines there, cut off, while a Master
+    /// System II shows their 224 lines.
+    #[cfg(feature = "gpgx-parity")]
+    pub fn gpgx_end_frame(&mut self, sms: bool) {
+        if sms && self.regs[0] != self.reg0_seen {
+            self.resize = false;
+        }
+        self.reg0_seen = self.regs[0];
     }
 
     /// Visible window as (x, y, width, height) inside the frame buffer.
@@ -179,6 +210,12 @@ impl Vdp {
 
     pub fn irq(&self) -> bool {
         self.frame_irq() || self.line_irq()
+    }
+
+    /// Pending line and frame interrupts.
+    #[cfg(feature = "gpgx-parity")]
+    pub fn pending(&self) -> (bool, bool) {
+        (self.line_pending, self.status & 0x80 != 0)
     }
 
     pub fn frame_irq(&self) -> bool {
@@ -213,6 +250,12 @@ impl Vdp {
 
     fn read_status_inner(&mut self, timing: Option<(u16, u8)>) -> u8 {
         self.latch = false;
+        // GPGX runs the Mega Drive's DMA-busy check on every console's
+        // status read, which clears bit 1 of the TMS fifth-sprite number.
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.status &= !2;
+        }
         let mut v = self.status | if self.regs[0] & 4 != 0 { 0x1f } else { 0 };
         self.status &= 0x1f;
         if let Some((line, hc)) = timing
@@ -281,8 +324,16 @@ impl Vdp {
             2 => {
                 let r = (v & 15) as usize;
                 let old = self.regs[r];
+                #[cfg(feature = "gpgx-parity")]
+                let mode = (self.regs[0] & 0x06) | (self.regs[1] & 0x18);
                 let d = self.first;
                 self.regs[r] = d;
+                #[cfg(feature = "gpgx-parity")]
+                if (self.regs[0] & 0x06) | (self.regs[1] & 0x18) != mode
+                    && self.active_lines() != self.height
+                {
+                    self.resize = true;
+                }
                 Some((r, old, d))
             }
             _ => None,
@@ -369,8 +420,11 @@ impl Vdp {
         let c = c as usize & 15;
         match self.kind {
             Kind::Tms => return TMS[c],
-            Kind::GgSms => return self.color(16 + c),
-            _ => {}
+            // The Game Gear VDP has no fixed TMS9918 palette: colour c is
+            // CRAM entry 16 + c, in the CRAM's own format (GPGX
+            // `color_update_m4`).
+            Kind::Gg | Kind::GgSms => return self.color(16 + c),
+            Kind::Sms => {}
         }
         let v = TMS_SMS[c] as u32;
         (((v & 3) * 85) << 16) | (((v >> 2 & 3) * 85) << 8) | ((v >> 4 & 3) * 85)
@@ -760,7 +814,10 @@ impl Vdp {
                 (true, false) => hardware,
                 (true, true) => 0,
             };
+            // `drawn`: an earlier sprite shows a pixel there. `hit`: an
+            // earlier sprite within the hardware limit has a 1 bit there.
             let mut drawn = [false; 256];
+            let mut hit = [false; 256];
             let mut collided = false;
             for (k, &[row, xpos, name, attr]) in self.obj[slot][..hardware]
                 .iter()
@@ -768,28 +825,40 @@ impl Vdp {
                 .enumerate()
                 .take(decode)
             {
+                // Colour 0 is transparent: its pixels neither show nor hide
+                // the sprites behind (GPGX `render_obj_tms`).
                 let color = attr & 15;
-                if color == 0 {
-                    // Transparent color-0 sprites do not draw, occlude, or collide (GPGX `render_obj_tms`).
-                    continue;
-                }
+                let counted = k < hardware;
                 let x = xpos as i32 - if attr & 0x80 != 0 { 32 } else { 0 };
                 let name = name as usize & if size == 16 { 0xfc } else { 0xff };
                 let row = row as usize;
                 for px in 0..size * mag {
-                    let sx = x + px as i32;
+                    let Ok(sx) = usize::try_from(x + px as i32) else {
+                        continue;
+                    };
+                    if sx >= 256 {
+                        break;
+                    }
+                    // GPGX flags a collision for any pixel of the sprite's
+                    // box over a pixel an earlier sprite shows.
+                    if cfg!(feature = "gpgx-parity") && counted && drawn[sx] {
+                        collided = true;
+                    }
                     let col = px / mag;
                     let b = self.vram[(sg + name * 8 + (col >> 3) * 16 + row) & 0x3fff];
-                    if !(0..256).contains(&sx) || b & (0x80 >> (col & 7)) == 0 {
+                    if b & (0x80 >> (col & 7)) == 0 {
                         continue;
                     }
-                    let sx = sx as usize;
-                    if drawn[sx] {
-                        collided |= k < hardware;
-                        continue;
+                    // The TMS9918A sets the coincidence flag where 1 bits of
+                    // two sprites meet, transparent sprites included.
+                    if counted {
+                        collided |= !cfg!(feature = "gpgx-parity") && hit[sx];
+                        hit[sx] = true;
                     }
-                    drawn[sx] = true;
-                    idx[sx] = 0x10 | color;
+                    if color != 0 && !drawn[sx] {
+                        drawn[sx] = true;
+                        idx[sx] = 0x10 | color;
+                    }
                 }
             }
             if collided {

@@ -69,6 +69,9 @@ pub struct Io {
     th: [bool; 2],
     latency: [u32; 2],
     pub buttons: [u16; 2],
+    /// Nothing plugged in: the console's pull-ups read every line high
+    /// (GPGX `NO_SYSTEM`), so games see no pad.
+    pub empty: [bool; 2],
     pub six_button: [bool; 2],
     /// Pad type for the automatic setting: six buttons only when the
     /// cartridge header lists `6` among its I/O devices, as in GPGX.
@@ -99,6 +102,8 @@ pub struct Io {
     pub xe_axes: [(u8, u8, u8); 2],
     xe_state: [(u8, u8, u8); 2],
     pub gun: Gun,
+    /// Preferred device and beam offsets derived from the loaded game's header.
+    pub(crate) gun_profile: Option<(Gun, (i16, i16))>,
     /// Gun aim in screen pixels (off-screen = -1000) and A/B/C/Start buttons, per gun.
     pub gun_xy: [(i16, i16); 2],
     pub gun_buttons: [u16; 2],
@@ -159,7 +164,8 @@ impl Io {
     }
 
     fn plain_pad(&self, p: usize) -> bool {
-        self.tap[p] == Tap::None
+        !self.empty[p]
+            && self.tap[p] == Tap::None
             && !(p == 1 && self.gun != Gun::None)
             && !self.activator[p]
             && !self.xe[p]
@@ -288,6 +294,36 @@ impl Io {
             (*c, *lat) = (0, 3);
         }
         *s = d;
+    }
+
+    pub(crate) fn read_gun_profile(&mut self, header: &[u8]) {
+        let field = header.get(0x150..0x180).unwrap_or_default();
+        // Titles can be padded with spaces between words in this fixed-width field.
+        let title = String::from_utf8_lossy(field);
+        let title = title.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let menacer = [
+            ("MENACER", (82, 0)),
+            ("T2 ; THE ARCADE GAME", (133, -8)),
+            ("BODY COUNT", (68, -24)),
+            ("CORPSE KILLER", (64, -8)),
+            ("CRIME PATROL", (61, 0)),
+            ("MAD DOG II THE LOST GOLD", (70, 18)),
+            ("MAD DOG MCCREE", (49, 0)),
+            ("WHO SHOT JOHNNY ROCK?", (60, 30)),
+        ];
+        self.gun_profile = if title.contains("LETHAL ENFORCERS") || title.contains("SNATCHER") {
+            let x = if title.contains("GUN FIGHTERS") {
+                24
+            } else {
+                0
+            };
+            Some((Gun::Justifiers, (x, 0)))
+        } else {
+            menacer
+                .into_iter()
+                .find(|(name, _)| title.contains(name))
+                .map(|(_, offset)| (Gun::Menacer, offset))
+        };
     }
 
     pub fn set_gun(&mut self, gun: Gun) {
@@ -470,6 +506,7 @@ impl Io {
                     0 | 1 if self.activator[p] => self.activator_read(p),
                     0 | 1 if self.xe[p] => self.xe_read(p),
                     0 | 1 if self.mouse[p] => self.mouse_read(p),
+                    0 | 1 if self.empty[p] => 0x7f,
                     0 | 1 => self.pad(p),
                     _ => 0x7f,
                 };
@@ -649,6 +686,22 @@ mod tests {
             io.write(1, tr);
         }
         assert_eq!(seq, [15, 0, 0, 1, 1, 1, 1, 0x0e, 0x0b, 0x0b, 0x0f]);
+    }
+
+    #[test]
+    fn an_empty_port_reads_every_input_line_high() {
+        let mut io = Io::new(true, false);
+        io.buttons[1] = button::A | button::LEFT;
+        // TH output low: a pad answers with its ID (left and right low).
+        io.write(5, 0x40);
+        io.write(2, 0x00);
+        assert_eq!(io.read(2), 0x23);
+        io.empty[1] = true;
+        assert_eq!(io.read(2), 0x3f, "no pad ID, no buttons");
+        io.write(2, 0x80);
+        assert_eq!(io.read(2), 0xbf, "bit 7 and outputs read the data register");
+        io.write(5, 0x00);
+        assert_eq!(io.read(2), 0xff, "TH input pulled up");
     }
 
     #[test]

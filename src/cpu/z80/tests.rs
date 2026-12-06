@@ -90,6 +90,51 @@ fn z80_im1_interrupt_waits_one_instruction_after_ei() {
 }
 
 #[test]
+fn z80_nmi_is_taken_right_after_ei_but_not_inside_a_prefix_chain() {
+    // EI; NOP: unlike INT, an NMI raised after EI is taken at once.
+    let mut bus = Ram::new(&[0xfb, 0x00], 0);
+    let mut cpu = Z80::new();
+    cpu.sp = 0x8000;
+    cpu.step(&mut bus);
+    cpu.nmi();
+    assert_eq!(cpu.step(&mut bus), 11);
+    assert_eq!((cpu.pc, Z80::read16(&mut bus, 0x7ffe)), (0x66, 1));
+    // DD; DD; NOP: the NMI waits until the prefixed NOP has ended.
+    let mut bus = Ram::new(&[0xdd, 0xdd, 0x00, 0x00], 0);
+    let mut cpu = Z80::new();
+    cpu.sp = 0x8000;
+    cpu.step(&mut bus);
+    cpu.nmi();
+    assert_eq!(cpu.step(&mut bus), 8, "DD NOP");
+    assert_eq!(cpu.pc, 3);
+    assert_eq!(cpu.step(&mut bus), 11);
+    assert_eq!((cpu.pc, Z80::read16(&mut bus, 0x7ffe)), (0x66, 3));
+}
+
+#[test]
+fn z80_reset_keeps_af_and_sp_and_interrupts_count_in_r() {
+    let mut cpu = Z80::new();
+    assert_eq!((cpu.a, cpu.f, cpu.sp), (0xff, 0xff, 0xffff), "power-on");
+    // IM 1; EI; NOP; NOP, with an interrupt waiting.
+    let mut bus = Ram::new(&[0xed, 0x56, 0xfb, 0x00, 0x00], 0);
+    (cpu.a, cpu.f, cpu.sp, cpu.irq) = (0x12, 0x34, 0x8000, true);
+    for _ in 0..4 {
+        cpu.step(&mut bus);
+    }
+    assert_eq!(cpu.pc, 0x38);
+    // Four instructions (IM 1 has two opcode fetches) and the acknowledge.
+    let ack = if cfg!(feature = "gpgx-parity") { 0 } else { 1 };
+    assert_eq!(cpu.r, 4 + ack);
+    cpu.reset();
+    assert_eq!((cpu.pc, cpu.r, cpu.iff1, cpu.im), (0, 0, false, 0));
+    assert_eq!(
+        (cpu.a, cpu.f, cpu.sp),
+        (0x12, 0x34, 0x7ffe),
+        "/RESET keeps AF and SP"
+    );
+}
+
+#[test]
 fn z80_state_round_trip() {
     let mut cpu = Z80::new();
     cpu.set_hl(0xbeef);

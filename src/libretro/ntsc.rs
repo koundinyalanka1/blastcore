@@ -24,24 +24,40 @@ impl Ntsc {
         }
     }
 
-    pub fn render(
+    pub fn render_into(
         self,
         frame: &[u32],
         stride: usize,
         width: usize,
         height: usize,
         output_width: usize,
-    ) -> Vec<u32> {
-        let mut out = Vec::with_capacity(output_width * height);
-        let mut row = vec![[0; 3]; width];
-        let mut decoded = vec![[0; 3]; width];
-        let positions: Vec<_> = (0..output_width)
-            .map(|x| {
-                let pos = x * (width - 1) * 256 / (output_width - 1);
-                (pos / 256, (pos % 256) as i32)
-            })
-            .collect();
-        for (line, src) in frame.chunks(stride).take(height).enumerate() {
+        out: &mut Vec<u32>,
+    ) {
+        let width = width.min(320);
+        let output_width = output_width.min(640);
+        out.resize(output_width * height, 0);
+        if width == 0 || output_width == 0 || height == 0 {
+            return;
+        }
+        let mut row = [[0i32; 3]; 320];
+        let mut decoded = [[0i32; 3]; 320];
+        let mut positions = [(0usize, 0usize, 0i32); 640];
+        let last_in = width - 1;
+        let last_out = (output_width - 1).max(1);
+        for (x, pos_slot) in positions[..output_width].iter_mut().enumerate() {
+            let pos = x * last_in * 256 / last_out;
+            let i = pos / 256;
+            *pos_slot = (i, (i + 1).min(last_in), (pos & 255) as i32);
+        }
+        let row = &mut row[..width];
+        let decoded = &mut decoded[..width];
+        let positions = &positions[..output_width];
+        for (line, (src, dst_line)) in frame
+            .chunks(stride)
+            .take(height)
+            .zip(out.chunks_exact_mut(output_width))
+            .enumerate()
+        {
             for (color, &pixel) in row.iter_mut().zip(src) {
                 let r = (pixel >> 16 & 255) as i32;
                 let g = (pixel >> 8 & 255) as i32;
@@ -51,7 +67,7 @@ impl Ntsc {
             }
             for (x, dst) in decoded.iter_mut().enumerate() {
                 let left = row[x.saturating_sub(1)];
-                let right = row[(x + 1).min(width - 1)];
+                let right = row[(x + 1).min(last_in)];
                 let [mut y, mut u, mut v] = row[x];
                 if self != Self::Rgb {
                     u = (left[1] + 2 * u + right[1]) / 4;
@@ -81,17 +97,28 @@ impl Ntsc {
                 *dst = [y + v, y - (77 * v + 29 * u) / 150, y + u];
             }
             // Fixed-point linear resampling with exact endpoints at either edge.
-            for &(i, fraction) in &positions {
+            for (dst, &(i, i_next, fraction)) in dst_line.iter_mut().zip(positions) {
                 let a = decoded[i];
-                let b = decoded[(i + 1).min(width - 1)];
-                let mut rgb = 0;
-                for (first, last) in a.into_iter().zip(b) {
-                    let value = first + (((last - first) * fraction) >> 8);
-                    rgb = (rgb << 8) | value.clamp(0, 255) as u32;
-                }
-                out.push(rgb);
+                let b = decoded[i_next];
+                let r = (a[0] + (((b[0] - a[0]) * fraction) >> 8)).clamp(0, 255) as u32;
+                let g = (a[1] + (((b[1] - a[1]) * fraction) >> 8)).clamp(0, 255) as u32;
+                let bl = (a[2] + (((b[2] - a[2]) * fraction) >> 8)).clamp(0, 255) as u32;
+                *dst = (r << 16) | (g << 8) | bl;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn render(
+        self,
+        frame: &[u32],
+        stride: usize,
+        width: usize,
+        height: usize,
+        output_width: usize,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.render_into(frame, stride, width, height, output_width, &mut out);
         out
     }
 }

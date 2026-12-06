@@ -25,7 +25,7 @@ struct Def {
 
 const OFF_ON: &[(&CStr, &CStr)] = &[(c"disabled", c"Disabled"), (c"enabled", c"Enabled")];
 
-const CATEGORIES: [(&CStr, &CStr, &CStr); 4] = [
+const CATEGORIES: [(&CStr, &CStr, &CStr); 5] = [
     (
         c"system",
         c"System",
@@ -36,6 +36,7 @@ const CATEGORIES: [(&CStr, &CStr, &CStr); 4] = [
         c"Video",
         c"Aspect ratio, visible area, filters and frameskip.",
     ),
+    (c"input", c"Input", c"Light guns and Mega Mouse."),
     (c"audio", c"Audio", c"Sound hardware."),
     (
         c"hacks",
@@ -152,6 +153,17 @@ const DEFS: &[Def] = &[
         default: c"disabled",
     },
     Def {
+        key: c"blastcore_render",
+        desc: c"Interlaced Mode 2 Output",
+        info: c"Output format for interlaced Mega Drive video. Single Field outputs one field per frame; Double Field weaves successive even and odd fields into a 448- or 480-line frame.",
+        category: c"video",
+        values: &[
+            (c"single field", c"Single Field"),
+            (c"double field", c"Double Field"),
+        ],
+        default: c"single field",
+    },
+    Def {
         key: c"blastcore_frameskip",
         desc: c"Frameskip",
         info: c"Skip drawing frames when the frontend's audio buffer runs low. Auto skips when an underrun is likely; Manual skips below the threshold below. Emulation itself is unchanged.",
@@ -189,6 +201,30 @@ const DEFS: &[Def] = &[
         default: c"33",
     },
     Def {
+        key: c"blastcore_gun_input",
+        desc: c"Light Gun Input",
+        info: c"Select the input device used to aim and fire a light gun.",
+        category: c"input",
+        values: &[(c"lightgun", c"Light Gun"), (c"touchscreen", c"Touchscreen")],
+        default: c"lightgun",
+    },
+    Def {
+        key: c"blastcore_gun_cursor",
+        desc: c"Show Light Gun Crosshair",
+        info: c"Mark each connected light gun's aim point on the screen.",
+        category: c"input",
+        values: OFF_ON,
+        default: c"disabled",
+    },
+    Def {
+        key: c"blastcore_invert_mouse",
+        desc: c"Invert Mouse Y-Axis",
+        info: c"Reverse vertical motion for the Mega Mouse.",
+        category: c"input",
+        values: OFF_ON,
+        default: c"disabled",
+    },
+    Def {
         key: c"blastcore_no_sprite_limit",
         desc: c"Remove Per-Line Sprite Limit",
         info: c"Draw every sprite on a line, which removes flicker. Sprite overflow and collision flags still follow the hardware, so games behave the same.",
@@ -220,8 +256,33 @@ pub(super) fn values(key: &CStr) -> Vec<&'static CStr> {
         .collect()
 }
 
+struct Categories([CoreOptionV2Category; CATEGORIES.len() + 1]);
+// SAFETY: these immutable category definitions point exclusively at static strings.
+unsafe impl Sync for Categories {}
+static V2_CATEGORIES: Categories = {
+    const EMPTY: CoreOptionV2Category = CoreOptionV2Category {
+        key: ptr::null(),
+        desc: ptr::null(),
+        info: ptr::null(),
+    };
+    let mut cats = [EMPTY; CATEGORIES.len() + 1];
+    let mut i = 0;
+    while i < CATEGORIES.len() {
+        let (key, desc, info) = CATEGORIES[i];
+        cats[i] = CoreOptionV2Category {
+            key: key.as_ptr(),
+            desc: desc.as_ptr(),
+            info: info.as_ptr(),
+        };
+        i += 1;
+    }
+    Categories(cats)
+};
+
 // Keep the actual ABI definitions in the binary. RetroPal reads them from
-// ELF relocations during its option-contract tests on the build host.
+// ELF relocations during its option-contract tests on the build host, using
+// the standard libretro options_intl -> retro_core_options_v2 -> definitions
+// pointer chain.
 struct Definitions([CoreOptionV2Definition; DEFS.len() + 1]);
 // SAFETY: these immutable definitions point exclusively at static strings.
 unsafe impl Sync for Definitions {}
@@ -263,8 +324,20 @@ static V2: Definitions = {
     Definitions(defs)
 };
 
+struct SyncOptionsV2(CoreOptionsV2);
+// SAFETY: points exclusively at immutable static category and option tables.
+unsafe impl Sync for SyncOptionsV2 {}
+static V2_OPTIONS: SyncOptionsV2 = SyncOptionsV2(CoreOptionsV2 {
+    categories: V2_CATEGORIES.0.as_ptr(),
+    definitions: V2.0.as_ptr(),
+});
+
+struct SyncOptionsV2Intl([*const CoreOptionsV2; 2]);
+// SAFETY: points exclusively at immutable static `V2_OPTIONS` and null.
+unsafe impl Sync for SyncOptionsV2Intl {}
+static V2_OPTIONS_INTL: SyncOptionsV2Intl = SyncOptionsV2Intl([&V2_OPTIONS.0, ptr::null()]);
+
 struct Tables {
-    categories: Vec<CoreOptionV2Category>,
     variables: Vec<Variable>,
     _strings: Vec<CString>,
 }
@@ -277,19 +350,6 @@ unsafe impl Sync for Tables {}
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
     TABLES.get_or_init(|| {
-        let mut categories: Vec<_> = CATEGORIES
-            .iter()
-            .map(|&(key, desc, info)| CoreOptionV2Category {
-                key: key.as_ptr(),
-                desc: desc.as_ptr(),
-                info: info.as_ptr(),
-            })
-            .collect();
-        categories.push(CoreOptionV2Category {
-            key: ptr::null(),
-            desc: ptr::null(),
-            info: ptr::null(),
-        });
         // SET_VARIABLES: "Description; default|other|...".
         let strings: Vec<CString> = DEFS
             .iter()
@@ -319,7 +379,6 @@ fn tables() -> &'static Tables {
             value: ptr::null(),
         });
         Tables {
-            categories,
             variables,
             _strings: strings,
         }
@@ -334,9 +393,13 @@ pub(super) fn declare(callback: Option<Environment>) {
     let t = tables();
     let mut version: c_uint = 0;
     if environment(callback, GET_CORE_OPTIONS_VERSION, &mut version) && version >= 2 {
+        // SAFETY: `V2_OPTIONS_INTL.0[0]` is a valid static pointer to `V2_OPTIONS.0`.
+        // The volatile load keeps the `V2_OPTIONS_INTL -> V2_OPTIONS -> V2` chain
+        // live in `.data.rel.ro` for ELF option-table auditors.
+        let v2 = unsafe { &*ptr::read_volatile(&V2_OPTIONS_INTL.0[0]) };
         let mut options = CoreOptionsV2 {
-            categories: t.categories.as_ptr(),
-            definitions: V2.0.as_ptr(),
+            categories: v2.categories,
+            definitions: v2.definitions,
         };
         if environment(callback, SET_CORE_OPTIONS_V2, &mut options) {
             return;
@@ -396,12 +459,16 @@ pub(super) struct Settings {
     pub(super) left_border: u8,
     pub(super) gg_extra: bool,
     pub(super) lcd: bool,
+    pub(super) double_field: bool,
     pub(super) ntsc: Ntsc,
     pub(super) fm: Option<bool>,
     pub(super) frameskip: Frameskip,
     /// Audio buffer occupancy (percent) below which Manual frameskip skips.
     pub(super) frameskip_threshold: c_uint,
     pub(super) no_sprite_limit: bool,
+    pub(super) gun_touchscreen: bool,
+    pub(super) gun_cursor: bool,
+    pub(super) invert_mouse: bool,
 }
 
 impl Default for Settings {
@@ -412,11 +479,15 @@ impl Default for Settings {
             left_border: 0,
             gg_extra: false,
             lcd: false,
+            double_field: false,
             ntsc: Ntsc::Disabled,
             fm: None,
             frameskip: Frameskip::Disabled,
             frameskip_threshold: 33,
             no_sprite_limit: false,
+            gun_touchscreen: false,
+            gun_cursor: false,
+            invert_mouse: false,
         }
     }
 }
@@ -465,6 +536,13 @@ impl Settings {
             Some("left & right borders") => 2,
             _ => 0,
         };
+        // GPGX falls back to pointer input on frontends without core options.
+        s.gun_touchscreen = matches!(
+            get(c"blastcore_gun_input").as_deref(),
+            None | Some("touchscreen")
+        );
+        s.gun_cursor = on(c"blastcore_gun_cursor");
+        s.invert_mouse = on(c"blastcore_invert_mouse");
         s.gg_extra = on(c"blastcore_gg_extra");
         s.fm = match get(c"blastcore_ym2413").as_deref() {
             Some("enabled") => Some(true),
@@ -479,6 +557,7 @@ impl Settings {
             _ => Ntsc::Disabled,
         };
         s.lcd = on(c"blastcore_lcd_filter");
+        s.double_field = get(c"blastcore_render").as_deref() == Some("double field");
         s.frameskip = match get(c"blastcore_frameskip").as_deref() {
             Some("auto") => Frameskip::Auto,
             Some("manual") => Frameskip::Manual,

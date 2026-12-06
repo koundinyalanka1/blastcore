@@ -22,10 +22,33 @@ struct game_info { const char *path; const void *data; size_t size; const char *
 static bool video_enabled = true;
 static unsigned null_frames;
 static unsigned pad;
+static int want_format = 1; /* 1=XRGB8888, 2=RGB565 */
+
+static bool option(const char *key, const char **value) {
+    size_t n = strlen(key);
+    static char buf[256];
+    for (const char *e = getenv("OPTS"); e && *e;) {
+        const char *semi = strchr(e, ';');
+        size_t len = semi ? (size_t)(semi - e) : strlen(e);
+        const char *eq = memchr(e, '=', len);
+        if (eq && (size_t)(eq - e) == n && !strncmp(e, key, n)) {
+            snprintf(buf, sizeof buf, "%.*s", (int)(len - n - 1), eq + 1);
+            *value = buf;
+            return true;
+        }
+        e = semi ? semi + 1 : NULL;
+    }
+    *value = NULL;
+    return false;
+}
 
 static bool env(unsigned cmd, void *data) {
     switch (cmd) {
-    case 10: return *(int *)data == 1; /* SET_PIXEL_FORMAT: XRGB8888 only */
+    case 15: { /* GET_VARIABLE */
+        struct { const char *key, *value; } *v = data;
+        return option(v->key, &v->value);
+    }
+    case 10: return *(int *)data == want_format; /* SET_PIXEL_FORMAT */
     case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
     case 47 | 0x10000: *(int *)data = video_enabled ? 3 : 2; return true; /* GET_AUDIO_VIDEO_ENABLE */
     default: return false;
@@ -49,6 +72,7 @@ static double now(void) {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s core.so rom [frames]\n", argv[0]); return 2; }
+    if (getenv("FMT") && !strcmp(getenv("FMT"), "rgb565")) want_format = 2;
     int frames = argc > 3 ? atoi(argv[3]) : 3000;
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 2; }

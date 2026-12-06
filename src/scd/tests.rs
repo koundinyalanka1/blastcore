@@ -389,3 +389,212 @@ fn scd_1m_views_registers_cd_scan_cue_bom_and_constant_state_size() {
     s.clock_devices(CDD_PERIOD);
     assert!(s.hw.cd.lba > lba_before);
 }
+
+#[test]
+fn without_a_disc_the_drive_answers_from_an_empty_toc() {
+    let mut s = Scd::new(&[0; 0x200], 53_693_175);
+    // Power-on (GPGX `scd_reset`): RS0-RS8 clear with a valid checksum, and
+    // the H-INT vector reads $FFFF.
+    let rs: [u8; 10] = std::array::from_fn(|i| reg(&mut s, 0x38 + i as u32));
+    assert_eq!(rs, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f]);
+    assert_eq!([s.hw.main_read8(0x72), s.hw.main_read8(0x73)], [0xff, 0xff]);
+    // Stop reports CD_STOP once; status reads then give NO_DISC and keep RS1-RS8.
+    assert_eq!(
+        cdd(&mut s, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0])[..2],
+        [cd::CD_STOP, 0x0f]
+    );
+    let no_disc = [cd::NO_DISC, 0x0f, 0, 0, 0, 0, 0, 0, 0, 5];
+    assert_eq!(cdd(&mut s, [0; 10]), no_disc);
+    // The TOC: 00:02:00 long, tracks 01-00, and no track 1.
+    let toc = |s: &mut Scd, n| cdd(s, [2, 0, 0, n, 1, 0, 0, 0, 0, 0])[..9].to_vec();
+    assert_eq!(toc(&mut s, 3), [cd::NO_DISC, 3, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(toc(&mut s, 4), [cd::NO_DISC, 4, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(toc(&mut s, 5), [cd::NO_DISC, 0x0f, 0, 0, 0, 0, 0, 0, 0]);
+    // Play seeks, then ends at once: there is nothing to read.
+    assert_eq!(
+        cdd(&mut s, [3, 0, 0, 0, 0, 2, 0, 0, 0, 0])[..2],
+        [cd::CD_SEEK, 0x0f]
+    );
+    for _ in 0..20 {
+        s.clock_devices(CDD_PERIOD);
+    }
+    assert_eq!(cdd(&mut s, [0; 10])[0], cd::CD_END);
+}
+
+#[test]
+fn the_cd_unit_model_follows_the_boot_rom_name() {
+    let unit = |name: &[u8; 16]| {
+        let mut bios = vec![0u8; 0x200];
+        bios[0x120..0x130].copy_from_slice(name);
+        Scd::new(&bios, 53_693_175)
+    };
+    // The CDX's LC89513K has 32 controller registers; the upper 16 read $FF.
+    let mut s = unit(b"CDX BOOT ROM    ");
+    assert_eq!(s.hw.cd.model, cd::Model::Cdx);
+    wreg(&mut s, 5, 0x1f);
+    assert_eq!((reg(&mut s, 7), s.hw.cd.ar), (0xff, 0));
+    let mut s = unit(b"SEGA-CD BOOT ROM");
+    wreg(&mut s, 5, 0x1f);
+    assert_eq!(s.hw.cd.ar, 0x0f);
+    // WonderMega: a 7-bit volume in the upper byte.
+    let mut s = unit(b"WONDER-MEGA BOOT");
+    SubBus(&mut s.hw).write16(0xff_8034, 0x7fff);
+    assert_eq!(s.hw.cd.fader[1], 1024);
+    SubBus(&mut s.hw).write16(0xff_8034, 0x40ff);
+    assert_eq!(s.hw.cd.fader[1], 516);
+    // WonderMega M2: bit 0 clear sets a bit-reversed attenuation.
+    let mut s = unit(b"WONDERMEGA2 BOOT");
+    SubBus(&mut s.hw).write16(0xff_8034, 0x0200);
+    assert_eq!(s.hw.cd.fader[1], 507);
+    SubBus(&mut s.hw).write16(0xff_8034, 0x0300);
+    assert_eq!(s.hw.cd.fader[1], 507, "a command, not a volume");
+    SubBus(&mut s.hw).write16(0xff_8034, 0xfe00);
+    assert_eq!(s.hw.cd.fader[1], 0);
+}
+
+#[cfg(any(feature = "libretro", feature = "player"))]
+#[test]
+fn a_boot_rom_loaded_as_content_starts_a_mega_cd_without_a_disc() {
+    let mut rom = BOOT.to_vec();
+    rom.resize(rom.len().max(0x200), 0);
+    rom[0x180..0x182].copy_from_slice(b"BR");
+    let Some(crate::machine::Machine::Md(g)) =
+        crate::machine::Machine::load(&rom, Some("bios.bin"))
+    else {
+        panic!("not a Mega Drive");
+    };
+    let s = g.hw.scd.as_ref().expect("Mega-CD hardware");
+    assert!(s.hw.cd.disc.is_none());
+    assert_eq!(s.hw.bios[..], rom[..]);
+    rom[0x180..0x182].copy_from_slice(b"GM");
+    let Some(crate::machine::Machine::Md(g)) =
+        crate::machine::Machine::load(&rom, Some("game.bin"))
+    else {
+        panic!("not a Mega Drive");
+    };
+    assert!(g.hw.scd.is_none());
+}
+
+#[test]
+fn a_wave_track_in_a_cue_plays_its_data_chunk() {
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+    wav.extend([1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 16, 0]);
+    // An odd-sized chunk is padded to an even length.
+    wav.extend(b"LIST\x03\0\0\0abc\0data");
+    wav.extend(4704u32.to_le_bytes());
+    let pcm: Vec<u8> = (0..4704u32).map(|i| (i * 7) as u8).collect();
+    wav.extend(&pcm);
+    let cue = "FILE \"game.iso\" BINARY\n TRACK 01 MODE1/2048\n  INDEX 01 00:00:00\n\
+               FILE \"song.wav\" WAVE\n TRACK 02 AUDIO\n  INDEX 01 00:00:00\n";
+    let open = |raw: bool| {
+        let (wav, pcm) = (&wav, &pcm);
+        move |name: &str| match name {
+            "game.iso" => Some(vec![0; 2048 * 4]),
+            "song.wav" if raw => Some(pcm.clone()),
+            "song.wav" => Some(wav.clone()),
+            _ => None,
+        }
+    };
+    let disc = Disc::cue(cue, open(false)).unwrap();
+    assert_eq!((disc.tracks[1].start, disc.tracks[1].end), (4, 6));
+    let mut frame = [0; 2352];
+    disc.audio(1, 5, &mut frame);
+    assert_eq!(frame[..], pcm[2352..]);
+    // Raw PCM declared as WAVE plays as it is.
+    let disc = Disc::cue(cue, open(true)).unwrap();
+    disc.audio(1, 4, &mut frame);
+    assert_eq!(frame[..], pcm[..2352]);
+}
+
+/// Sub-CPU program at PRG-RAM `$100`: count loop passes until the main
+/// CPU's flag (`$FF800E`) is set, then store the count at `$200`.
+const FLAG_WAIT: [u8; 20] = [
+    0x70, 0x00, // MOVEQ #0,D0
+    0x52, 0x80, // ADDQ.L #1,D0
+    0x4a, 0x39, 0x00, 0xff, 0x80, 0x0e, // TST.B $FF800E
+    0x67, 0xf6, // BEQ.S *-8
+    0x23, 0xc0, 0x00, 0x00, 0x02, 0x00, // MOVE.L D0,$200
+    0x60, 0xfe, // BRA.S *
+];
+
+#[test]
+fn the_sub_cpu_sees_a_main_cpu_write_when_it_happens() {
+    let passes = |at: u32| {
+        let mut s = Scd::new(&[0; 0x200], 53_693_175);
+        s.hw.prg[..8].copy_from_slice(&[0, 0, 0x80, 0, 0, 0, 1, 0]);
+        s.hw.prg[0x100..0x114].copy_from_slice(&FLAG_WAIT);
+        s.main_write8_at(0xa1_2001, 1, 0); // release /RESET, no bus request
+        s.main_write8_at(0xa1_200e, 1, at);
+        s.run(3420);
+        u32::from_be_bytes(s.hw.prg[0x200..0x204].try_into().unwrap())
+    };
+    // The sub-CPU runs up to the write before it sees the flag, so the
+    // count follows the write's time: a pass is 34 sub-CPU cycles, 146 main
+    // clocks. (Run after the main CPU's line, it would count 1 for both.)
+    assert_eq!((passes(400), passes(3000)), (4, 22));
+}
+
+#[test]
+fn the_peripheral_reset_clears_the_cd_hardware_but_not_the_communication() {
+    let mut s = Scd::new(&[0; 0x200], 53_693_175);
+    wreg(&mut s, 0x31, 5);
+    wreg(&mut s, 0x33, 0x3c);
+    wreg(&mut s, 0x35, 0x40);
+    s.hw.pending = 0x3e;
+    s.clock_devices(TICK * 3);
+    wreg(&mut s, 0x20, 0x12);
+    wreg(&mut s, 0x0f, 0x34);
+    s.hw.main_write8(0xa1_2010, 0x56);
+    wreg(&mut s, 0x03, 0x04); // 1M mode
+    wreg(&mut s, 0x01, 0);
+    assert_eq!(
+        (reg(&mut s, 0x31), reg(&mut s, 0x33), s.hw.pending),
+        (0, 0, 0)
+    );
+    assert_eq!((reg(&mut s, 0x0c), reg(&mut s, 0x0d)), (0, 0), "stopwatch");
+    assert_eq!(
+        (reg(&mut s, 0x0a), reg(&mut s, 0x0b)),
+        (0xff, 0xff),
+        "DMA address"
+    );
+    assert_eq!(s.hw.cd.fader, [0x400; 2]);
+    assert_eq!(reg(&mut s, 0x01), 1);
+    let kept = [reg(&mut s, 0x20), reg(&mut s, 0x0f), reg(&mut s, 0x10)];
+    assert_eq!(kept, [0x12, 0x34, 0x56]);
+    assert!(s.hw.mode1m);
+}
+
+#[cfg(any(feature = "libretro", feature = "player"))]
+#[test]
+fn a_cartridge_takes_the_mega_cd_for_its_header_or_a_cue_beside_it() {
+    use crate::machine::Machine;
+    let dir = std::env::temp_dir().join(format!("blastcore-mode1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bios_CD_U.bin"), BOOT).unwrap();
+    let cart = |io: &[u8; 4], name: &str| {
+        let mut rom = vec![0u8; 0x2_0000];
+        rom[..8].copy_from_slice(&[0, 0xff, 0xfe, 0, 0, 0, 2, 0]);
+        rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        rom[0x190..0x194].copy_from_slice(io);
+        rom[0x1f0] = b'U';
+        let path = dir.join(name);
+        std::fs::write(&path, &rom).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let mut m = Machine::load(&rom, Some(&path)).unwrap();
+        m.attach_cd(Some(&path), &dir);
+        let Machine::Md(g) = m else {
+            panic!("not a Mega Drive")
+        };
+        g.hw.scd.map(|s| (s.mode1, s.hw.cd.disc.is_some()))
+    };
+    assert_eq!(cart(b"JC  ", "a.bin"), Some((true, false)));
+    assert_eq!(cart(b"J   ", "b.bin"), None);
+    let iso = "FILE \"b.iso\" BINARY\n TRACK 01 MODE1/2048\n  INDEX 01 00:00:00\n";
+    std::fs::write(dir.join("b.iso"), vec![0; 2048 * 2]).unwrap();
+    std::fs::write(dir.join("b.cue"), iso).unwrap();
+    assert_eq!(cart(b"J   ", "b.bin"), Some((true, true)));
+    // A MegaSD cue (REM LOOP) is not for the Mega-CD.
+    std::fs::write(dir.join("b.cue"), format!("REM LOOP\n{iso}")).unwrap();
+    assert_eq!(cart(b"J   ", "b.bin"), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

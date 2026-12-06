@@ -1308,7 +1308,9 @@ impl M68000 {
             }
             // The 68000 performs one extra word read after the transfer.
             self.rd(bus, addr, 2)?;
-            if mode == 3 && list & (1 << (8 + r)) == 0 {
+            // (An)+ ends with the incremented address even when An is in the
+            // list: the loaded value is lost (68000 manual, SingleStepTests).
+            if mode == 3 {
                 self.a[r] = addr;
             }
         } else {
@@ -1388,7 +1390,10 @@ impl M68000 {
             if mode == 0 {
                 self.cycles += if t { 2 } else { 0 };
             } else {
-                self.read_op(bus, dst, 1)?;
+                // The 68000 reads a memory destination before writing it. As
+                // for CLR, that read is not modelled (as in GPGX): on the Mega
+                // Drive's Z80 bus it would add a second wait cycle, and sound
+                // drivers that set Z80 flags with ST would drift from GPGX.
                 self.cycles += 4 + Self::ea_time(mode, reg, false);
             }
             return self.write_op(bus, dst, 1, if t { 0xff } else { 0 });
@@ -1528,11 +1533,20 @@ impl M68000 {
         self.cycles += Self::ea_time(mode, reg, false);
         let dividend = self.d[rx];
         if s == 0 {
-            self.sr &= !(V | C | N | Z);
-            if !signed {
-                self.flag(N, dividend & 0x8000_0000 != 0);
+            // GPGX clears only C (diagnostic builds); the 68000 also sets N
+            // and Z (SingleStepTests).
+            #[cfg(feature = "gpgx-parity")]
+            {
+                self.sr &= !C;
             }
-            self.flag(Z, true);
+            #[cfg(not(feature = "gpgx-parity"))]
+            {
+                self.sr &= !(V | C | N | Z);
+                if !signed {
+                    self.flag(N, dividend & 0x8000_0000 != 0);
+                }
+                self.flag(Z, true);
+            }
             // Divide by zero takes 38 cycles plus EA time (GPGX, M68000UM).
             self.trap(bus, 5, 34);
             return Ok(());
@@ -1542,11 +1556,18 @@ impl M68000 {
             let dv = dividend as i32;
             let sv = s as u16 as i16 as i32;
             self.cycles += divs_cycles(dv, sv as i16);
+            // GPGX gives $80000000 / -1 a zero quotient instead of an
+            // overflow (diagnostic builds).
+            #[cfg(feature = "gpgx-parity")]
+            if dividend == 0x8000_0000 && sv == -1 {
+                self.d[rx] = 0;
+                self.sr = self.sr & !(N | V) | Z;
+                return Ok(());
+            }
             let q = (dv as i64) / (sv as i64);
             let rem = (dv as i64) % (sv as i64);
             if q > i64::from(i16::MAX) || q < i64::from(i16::MIN) {
-                self.sr |= V | N;
-                self.sr &= !Z;
+                self.overflow_flags();
                 return Ok(());
             }
             let q = q as u32 & 0xffff;
@@ -1559,8 +1580,7 @@ impl M68000 {
             let q = dividend / s;
             let rem = dividend % s;
             if q > 0xffff {
-                self.sr |= V | N;
-                self.sr &= !Z;
+                self.overflow_flags();
                 return Ok(());
             }
             self.d[rx] = (rem << 16) | q;
@@ -1569,6 +1589,16 @@ impl M68000 {
             self.flag(N, q & 0x8000 != 0);
         }
         Ok(())
+    }
+
+    /// A divide overflow sets V and N and clears Z (SingleStepTests); GPGX
+    /// leaves Z as it was (diagnostic builds).
+    fn overflow_flags(&mut self) {
+        self.sr |= V | N;
+        #[cfg(not(feature = "gpgx-parity"))]
+        {
+            self.sr &= !Z;
+        }
     }
 
     fn bcd<B: M68kBus>(

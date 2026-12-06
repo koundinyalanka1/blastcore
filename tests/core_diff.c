@@ -40,6 +40,11 @@
  * that reads a light gun on port 1 (Light Phaser games) gets the trigger from
  * button 1 (B), aux A from button 2 (A), Start from Start, and an aim that
  * sweeps the screen (aim() below).
+ * PORTS="d0,d1,..." declares each port's libretro device to both cores after
+ * loading, as frontends do (RetroPal declares all four ports on every load:
+ * PORTS=1,0,0,0 for one player). Unset, no port is declared and each core
+ * keeps its own default, which in GPGX includes the light gun it picks from
+ * the cartridge header (Menacer and Justifier games).
  * INPUT="first-last:id;..." replaces the script and holds RetroPad button `id`
  * (0 B, 1 Y, 2 Select, 3 Start, 4-7 Up/Down/Left/Right, 8 A, 9 X, 10 L, 11 R)
  * for those frames.
@@ -83,10 +88,11 @@ struct core {
     bool (*load)(const struct game_info *);
     void *(*mem)(unsigned);
     size_t (*memsize)(unsigned);
+    void (*set_port)(unsigned, unsigned);
     int format;
     bool md_levels; /* 8-bit output spreads Mega Drive levels 0-14 over 0-255 */
     unsigned w, h;
-    uint16_t px[320 * 240]; /* 4-bit levels: r | g << 4 | b << 8 */
+    uint16_t px[320 * 480]; /* 4-bit levels: r | g << 4 | b << 8 */
     /* audio */
     double rate;
     float hist[HIST][2];      /* high-passed samples */
@@ -100,19 +106,28 @@ struct core {
 };
 static struct core cores[2];
 static struct core *cur;
-static const char *sysdir = "target";
+static bool touchscreen;
+static const char *render_mode;
+static const char *sysdir = "target"; /* SYSTEM_DIR overrides */
 
 /* Core options are left at the cores' defaults (no value), except the light
- * gun input: GPGX reads a missing value as "touchscreen", while a frontend
- * passes the option's declared default, "lightgun". */
+ * gun input (GPGX reads a missing value as "touchscreen", while a frontend
+ * passes the option's declared default, "lightgun") and optional RENDER. */
 static bool env(unsigned cmd, void *data) {
     switch (cmd) {
     case 15: { /* GET_VARIABLE */
         struct { const char *key, *value; } *v = data;
         size_t n = strlen(v->key);
-        bool gun = n >= 10 && !strcmp(v->key + n - 10, "_gun_input");
-        v->value = gun ? "lightgun" : NULL; /* GPGX reuses one struct for every key */
-        return gun;
+        if (n >= 10 && !strcmp(v->key + n - 10, "_gun_input")) {
+            v->value = touchscreen ? "touchscreen" : "lightgun";
+            return true;
+        }
+        if (render_mode && n >= 7 && !strcmp(v->key + n - 7, "_render")) {
+            v->value = render_mode;
+            return true;
+        }
+        v->value = NULL; /* GPGX reuses one struct for every key */
+        return false;
     }
     case 10: cur->format = *(int *)data; return true;
     case 9: case 31: *(const char **)data = sysdir; return true;
@@ -123,7 +138,7 @@ static bool env(unsigned cmd, void *data) {
 static void video(const void *data, unsigned w, unsigned h, size_t pitch) {
     if (!data) return;
     cur->w = w; cur->h = h;
-    for (unsigned y = 0; y < h && y < 240; ++y)
+    for (unsigned y = 0; y < h && y < 480; ++y)
         for (unsigned x = 0; x < w && x < 320; ++x) {
             const uint8_t *row = (const uint8_t *)data + y * pitch;
             unsigned r, g, b;
@@ -354,6 +369,14 @@ static int16_t aim(unsigned n, unsigned period) {
 }
 static int16_t input(unsigned port, unsigned device, unsigned index, unsigned id) {
     (void)index;
+    if (touchscreen && device == 6 && port <= 2) { /* Phaser, Menacer or either Justifier */
+        switch (id) {
+        case 0: return aim(frame_now, 240);
+        case 1: return aim(frame_now, 180);
+        case 2: case 3: return pad_now >> PB & 1; /* pressed, one contact */
+        default: return 0;
+        }
+    }
     if (!port && (device & 0xff) == 4) { /* RETRO_DEVICE_LIGHTGUN */
         switch (id) {
         case 2: return pad_now >> PB & 1;     /* trigger: button 1 */
@@ -385,13 +408,20 @@ static void dump(const struct core *c, const char *who, unsigned n) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
     fprintf(f, "P6 %u %u 255\n", c->w, c->h);
-    for (unsigned y = 0; y < c->h && y < 240; ++y)
+    for (unsigned y = 0; y < c->h && y < 480; ++y)
         for (unsigned x = 0; x < c->w && x < 320; ++x) {
             uint16_t p = c->px[y * 320 + x];
             uint8_t rgb[3] = {(uint8_t)((p & 15) * 17), (uint8_t)((p >> 4 & 15) * 17), (uint8_t)((p >> 8 & 15) * 17)};
             fwrite(rgb, 1, 3, f);
         }
     fclose(f);
+    /* The work RAM beside the frame, as the core exposes it. */
+    uint8_t *ram = c->mem(2);
+    snprintf(path, sizeof path, "%s/%s_%u.ram", getenv("DUMP_DIR") ? getenv("DUMP_DIR") : ".", who, n);
+    if (ram && (f = fopen(path, "wb"))) {
+        fwrite(ram, 1, c->memsize(2), f);
+        fclose(f);
+    }
 }
 
 static void open_core(struct core *c, const char *path) {
@@ -404,6 +434,7 @@ static void open_core(struct core *c, const char *path) {
     S(init, "retro_init"); S(run, "retro_run"); S(deinit, "retro_deinit");
     S(load, "retro_load_game"); S(mem, "retro_get_memory_data"); S(memsize, "retro_get_memory_size");
     S(av, "retro_get_system_av_info");
+    S(set_port, "retro_set_controller_port_device");
     cur = c;
     c->set_env(env); c->set_video((void *)video); c->set_audio((void *)sample);
     c->set_batch((void *)batch); c->set_poll((void *)poll); c->set_input((void *)input);
@@ -424,6 +455,10 @@ int main(int argc, char **argv) {
     size_t len = fread(rom, 1, sizeof rom, f);
     fclose(f);
     unsigned frames = (unsigned)atoi(argv[4]);
+    const char *gun_input = getenv("GUN_INPUT");
+    touchscreen = gun_input && !strcmp(gun_input, "touchscreen");
+    render_mode = getenv("RENDER");
+    if (getenv("SYSTEM_DIR")) sysdir = getenv("SYSTEM_DIR");
     struct game_info g = { argv[3], rom, len, NULL };
     /* Our core runs .sms, .gg, .sg and .sc content on the Master System VDP
      * and everything else on the Mega Drive VDP (src/machine.rs). */
@@ -443,6 +478,16 @@ int main(int argc, char **argv) {
         open_core(c, argv[1 + i]);
         cur = c;
         if (!c->load(&g)) { fprintf(stderr, "load failed in %s\n", argv[1 + i]); return 2; }
+        if (getenv("PORTS")) {
+            const char *p = getenv("PORTS");
+            for (unsigned port = 0; *p; ++port) {
+                char *end;
+                unsigned long d = strtoul(p, &end, 0);
+                if (end == p) break;
+                c->set_port(port, (unsigned)d);
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
         struct av_info av = {0};
         c->av(&av);
         c->rate = av.rate > 0 ? av.rate : 44100;
@@ -468,7 +513,11 @@ int main(int argc, char **argv) {
 
         unsigned diff = 0, first = 0;
         if (a->w != b->w || a->h != b->h) diff = 1;
-        else for (unsigned i = 0; i < 320 * 240; ++i) if (a->px[i] != b->px[i]) { if (!diff) first = i; ++diff; }
+        else {
+            unsigned h = a->h < 480 ? a->h : 480;
+            for (unsigned i = 0; i < 320 * h; ++i)
+                if (a->px[i] != b->px[i]) { if (!diff) first = i; ++diff; }
+        }
         if (diff) {
             if (!v_first) v_first = n;
             if (v_bad++ < 5)

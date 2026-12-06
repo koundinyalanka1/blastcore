@@ -144,16 +144,39 @@ that needs a real ROM, RetroPal or a device is qualified in M14o.
 | M14g · Sound options | YM2413 FM on Master System and Mark III, including Japanese ports, export board, instrument ROM, user patches and rhythm. | Authored test ROM, register scripts and state replay. Real-game listening is M14o. | FM implemented. RetroPal drops its default audio filter push. Other mixer options are outside the swap. |
 | M14h · Saves | Blastcore keeps its native battery and state formats. RetroPal preserves legacy files separately. Serial EEPROM boards (24Cxx I2C: X24C01, X24C02, 24C02, 24C04, 24C08, 24C16, 24C65 across EA, Sega, Acclaim 16M/32M and Codemasters mappers + header fallback), saved through `SAVE_RAM`. J-Cart (two extra pads on the cartridge). | Native battery round trips on real SRAM and EEPROM games (T3) and authored EEPROM protocol tests. | Core I2C EEPROM, J-Cart and cartridge SRAM DB implemented and verified on authored tests and 25 commercial ROMs (Mega Drive state v17); on-device RetroPal persistence qualification is in M14o |
 | M14i · Cartridges and boot | Extensions `mdx` (decoded), `68k`, `sgd`, `bms`. Master System mappers: the Korean boards, MSX 8 KiB, 4-Pak All Action, Zemina and the rest of GPGX's list; SG-1000 RAM expansion boards. SVP (Virtua Racing). Lock-on: Sonic & Knuckles (`sk.bin`, `sk2chip.bin`), then the Game Genie and Action Replay devices (user-supplied ROMs). Realtec and the unlicensed Mega Drive mappers and protection chips GPGX handles. The `bios` option (TMSS, Master System and Game Gear BIOS from the system directory). `system_hw` details: Master System cartridges on a Mega Drive (Power Base Converter), Game Gear in Master System mode, Master System 1 and Mark III VDP differences. GPGX's ROM database (PAL-only titles, region, FM and peripheral detection). | An authored or permitted test per board; the same database decision as GPGX per listed checksum; S&K lock-on boots with the user's files. | SVP done 2026-12-05: Virtua Racing (all three dumps) identical to GPGX over 10,000 frames. The rest open |
-| M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Open |
-| M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Load states without copying the cartridge ROM, since rewind loads one every few frames. Cut the frame time for low-end Android and 32-bit ARM TVs without changing any output. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; speed-ups identical in every output bit (`scripts/check-exact.sh`); interlace output height; overclock stays deterministic. | State loads copy no ROM (Mega Drive save 6–11 µs, load 14–21 µs). Mega Drive frame time halved with identical output (2026-12-05). Skipped frames run without drawing, with every frame's state identical to a drawn run (2026-12-05). Open: double field, overclock |
+| M14j · Input options | `gun_input` touchscreen (the pointer aims and fires light guns, which phones need), `gun_cursor` crosshair, `invert_mouse`, and GPGX's per-game light-gun offsets. | libretro tests with pointer input; the crosshair is drawn at the aim point. | Core and RetroPal touch forwarding complete and verified in T4/T5 (Android emulator, iPhone & iPad simulators, 2026-12-06). Physical-device gameplay (T6) remains open. |
+| M14k · Speed and render modes | Skip VDP rendering on frames that frameskip drops, keeping the sprite overflow and collision flags. Load states without copying the cartridge ROM, since rewind loads one every few frames. Cut the frame time for low-end Android and 32-bit ARM TVs without changing any output. `render` double field (interlace mode 2 at 448 lines). `overclock` 100–500%. | A run with skipped frames leaves RAM and state identical to a fully rendered run; state load time measured before and after; speed-ups identical in every output bit (`scripts/check-exact.sh`); interlace output height; overclock stays deterministic. | State loads copy no ROM (Mega Drive save 6–11 µs, load 14–21 µs). Mega Drive frame time halved with identical output (2026-12-05). Skipped frames run without drawing, with every frame's state identical to a drawn run (2026-12-05). `blastcore_render=double field` (448/480 lines), filter/pack optimizations (−28% to −33% filter cost), RetroPal UI exposure, and Sonic 2 / T5 emulator & simulator verification done 2026-12-06. Open: physical TV/device checks (T6), `overclock` |
 | M14l · Sega CD extras | CHD images; `m3u` playlists and the disk control interface; `system_bram` (per BIOS or per game), `cart_bram` and `cart_size` (backup RAM cartridge); `cdda_volume`, `pcm_volume`; `add_on` (MegaSD/MSU-MD CD audio for cartridge games); the M10 gaps real discs need (mode-2 sectors, subcode, 1M dot and cell views). CHD needs a dependency decision first: the crate has none, so either an in-tree reader or a reviewed pure-Rust crate under a compatible licence. | Synthetic discs and playlists; backup RAM file names and contents as GPGX; MSU-MD with an authored test. | Open |
-| M14m · 44.1 kHz output | Resample the mix to 44.1 kHz in the libretro core. | Needed only if T5 shows Android or iOS mishandling the native rates (53,267 Hz Mega Drive, 44,744 Hz Master System). | Contingent on T5 |
-| M14n · RetroPal branch | The RetroPal change list in docs/RETROPAL.md. Also confirm that RetroPal keeps cheats identical on both netplay devices (or disables them there) and blocks them in RetroAchievements hardcore. | RetroPal's T4 suites pass on the branch. | Integrated on `blastcore-integration` at `1313a97`. T4 passed. Netplay and hardcore qualification remain open. |
-| M14o · Qualification and release | T3 differential on real ROMs (frames, RAM, `SAVE_RAM`, a known code per cheat format); the T5 checklist on the Android emulator and iOS simulator; T6 devices, including a 32-bit ARM TV; the publisher's rights sign-off. | Gates G3 and G4. | Needs the user's ROMs in `retropal_test_roms` |
+| M14m · 44.1 kHz output | Resample the mix to 44.1 kHz in the libretro core. | Needed only if T5 shows Android or iOS mishandling the native rates (53,267 Hz Mega Drive, 44,744 Hz Master System). | Not needed per T5 (2026-12-06): Android OpenSL ES (`SLPlaybackRateItf`) and iOS CoreAudio (`AudioConverter`/`AudioQueue`) both play native 53,267 Hz and 44,744 Hz cleanly with 0 underruns/errors; kept only as a T6 32-bit TV contingency. |
+| M14n · RetroPal branch | The RetroPal change list in docs/RETROPAL.md. Also confirm that RetroPal keeps cheats identical on both netplay devices (or disables them there) and blocks them in RetroAchievements hardcore. | RetroPal's T4 suites pass on the branch. | Integrated on `blastcore-integration` (T4: 1,247 Flutter, 123 Python, 14 CTest passed; T5 Android emulator & iPhone/iPad simulators passed 2026-12-06). Pin bump, two-device netplay and T6 physical devices remain open. |
+| M14o · Qualification and release | T3 differential on real ROMs (frames, RAM, `SAVE_RAM`, a known code per cheat format); the T5 checklist on the Android emulator and iOS simulator; T6 devices, including a 32-bit ARM TV; the publisher's rights sign-off. | Gates G3 and G4. | T5 passed on Android 16 arm64 emulator, iPhone 18 Pro and iPad Pro 13-inch (M5) simulators (2026-12-06). T6 physical devices (phone, iPhone, iPad, 32-bit ARM TV) and release pin bump remain open. |
 
 **Order of work.** M14f and M14g complete RetroPal's option set (G2). Then come
-M14h (EEPROM blocks G3) and the M14k render skip, both done. M14n is on its integration branch. M14o needs the user’s real ROMs. M14i, M14j and
-M14l finish GPGX parity; M14m happens only if T5 needs it.
+M14h (EEPROM blocks G3) and the M14k render skip, both done. M14n is on its integration branch. M14o needs the user’s real ROMs. M14i and M14l continue GPGX parity after M14j; M14m happens only if T5 needs it.
+
+### RetroPal graphics, gameplay and audio quality plan
+
+Compare each candidate with the currently pinned Blastcore build in the same
+RetroPal build, on the same device, using the same ROM, input recording, display
+mode and audio route. Record the core and frontend revisions. Use GPGX to
+investigate emulation differences. Use the device comparison to judge what the
+player sees, hears and feels. The thresholds below are proposed release targets.
+
+| Order | Work | Acceptance evidence |
+| --- | --- | --- |
+| 1. Recover interlaced picture detail (M14k) | Add opt-in `blastcore_render=double field` and retain the `single field` default. Combine successive fields for 448- or 480-line output. Expose the choice in RetroPal’s Mega Drive Console Options when it pins the supporting core. | An authored pattern places distinct colours on known even and odd rows. Check both field orders, mode changes, skipped frames and rewind. Check that the original display aspect, audio sample count, game RAM and input replay agree across modes. Capture Sonic 2 split-screen in motion as well as stills to judge detail and combing. |
+| 2. Tune scaling and frame pacing | Compare RetroPal’s existing nearest and sharp-bilinear paths at phone, tablet and 1080p TV sizes. Use scrolling tiles, small text and Game Gear sprites. Measure the cost of NTSC, LCD and double-field options separately before choosing device defaults. | Save matched screenshots and scrolling captures. Check pixel aspect, cropping, text legibility and shimmer. Record p95/p99 frame time, presented and skipped frames after warm-up. Target p99 emulation plus presentation work below one native frame period in the default profile, including on the 32-bit TV. |
+| 3. Improve controls and gameplay | Route Sega touchscreen coordinates through RetroPal’s displayed game rectangle, including rotation and letterboxing. Check Bluetooth and wired pads, D-pad menu navigation, two-player routing and reconnect on TV. Investigate the Lethal Enforcers II RAM difference starting at frame 803 with the recorded gun input. | Verify corner and centre hits, trigger release, both Justifiers and independent player inputs. Compare input-to-first-visible-response against the pinned build on the same display. Replay the same inputs through save/load and rewind. Complete the existing ten-minute two-instance netplay check. |
+| 4. Qualify audio fidelity and continuity | Capture PSG, YM2612, YM2413 and Sega CD PCM/CD-DA scenes, including quiet notes, percussion and stereo transitions. Compare pitch, channel balance and audible-band spectra at matched loudness. Measure the native-rate mix through the Android and iOS output paths before deciding on a 44.1 kHz option (M14m). | Record underruns, clipping and start/end A/V offset during a 30-minute session at native speed. Target zero sustained-play underruns, no new clipping and drift under one video frame. Check pause/resume and audio-route changes separately. Use level-matched listening to review audible differences before changing mixer defaults. |
+
+**Device release gate (M14o).** Run the shared boot, input, video, audio and
+save/reload checks in RetroPal on an Android emulator and an iOS simulator.
+Then run release builds on an arm64 Android phone, iPhone, iPad and Android TV,
+including a 32-bit ARM TV. Use touch and a rotated viewport on mobile, and a
+controller throughout the TV session. Record device, OS, refresh rate, audio
+route, warm-up, frame times, input latency, underruns and thermal slowdown for
+each run. Physical-device results determine which enhancements ship enabled
+on each platform. Build artifacts and host checks cover packaging separately.
 
 ### Not planned for M14
 
@@ -354,21 +377,125 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** the render skip, the state loads without a ROM copy and the halved Mega Drive frame time are done (2026-12-05). Open: `render` double field and `overclock`. Speed: the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see the 2026-12-05 log entries); in the Master System family every Z80 instruction reads its opcode bytes again to time port accesses (`Sms::access_offset`), which only a port access needs.
-   - **M14j / M14l:** light-gun touchscreen/crosshair/offsets; Sega CD CHD/`m3u`/BRAM/MSU-MD.
+   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see the 2026-12-05 log entries); in the Master System family every Z80 instruction reads its opcode bytes again to time port accesses (`Sms::access_offset`), which only a port access needs.
+   - **M14l:** Sega CD CHD/`m3u`/BRAM/MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
-   - Commit/push Blastcore, bump RetroPal's pinned commit on `blastcore-integration` (currently `0861e70`), rebuild Android jniLibs and iOS frameworks, re-run RetroPal T4 tests, and complete T3/T5/T6 qualification (native SRAM & EEPROM persistence, FM/NTSC/cheats, Android emulator & iOS simulator, physical devices including 32-bit ARM TV).
+   - Commit/push Blastcore, bump RetroPal's pinned commit in `scripts/libretro_cores.json` on `blastcore-integration` (currently `0861e70`), rebuild release Android jniLibs and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
-   - Deliberate hardware differences from GPGX `51348f6` (7 documented entries) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6).
+   - Deliberate hardware differences from GPGX `51348f6` (8 documented entries, including Lethal Enforcers II level-2 EXT IRQ ACK preserving pending H-INT) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6).
    - Rebuild the Android library and APK after any C ABI change (see `AGENTS.md`).
 
 **Historical verification:** the earlier M2d handoff passed 29 tests on Ubuntu.
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-06 · RetroPal quality plan (Steps 1–4) and T5 Android/iOS qualification
+
+Completed all four implementation and simulator/emulator qualification slices of the RetroPal graphics, gameplay, and audio quality plan across Blastcore and RetroPal (`blastcore-integration`).
+
+**Blastcore changes:**
+- **Step 1 (M14k commercial verification):** verified `blastcore_render=single field` and `double field` against GPGX `51348f6` on Sonic 2 2-Player VS split-screen (1,350 frames) and Combat Cars (1,200 frames): 0 video, 0 audio and 0 RAM diffs.
+- **Step 2 (filter/frame-time optimization):** replaced per-frame heap allocations in `src/libretro/ntsc.rs` (`render_into` stack buffers) and `src/libretro.rs` (`ghost_into`, `pack_frame_into`, zero-copy XRGB8888, tight RGB565/0RGB1555 `convert`); bit-exact via `core_hash`, reducing filter overhead by 28–33%.
+- **Step 3 (controls & Lethal Enforcers II):** diagnosed the Lethal Enforcers II frame-803 RAM difference as a GPGX bug (`vdp_68k_irq_ack` ignores `int_level` and clears `hint_pending` on a level-2 EXT light-gun ACK), documented as Entry #8 in `docs/DIAGNOSTICS.md` with regression `genesis::tests::level2_ext_ack_preserves_pending_hint`. Updated `src/sms/mod.rs` (`title_device`) and `src/libretro.rs` (`port_device`) so `blastcore_gun_input=touchscreen` preserves auto-detected title light guns across generic single-player default port setup (`port 0 = JOYPAD` on SMS, `port 1 = NONE` on MD/Sega CD), with regression `touchscreen_preserves_title_light_guns_across_default_port_setup`. Added a static `V2_OPTIONS_INTL` pointer chain in `src/libretro/options.rs` so RetroPal's ELF binary option auditor resolves Blastcore's declared V2 options cleanly.
+- **Step 4 (audio audit):** audited Sonic 2, Streets of Rage 2, Phantasy Star (SMS) and Sonic 1 (GG): 0 clipped samples, DC offset −0.2 to +0.9 LSB, RMS within +0.1 to +0.2 dB of GPGX.
+
+**RetroPal (`blastcore-integration`) changes:**
+- **Console options & input routing:** exposed `blastcore_render` (`single field` default / `double field`) on Mega Drive and `blastcore_gun_cursor` on Mega Drive and Master System (`lib/models/console_option.dart`), pushed `blastcore_gun_input` (`touchscreen` on mobile, `lightgun` on TV) in `lib/services/emulator_service.dart`, and synced `ios/RunnerTests/QualificationContract.json` and `ios/RunnerTests/RunnerTests.swift`.
+- **Sega touchscreen pointer forwarding:** added `RETRO_DEVICE_ID_POINTER_COUNT`, enabled `RETRO_DEVICE_POINTER` on Ports 0 and 1 with multi-touch count (`1..16`) in `native/yage_input.c` and `native/yage_libretro.c` (covered by `native/test/test_run_frame_contract.c`), and added `mapScreenTouchToPointer` (letterboxing, custom crop, 0/90/180/270° rotation) plus `_SegaPointerOverlay` (below `VirtualGamepad`) in `lib/utils/graphics_quality.dart` and `lib/widgets/game_display.dart`.
+- **Scaling & mid-game resolution sync:** honored `coreReportedAspectRatio` and added `allowAnamorphicInteger` (`320×448` / `640×224` integer scaling to match progressive `320×224` in Authentic Pixel mode) in `lib/utils/graphics_quality.dart` and `lib/widgets/game_display.dart` (`test/display_viewport_test.dart`). Fixed Android mid-game resolution tracking (`320×224 ↔ 320×448`, `640×224 ↔ 640×448`) in `native/yage_frame_loop.c` and `native/yage_video.c`.
+- **iOS core-inventory fix caught in live simulator testing:** `ios/Runner/AppDelegate.swift` checked `FileManager.default.isExecutableFile` on embedded `*_libretro.framework` binaries, which returned `false` after iOS `installd` stripped `+x` (reporting `0 packaged cores` and hiding all games); fixed to check for a readable regular file (`dlopen` does not require `+x`), restoring all 14 packaged cores.
+
+| Check | Observed result |
+| --- | --- |
+| Blastcore `bash scripts/check.sh` | Passed (`fmt`, Clippy 0 warnings, 213 default + 264 all-feature lib tests incl. loopback UDP netplay, 1 CLI test, release signatures, 23 libretro tests, 25-symbol C ABI smoke test, all 5 offline rcheevos maps, mock `rc_client` award). |
+| Blastcore `bash scripts/check-mobile.sh` | Passed: `arm64-v8a` (1,210,608 B), `armeabi-v7a` (848,104 B, 0 store-multiple 16-byte loops), `x86_64` (1,215,408 B), `iphoneos` (1,074,176 B), `iphonesimulator` (1,066,432 B) and host smoke test. |
+| RetroPal T4 host suites (`flutter test -r compact`, `ctest --test-dir build/native-test`, `python3 -m unittest discover -s scripts`, `build_ios_native.py check-inputs`) | Passed: 1,247/1,247 Flutter tests (incl. ELF binary option audits against rebuilt Blastcore `.so`s and viewport/pointer tests), 14/14 native CTest, 123/123 Python tests. |
+| RetroPal T5 Android emulator (`pdfhelper_api36_16kb`, Android 16 API 36, `arm64-v8a`, 16 KiB pages, 1080×2400) | Passed across Sonic 2 (`320×224 ↔ 320×448` double-field in Auto Optimized & Authentic Pixel, plus Blargg NTSC Composite `640×224 ↔ 640×448`, 59.9 fps, 0.8–2.4 ms `retro_run`), Lethal Enforcers II (Justifiers Port B live tap tracking), Gangster Town (Light Phaser Port A live trigger & title entry), Phantasy Star (SMS+YM2413), Sonic 1 (GG `160×144` 6:5 PAR) and Bomb Jack (SG-1000). Native `53,267 Hz` (MD) and `44,744 Hz` (SMS/GG/SG) OpenSL ES with `SLPlaybackRateItf` elastic adaptation: 0 underruns, 0 overflows, 0 blit fails. |
+| RetroPal T5 iOS simulator XCTest qualification (`RealRomQualificationTests/test_blastcore_libretro`, `testEveryBundledCoreHasAQualificationCase`, `AppleNativeLoaderTests`, `verify_app`) on iPhone 18 Pro and iPad Pro 13-inch (M5) | Passed 4/4 tests + `verify_app` on both simulators with updated `libyage_core.a` and local `blastcore_libretro.framework`: `md` Sonic 2 (`1,871`/`1,858` fps), `sms` Phantasy Star (`5,846`/`5,865` fps), `gg` Sonic 1 (`6,129`/`6,056` fps), `sg1000` Bomb Jack (`7,454`/`7,162` fps) — verifying all `QualificationContract.json` settings rows, SRAM, save states, 3-step rewind, RetroAchievements maps/unlocks/mastery and cheats. |
+| RetroPal T5 live iOS app on iPhone 18 Pro (7 cases) & iPad Pro 13-inch M5 (4 clean cases) | Passed: `14 packaged cores` detected; Sonic 2 live mid-game transition `320×224 → 320×448` (`aspect=1.3061`) verified visually on both iPhone and iPad; Lethal Enforcers II & Gangster Town auto-preserved light guns with visible crosshairs; Phantasy Star, Sonic 1 (GG 6:5 PAR) and Bomb Jack ran cleanly. CoreAudio `AudioConverter`/`AudioQueue` ran natively (`53,267.0 Hz` MD and `44,744.3 Hz` SMS/GG/SG → `48,000.0 Hz`, `4 × 384` frames) with 0 errors, 0 queue reopens and 0 unhealthy heartbeats. |
+
+**M14m decision:** core-side 44.1 kHz resampling is **not needed** based on T5 Android OpenSL ES and iOS CoreAudio results; revisit only if T6 physical 32-bit ARM TV testing shows OpenSL resampling overhead at 53,267 Hz.
+
+**Not run:** T6 physical-device release qualification (physical arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM Sony BRAVIA BF1, physical Bluetooth/wired controller & TV D-pad routing, 30-minute thermal/A-V drift listening session, 10-minute two-device netplay), RetroPal `scripts/libretro_cores.json` pin bump + release `iphoneos` IPA export (pending Blastcore commit/push), `scripts/check-flutter.sh`, and `scripts/check-retroarch.sh` (Linux-only).
+
+### 2026-12-06 · Double-field interlaced output (M14k)
+
+Implemented Quality Plan Step 1 in the libretro core. Added the opt-in
+`blastcore_render` option (`single field` default, `double field` opt-in) via
+both `SET_VARIABLES` and `SET_CORE_OPTIONS_V2`, and read-only
+`Vdp::interlaced()` / `Vdp::odd_field()` accessors (`src/genesis/vdp.rs`,
+`src/libretro/options.rs`, `src/libretro.rs`).
+
+When `blastcore_render=double field` is active on an interlaced Mega Drive or
+Sega CD frame, `Session` weaves successive fields into a packed `w × (h * 2)`
+buffer (even fields on rows `2*y`, odd fields on rows `2*y + 1`) for 448-line
+(V28) or 480-line (PAL V30) output while preserving the original single-field
+display aspect ratio across all five `blastcore_aspect_ratio` choices.
+`max_height` remains `240` by default and switches to `480` (emitting
+`SET_SYSTEM_AV_INFO` when toggled on at runtime) only when `double field` is
+enabled on a Mega Drive/Sega CD session. Entering interlace, resizing (H32/H40,
+V28/V30), resetting, loading a state/rewinding or toggling the option clears
+the weave buffer and seeds both rows from the first incoming field so missing
+opposite-field rows are never black or stale. Skipped frames do not overwrite
+the weave buffer from stale `vdp.frame` pixels, and leaving interlace during a
+skipped frame invalidates it. XRGB8888 without filters passes the weave buffer
+directly; RGB565/0RGB1555, LCD ghosting, NTSC filtering (`640 × 448`) and light
+gun crosshairs work on the doubled frame without mutating the persistent weave
+buffer. No C ABI signature or save-state format changed. `tests/core_diff.c`
+was extended to 480 lines and an optional `RENDER` environment variable.
+
+| Check | Observed result |
+| --- | --- |
+| `cargo +stable test --locked --offline --features libretro --lib libretro::tests` | 22/22 pass, including three new authored IM2 pattern ROM tests (`double_field_interlace_weaves_both_field_orders_and_handles_mode_changes`, `double_field_preserves_aspect_audio_ram_replay_and_handles_skip_and_rewind`, `double_field_works_with_rgb565_ntsc_lcd_and_crosshairs`) verifying 6 distinct plane colours and an IM2 sprite across both field orders (`even->odd` and `odd->even`), H40/H32/IM1/progressive/PAL V30 (480-line) transitions, frameskip, rewind, identical display aspect/audio/RAM/state across modes, and RGB565+NTSC+LCD+crosshair output. |
+| Differential against `local-media/gpgx_ref.dylib` (`51348f6`) with `tests/core_diff.c` on the authored IM2 pattern ROM (120 frames) | `RENDER="single field"`: 0 video, 0 audio, 0 RAM diffs (+0.1 dB). `RENDER="double field"`: 0 audio, 0 RAM diffs; Frame 2 (first interlaced frame) differs only on odd rows where Blastcore seeds the missing field instead of leaving black; Frames 3–120 (all 320×448 rows) have 0 pixel diffs. With scripted H40 → H32 → progressive → IM2 transitions (`INPUT="20-21:1;60-61:3;80-81:8"`): only the 4 initial entry/resize frames differ on seeded odd rows; all 116 steady-state frames match pixel-for-pixel. All five authored smoke ROMs match GPGX over 300 frames with `RENDER="double field"`. |
+| `tests/core_hash.c` on the authored IM2 pattern ROM (120 frames, `HASH_STATE=1`) | Exact audio, memory and serialized-state hashes match frame-for-frame across `single field`, `double field`, and `double field` with `SKIP=3`. |
+| Baseline checks (`scripts/check.sh` components + `cargo +stable test --locked --offline --all-features --lib udp_netplay_matches_offline_run` with loopback + Clippy across default/`libretro`/`all-features`) | Passed: `fmt`, Clippy 0 warnings, 212 default and 262 all-feature library tests (2/3 ignored), CLI tests and demo/diagnostic signatures, `irq_signature`, 22 libretro tests, 25-symbol C ABI smoke test (`max_height == 240` default), all 5 offline rcheevos maps, and the mock `rc_client` award. |
+| `bash scripts/check-mobile.sh` | Passed: `arm64-v8a` (1,215,664 B), `armeabi-v7a` (849,020 B, 0 store-multiple 16-byte loops), `x86_64` (1,219,096 B), `iphoneos` (1,074,984 B), `iphonesimulator` (1,067,232 B) and macOS host smoke test. |
+
+**Not run:** Sonic 2 split-screen motion and still capture (commercial ROM outside repo), exposing `blastcore_render` in RetroPal’s Mega Drive Console Options, RetroPal T4–T6 runs on Android emulator, iOS simulator, and physical Android phone, iPhone, iPad, and 32-bit ARM Android TV, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh` (Linux-only).
+
+### 2026-12-06 · RetroPal quality plan
+
+The [quality plan](#retropal-graphics-gameplay-and-audio-quality-plan) orders
+the next slices and defines the comparisons for TV, Android and iOS.
+Check: `git diff --check` passed. T5/T6 runtime qualification for this plan:
+**not run**. An exploratory interlace smoke test reached 448 lines but failed
+its expected row-colour check. The first implementation slice must establish
+a known per-field reference before claiming correct field order.
+
+### 2026-12-06 · Touchscreen light guns and Mega Mouse options (M14j)
+
+The libretro core exposes `blastcore_gun_input`, `blastcore_gun_cursor` and
+`blastcore_invert_mouse` through both option APIs. Select `touchscreen` to
+aim and fire the Light Phaser, Menacer or either Justifier. Additional contacts
+map to B (two), Start (three) and C (four). The declared default is `lightgun`.
+A frontend that supplies no value gets GPGX's pointer fallback.
+
+The Mega Drive and Sega CD select the gun from the international title in the
+cartridge header or disc sector zero. A frontend can override port B. The game’s
+calibration applies when the beam latches the HV counter. The optional blue and
+red crosshairs follow the displayed aim through border cropping and NTSC scaling.
+At the positive coordinate limit the beam reaches the end of the scanline or
+frame, while the cursor centre stays visible on the last pixel.
+
+| Check | Observed result |
+| --- | --- |
+| `bash scripts/check.sh` | Passed. 212 default and 259 all-feature library tests passed, plus the CLI test in both configurations. All 19 libretro tests, both diagnostic signatures, C ABI smoke, five offline rcheevos maps and the mock RA client passed. The UDP netplay test needed loopback access. |
+| `bash scripts/check-mobile.sh` | Passed on arm64-v8a, armeabi-v7a, x86_64, iOS device, iOS simulator and macOS host. The host smoke test found all 25 expected exports. |
+| `cargo +stable build --locked --offline --release --lib --features libretro,gpgx-parity --target-dir target/m14j-parity`, then `cc -std=gnu11 -O2 -Wall -Wextra -o target/m14j-diff tests/core_diff.c -ldl -lm` and `GUN_INPUT=touchscreen target/m14j-diff target/m14j-parity/release/libblastcore.dylib local-media/gpgx_ref.dylib "$rom" 3000` per local title | All five matched GPGX video for all 3,000 frames. Gangster Town (USA), Body Count (Europe) and Menacer 6-in-1 matched audio and RAM too. Rescue Mission (USA) matched RAM and differed in nine audio frames. Lethal Enforcers II (UJ) differed in 1,675 RAM snapshots starting at frame 803 and two audio frames. A native-lightgun probe with the same aim and trigger reproduced those counts. |
+
+**Not run:** physical touchscreen and controller sessions, RetroArch gameplay,
+and RetroPal device qualification. RetroPal still needs to send pointer events
+for Sega games. The Lethal Enforcers II RAM difference remains open.
+
+The preceding 8-bit parity sweep used 3,000 frames per ROM with its original
+controller script. The archived `target/scratch/res/nmi_8bit.tsv` records
+861/861 video and RAM matches, with 810 also matching audio. That full sweep
+predates the touchscreen checks above.
 
 ### 2026-12-05 · Skipped frames run without drawing (M14k)
 

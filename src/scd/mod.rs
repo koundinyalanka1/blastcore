@@ -57,6 +57,10 @@ pub struct SubHw {
     cdd_status: [u8; 10],
     cdd_cmd: [u8; 10],
     reset_pulse: bool,
+    /// A sub-CPU write that GPGX applies at the end of its instruction, so
+    /// ticks counted during it are dropped: 1 cleared the stopwatch, 2 (the
+    /// RES0 peripheral reset) also restarts the stopwatch and CDD phases.
+    resync: u8,
     pub cd: Cd,
     pub gfx: Gfx,
 }
@@ -287,10 +291,7 @@ impl SubHw {
             0x00 => self.led = v,
             0x01 => {
                 if v & 1 == 0 {
-                    self.cd.cdc_reset();
-                    self.pcm = Pcm::new();
-                    self.cdd_ctrl = 0;
-                    self.pending &= !0x30;
+                    self.soft_reset();
                 }
             }
             // Sub $FF8002 is read-only (`wp` is Main-CPU only); ignore writes so
@@ -331,7 +332,7 @@ impl SubHw {
                 self.cd.dma_init();
                 self.cd_irq();
             }
-            0x05 => self.cd.ar = v & cd::AR_MASK,
+            0x05 => self.cd.ar = v & self.cd.model.ar_mask(),
             0x07 => {
                 self.cd.reg_write(v);
                 self.cd_irq();
@@ -342,7 +343,10 @@ impl SubHw {
             }
             0x0a => self.cd.dma_addr = (self.cd.dma_addr & 0xff) | (v as u16) << 8,
             0x0b => self.cd.dma_addr = (self.cd.dma_addr & 0xff00) | v as u16,
-            0x0c | 0x0d => self.stopwatch = 0,
+            0x0c | 0x0d => {
+                self.stopwatch = 0;
+                self.resync = self.resync.max(1);
+            }
             0x20..=0x2f => {
                 let w = &mut self.stat[(r as usize - 0x20) >> 1];
                 *w = if r & 1 == 0 {
@@ -374,6 +378,24 @@ impl SubHw {
             0x58..=0x67 => self.gfx.reg_write(r, v),
             _ => {}
         }
+    }
+
+    /// The sub-CPU's RES0 = 0 resets the CD hardware as GPGX `scd_reset(0)`
+    /// does: the CDC, drive, PCM, timer, stopwatch, interrupt mask, pending
+    /// interrupts and the fader, CDD, font and graphics registers. The
+    /// communication and memory mode registers keep their values.
+    fn soft_reset(&mut self) {
+        self.cd.cdc_reset();
+        (self.cd.dd, self.cd.dma_addr) = (0, 0xffff);
+        self.cd.drive_reset();
+        self.pcm = Pcm::new();
+        (self.timer_reg, self.timer, self.mask, self.pending) = (0, 0, 0, 0);
+        self.cdd_ctrl = 0;
+        self.cdd_status = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f];
+        (self.font_color, self.font_bits) = (0, 0);
+        self.gfx = Gfx::default();
+        self.stopwatch = 0;
+        self.resync = 2;
     }
 
     fn cdd_process(&mut self) {
@@ -519,13 +541,19 @@ pub struct Scd {
     /// Sub-CPU position within the main line, in units of 1/(12.5 MHz x main MCLK).
     clock: u64,
     main_hz: u64,
+    /// Sub-CPU cycles per main MCLK, as `(num, den)`: `clock` counts main
+    /// MCLK in units of `1/num` and sub-CPU cycles in units of `1/den`.
+    rate: (u64, u64),
     tick: u32,
     cdd: u32,
+    /// Mode 1: a cartridge boots and the unit answers at `$400000-$7FFFFF`
+    /// (GPGX `scd.cartridge.boot`); otherwise its boot ROM does, at `$000000`.
+    pub mode1: bool,
 }
 
 impl Scd {
     pub fn new(bios: &[u8], main_hz: u64) -> Self {
-        let mut s = Self {
+        Self {
             cpu: M68000::new(),
             hw: SubHw {
                 bios: bios.to_vec(),
@@ -546,10 +574,8 @@ impl Scd {
                 sub_flag: 0,
                 cmd: [0; 8],
                 stat: [0; 8],
-                hint: u16::from_be_bytes([
-                    *bios.get(0x72).unwrap_or(&0xff),
-                    *bios.get(0x73).unwrap_or(&0xff),
-                ]),
+                // GPGX's power-on H-INT vector.
+                hint: 0xffff,
                 led: 0,
                 timer_reg: 0,
                 timer: 0,
@@ -559,19 +585,74 @@ impl Scd {
                 font_color: 0,
                 font_bits: 0,
                 cdd_ctrl: 0,
-                cdd_status: [0; 10],
+                // RS0-RS8 clear with a valid checksum until the first command.
+                cdd_status: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f],
                 cdd_cmd: [0; 10],
                 reset_pulse: false,
-                cd: Cd::new(None),
+                resync: 0,
+                cd: Cd::new(None, cd::Model::detect(bios)),
                 gfx: Gfx::default(),
             },
             clock: 0,
             main_hz,
+            rate: Self::rate(main_hz),
             tick: 0,
             cdd: 0,
-        };
-        s.hw.cdd_process();
-        s
+            mode1: false,
+        }
+    }
+
+    /// The unit's own 12.5 MHz against the console's master clock.
+    #[cfg(not(feature = "gpgx-parity"))]
+    fn rate(main_hz: u64) -> (u64, u64) {
+        (SUB_HZ, main_hz)
+    }
+
+    /// `gpgx-parity`: GPGX truncates the CD clocks per line to an integer
+    /// (`scd.cycles_per_line`): 3184, or 796 sub-CPU cycles, on NTSC and
+    /// 3214 (803.5) on PAL, against the exact 796.17 and 803.52.
+    #[cfg(feature = "gpgx-parity")]
+    fn rate(main_hz: u64) -> (u64, u64) {
+        const LINE: u64 = 3420;
+        let per_line = LINE as f32 * (50_000_000.0f32 / main_hz as f32);
+        (per_line as u64, 4 * LINE)
+    }
+
+    /// A main-CPU read of `a` (Mode 2 layout) at main clock `t` of the line.
+    /// The sub-CPU first catches up to `t`, so the main CPU sees the gate
+    /// array as it is at that time; the stopwatch counts exactly to `t`.
+    pub fn main_read8_at(&mut self, a: u32, t: u32) -> u8 {
+        if a >> 8 == 0xa1_20 {
+            self.run(t);
+        }
+        if a & !1 == 0xa1_200c {
+            let (num, den) = self.rate;
+            let lag = (t as i64 * num as i64 - self.clock as i64).div_euclid(den as i64);
+            let at = self.hw.stopwatch as i64 * TICK as i64 + self.tick as i64 + lag;
+            let w = at.div_euclid(TICK as i64) as u16 & 0xfff;
+            return if a & 1 == 0 { (w >> 8) as u8 } else { w as u8 };
+        }
+        self.hw.main_read8(a)
+    }
+
+    /// A main-CPU write of `a` (Mode 2 layout) at main clock `t` of the line:
+    /// the sub-CPU first catches up, so it sees the write when it happens.
+    pub fn main_write8_at(&mut self, a: u32, v: u8, t: u32) {
+        if a >> 8 == 0xa1_20 {
+            self.run(t);
+        }
+        self.hw.main_write8(a, v)
+    }
+
+    /// Where main-CPU address `a` (24 bits) falls in the unit's Mode 2
+    /// layout, if the unit answers it: its registers, or its 4 MiB area.
+    pub fn main_addr(&self, a: u32) -> Option<u32> {
+        match a {
+            0xa1_2000..=0xa1_20ff => Some(a),
+            0x40_0000..=0x7f_ffff if self.mode1 => Some(a - 0x40_0000),
+            0..=0x3f_ffff if !self.mode1 => Some(a),
+            _ => None,
+        }
     }
 
     /// Power-on: the sub-CPU is held in reset until the main CPU releases it.
@@ -584,8 +665,9 @@ impl Scd {
         );
         prg.fill(0);
         word.fill(0);
-        let disc = self.hw.cd.disc.take();
+        let (disc, mode1) = (self.hw.cd.disc.take(), self.mode1);
         *self = Self::new(&bios, self.main_hz);
+        self.mode1 = mode1;
         self.insert(disc);
         // Keep frontend-visible allocations stable.
         (self.hw.prg, self.hw.word, self.hw.bram) = (prg, word, bram);
@@ -593,13 +675,13 @@ impl Scd {
 
     /// Insert (or with `None`, eject) a disc image.
     pub fn insert(&mut self, disc: Option<Disc>) {
-        self.hw.cd = Cd::new(disc);
-        self.hw.cdd_process();
+        self.hw.cd = Cd::new(disc, self.hw.cd.model);
     }
 
     /// Run the sub-CPU to main MCLK `target` within the current line.
     pub fn run(&mut self, target: u32) {
-        let end = target as u64 * SUB_HZ;
+        let (num, den) = self.rate;
+        let end = target as u64 * num;
         while self.clock < end {
             if std::mem::take(&mut self.hw.reset_pulse) {
                 self.cpu.reset(&mut SubBus(&mut self.hw));
@@ -611,14 +693,23 @@ impl Scd {
                 // Held or bus-requested: let the timers run.
                 64
             };
-            self.clock += c as u64 * self.main_hz;
+            self.clock += c as u64 * den;
             self.clock_devices(c);
+            match std::mem::take(&mut self.hw.resync) {
+                0 => {}
+                r => {
+                    self.hw.stopwatch = 0;
+                    if r == 2 {
+                        (self.tick, self.cdd) = (0, 0);
+                    }
+                }
+            }
         }
     }
 
     /// Rebase the clock at the end of a main line of `mclk` cycles.
     pub fn end_line(&mut self, mclk: u32) {
-        self.clock = self.clock.saturating_sub(mclk as u64 * SUB_HZ);
+        self.clock = self.clock.saturating_sub(mclk as u64 * self.rate.0);
     }
 
     fn clock_devices(&mut self, c: u32) {

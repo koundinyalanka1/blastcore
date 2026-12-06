@@ -42,6 +42,10 @@ struct Observed {
     av_flags: Option<c_int>,
     /// Frames presented without pixels (skipped).
     dupes: usize,
+    /// When true, `video` snapshots the latest framebuffer bytes and audio samples.
+    capture_frame: bool,
+    frame: Vec<u8>,
+    audio_samples: Vec<i16>,
 }
 
 impl Observed {
@@ -72,6 +76,9 @@ impl Observed {
             latency: None,
             av_flags: None,
             dupes: 0,
+            capture_frame: false,
+            frame: Vec::new(),
+            audio_samples: Vec::new(),
         }
     }
 }
@@ -239,6 +246,10 @@ unsafe extern "C" fn video(data: *const c_void, width: c_uint, height: c_uint, p
     let bpp = pitch / width as usize;
     // SAFETY: adapter promises a packed callback-scoped framebuffer.
     let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), pitch * height as usize) };
+    if o.capture_frame {
+        o.frame.clear();
+        o.frame.extend_from_slice(bytes);
+    }
     o.lit_pixels = bytes
         .chunks(bpp)
         .filter(|p| p.iter().take(bpp.min(3)).any(|&b| b != 0))
@@ -249,9 +260,13 @@ unsafe extern "C" fn batch(data: *const i16, frames: usize) -> usize {
     // SAFETY: interleaved stereo frames.
     let s = unsafe { std::slice::from_raw_parts(data, frames * 2) };
     let mut o = observed();
-    o.audio_frames += frames.min(400);
+    let take = frames.min(400);
+    o.audio_frames += take;
     o.loud += s.iter().filter(|&&v| v != 0).count();
-    frames.min(400) // Partial consumption: the adapter must resubmit the rest.
+    if o.capture_frame {
+        o.audio_samples.extend_from_slice(&s[..take * 2]);
+    }
+    take // Partial consumption: the adapter must resubmit the rest.
 }
 
 unsafe extern "C" fn poll() {}
@@ -467,6 +482,7 @@ fn sega_cd_image_boots_bios_from_system_directory() {
     .unwrap();
     let mut iso = vec![0u8; 16 * 2048];
     iso[..14].copy_from_slice(b"SEGADISCSYSTEM");
+    iso[0x150..0x15d].copy_from_slice(b"CORPSE KILLER");
     iso[0x1f0] = b'U';
     std::fs::write(format!("{dir}/game.iso"), iso).unwrap();
     assert!(!load_path(&[0; 0x200], Some(&cue)), "missing cue");
@@ -504,6 +520,8 @@ fn sega_cd_image_boots_bios_from_system_directory() {
         let Some(Machine::Md(g)) = core.session.as_ref().map(|s| &s.machine) else {
             panic!("Sega CD session");
         };
+        assert_eq!(g.hw.io.gun, Gun::Menacer);
+        assert_eq!(g.hw.io.gun_profile, Some((Gun::Menacer, (64, -8))));
         let scd = g.hw.scd.as_ref().unwrap();
         for (&(_, len, ptr), src) in maps[1..].iter().zip([&scd.hw.prg, &scd.hw.word]) {
             // SAFETY: descriptors point at session-owned mirrors of `len` bytes.
@@ -539,6 +557,18 @@ fn mega_mouse_port_device_reads_frontend_mouse() {
         assert_eq!(
             (io.mouse, io.mouse_xy[0], io.buttons[0]),
             ([true, false], (7, -2), button::B)
+        );
+    }
+    set_option("blastcore_invert_mouse", "enabled");
+    retro_run();
+    {
+        let core = core();
+        let Machine::Md(g) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(
+            (g.hw.io.mouse_xy[0], g.hw.io.buttons[0]),
+            ((7, 2), button::B)
         );
     }
     retro_set_controller_port_device(0, DEVICE_JOYPAD);
@@ -582,6 +612,7 @@ fn menacer_on_port_b_reads_frontend_lightgun() {
     let _t = Test::new();
     callbacks();
     retro_init();
+    set_option("blastcore_gun_input", "lightgun");
     assert!(load(SMOKE));
     retro_set_controller_port_device(1, DEVICE_MENACER);
     // The CPU leaves reset late in frame 1 and the ROM selects H40 in frame
@@ -603,6 +634,121 @@ fn menacer_on_port_b_reads_frontend_lightgun() {
     }
     retro_set_controller_port_device(1, DEVICE_JOYPAD);
     retro_unload_game();
+}
+
+unsafe extern "C" fn touch_input(port: c_uint, device: c_uint, _: c_uint, id: c_uint) -> i16 {
+    if device == DEVICE_LIGHTGUN && id == 15 {
+        return 1; // Both native guns are off screen.
+    }
+    if device != DEVICE_POINTER {
+        return 0;
+    }
+    match (port, id) {
+        (0, 0 | 1) => -0x7fff, // Phaser at top left
+        (2, 0 | 1) => 0x7fff,  // second Justifier at bottom right
+        (_, 2) => 1,           // contact
+        (_, 3) => [4, 2, 3].get(port as usize).copied().unwrap_or(0),
+        _ => 0, // first Justifier at centre
+    }
+}
+
+#[test]
+fn touchscreen_justifiers_draw_both_cursors_at_filtered_aim_points() {
+    let _t = Test::new();
+    callbacks();
+    retro_set_input_state(Some(touch_input));
+    retro_init();
+    let mut rom = SMOKE.to_vec();
+    let title = b"LETHAL  ENFORCERS II  GUN FIGHTERS";
+    rom[0x150..0x150 + title.len()].copy_from_slice(title);
+    set_option("blastcore_gun_cursor", "enabled");
+    set_option("blastcore_blargg_ntsc_filter", "rgb");
+    // Frontend omits gun_input, selecting the GPGX touchscreen fallback.
+    assert!(load(&rom));
+    for _ in 0..3 {
+        retro_run();
+    }
+    {
+        let core = core();
+        let s = core.session.as_ref().unwrap();
+        let Machine::Md(g) = &s.machine else {
+            unreachable!()
+        };
+        assert_eq!(g.hw.io.gun, Gun::Justifiers);
+        assert_eq!(g.hw.io.gun_profile, Some((Gun::Justifiers, (24, 0))));
+        assert_eq!(g.hw.io.gun_xy, [(160, 112), (320, 224)]);
+        assert_eq!(
+            g.hw.io.gun_buttons,
+            [button::A | button::B, button::A | button::START]
+        );
+        let (w, h, _) = s.geometry;
+        assert_eq!((w, h), (640, 224));
+        let pixel = |x, y| s.packed[y * w + x];
+        assert_eq!(pixel(320, 112), 0xffffff);
+        assert_eq!(pixel(321, 112), 0x0000ff);
+        assert_eq!(pixel(w - 1, h - 1), 0xffffff);
+        assert_eq!(pixel(w - 2, h - 1), 0xff0000);
+        assert_ne!(g.hw.vdp.frame[112 * MAX_W + 161], 0x0000ff);
+    }
+    set_option("blastcore_gun_input", "lightgun");
+    set_option("blastcore_blargg_ntsc_filter", "disabled");
+    retro_run();
+    {
+        let core = core();
+        let s = core.session.as_ref().unwrap();
+        let Machine::Md(g) = &s.machine else {
+            unreachable!()
+        };
+        assert_eq!(g.hw.io.gun_xy, [(-1000, -1000); 2]);
+        assert_eq!(g.hw.io.gun_buttons, [0; 2]);
+    }
+    // A subsequent frontend choice also survives an option-driven reload.
+    retro_set_controller_port_device(1, DEVICE_PAD3);
+    set_option("blastcore_region_detect", "pal");
+    retro_run();
+    let core = core();
+    let Machine::Md(g) = &core.session.as_ref().unwrap().machine else {
+        unreachable!()
+    };
+    assert_eq!(g.hw.io.gun, Gun::None);
+    assert_eq!(g.hw.io.gun_profile, Some((Gun::Justifiers, (24, 0))));
+}
+
+#[test]
+fn touchscreen_phaser_aims_at_the_cropped_picture() {
+    let _t = Test::new();
+    callbacks();
+    retro_set_input_state(Some(touch_input));
+    retro_init();
+    observed().reject_xrgb = true;
+    set_option("blastcore_left_border", "left & right borders");
+    set_option("blastcore_gun_cursor", "enabled");
+    set_option("blastcore_gun_input", "touchscreen");
+    assert!(load_path(
+        include_bytes!("../../tests/roms/sms_smoke.bin"),
+        Some(c"gun.sms")
+    ));
+    retro_set_controller_port_device(0, DEVICE_PHASER);
+    retro_run();
+    retro_run();
+    {
+        let mut core = core();
+        let Machine::Ms(m) = &mut core.session.as_mut().unwrap().machine else {
+            unreachable!()
+        };
+        m.hw.vdp.regs[0] |= 0x20;
+    }
+    retro_run();
+    let core = core();
+    let s = core.session.as_ref().unwrap();
+    let Machine::Ms(m) = &s.machine else {
+        unreachable!()
+    };
+    assert_eq!(m.hw.gun_xy[0], (8, 0));
+    assert_eq!(m.hw.buttons[0], button::A | button::C);
+    assert_eq!(s.geometry.0, 240);
+    assert_eq!(s.video[..2], 0xffffu16.to_ne_bytes());
+    assert_eq!(s.video[2..4], 0x001fu16.to_ne_bytes());
 }
 
 #[test]
@@ -641,6 +787,8 @@ fn core_options_are_declared_through_both_option_apis() {
             ("blastcore_aspect_ratio", "Uncorrected"),
             ("blastcore_no_sprite_limit", "enabled"),
             ("blastcore_lcd_filter", "enabled"),
+            ("blastcore_render", "single field"),
+            ("blastcore_render", "double field"),
             ("blastcore_ym2413", "auto"),
             ("blastcore_ym2413", "enabled"),
             ("blastcore_ym2413", "disabled"),
@@ -654,6 +802,10 @@ fn core_options_are_declared_through_both_option_apis() {
             ("blastcore_system_hw", "sg-1000 II"),
             ("blastcore_left_border", "disabled"),
             ("blastcore_gg_extra", "disabled"),
+            ("blastcore_gun_input", "lightgun"),
+            ("blastcore_gun_input", "touchscreen"),
+            ("blastcore_gun_cursor", "enabled"),
+            ("blastcore_invert_mouse", "enabled"),
         ] {
             assert!(has(key, value), "{key}={value}, API version {version}");
         }
@@ -828,12 +980,12 @@ fn lcd_ghosting_keeps_80_percent_of_a_darkening_channel() {
     let mut frame = vec![0u32; MAX_W * 2];
     frame[0] = 0x00ff_ff00;
     let mut prev = Vec::new();
-    assert_eq!(ghost(&frame, 2, 1, &mut prev)[0], 0x00ff_ff00);
+    ghost_into(&frame, MAX_W, 2, 1, &mut prev);
+    assert_eq!(prev[0], 0x00ff_ff00);
     frame[0] = 0x0000_00ff;
-    let out = ghost(&frame, 2, 1, &mut prev);
+    ghost_into(&frame, MAX_W, 2, 1, &mut prev);
     // Red and green fall from 255 and keep 204/256 of it; blue rises at once.
-    assert_eq!(out[0], 0x00cb_cbff);
-    assert_eq!(prev, out);
+    assert_eq!(prev[0], 0x00cb_cbff);
 }
 
 #[test]
@@ -1013,5 +1165,604 @@ fn phase5_retired_mem_devices_reset_and_padded_legacy_state() {
     // Shorter zero-padded legacy buffer (pretend state_size grew by 64 bytes).
     core().session.as_mut().unwrap().state_size = size + 64;
     assert!(retro_unserialize(padded.as_ptr().cast(), size + 64));
+    retro_unload_game();
+}
+
+/// Authored Mega Drive Interlace Mode 2 pattern ROM.
+///
+/// Tile 1 (VRAM $0040, 8x16) puts distinct colours on rows 0..5:
+///   row 0 (even) = red    ($000E -> 0xFF0000)
+///   row 1 (odd)  = green  ($00E0 -> 0x00FF00)
+///   row 2 (even) = yellow ($00EE -> 0xFFFF00)
+///   row 3 (odd)  = blue   ($0E00 -> 0x0000FF)
+///   row 4 (even) = cyan   ($0EE0 -> 0x00FFFF)
+///   row 5 (odd)  = magenta($0E0E -> 0xFF00FF)
+/// and Sprite 0 (Tile 2 at VRAM $0080) draws cyan on even row 16 and magenta
+/// on odd row 17 at x = 16..23. VINT counts frames in $FF0000 and latches the
+/// VDP status word (including ODD bit 4) into $FF0004. Pad 1 buttons switch
+/// modes: Start -> progressive H40, A -> IM2 H32, B -> IM1 H40, C -> IM2 H40,
+/// Up -> V30 (240/480 on PAL), Down -> V28 (224/448).
+fn im2_pattern_rom(initial_r12: u8) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x2000];
+    let put32 =
+        |buf: &mut [u8], addr: usize, v: u32| buf[addr..addr + 4].copy_from_slice(&v.to_be_bytes());
+    let put16 =
+        |buf: &mut [u8], addr: usize, v: u16| buf[addr..addr + 2].copy_from_slice(&v.to_be_bytes());
+
+    put32(&mut rom, 0x00, 0x00FF_FE00);
+    put32(&mut rom, 0x04, 0x0000_0200);
+    for vec in 2..64usize {
+        put32(&mut rom, vec * 4, 0x0000_1020);
+    }
+    put32(&mut rom, 30 * 4, 0x0000_1000); // Level 6 VINT
+
+    rom[0x100..0x110].copy_from_slice(b"SEGA GENESIS    ");
+    rom[0x1F0..0x200].copy_from_slice(b"JUE             ");
+
+    // VINT @ $1000: addq.w #1,($FF0000).l ; move.w ($C00004).l,($FF0004).l ; rte
+    let vint: [u16; 9] = [
+        0x5279, 0x00FF, 0x0000, 0x33F9, 0x00C0, 0x0004, 0x00FF, 0x0004, 0x4E73,
+    ];
+    for (i, &w) in vint.iter().enumerate() {
+        put16(&mut rom, 0x1000 + i * 2, w);
+    }
+    put16(&mut rom, 0x1020, 0x4E73); // dummy rte
+
+    let mut code = Vec::<u16>::new();
+    let vdp_ctrl_w = |c: &mut Vec<u16>, w: u16| c.extend_from_slice(&[0x32BC, w]);
+    let vdp_ctrl_l = |c: &mut Vec<u16>, v: u32| {
+        c.extend_from_slice(&[0x22BC, (v >> 16) as u16, v as u16]);
+    };
+    let vdp_data_w = |c: &mut Vec<u16>, w: u16| c.extend_from_slice(&[0x30BC, w]);
+    let vdp_data_l = |c: &mut Vec<u16>, v: u32| {
+        c.extend_from_slice(&[0x20BC, (v >> 16) as u16, v as u16]);
+    };
+
+    code.extend_from_slice(&[0x46FC, 0x2700]); // move.w #$2700,sr
+    code.extend_from_slice(&[0x43F9, 0x00C0, 0x0004]); // lea $C00004,a1
+    code.extend_from_slice(&[0x41F9, 0x00C0, 0x0000]); // lea $C00000,a0
+
+    for reg in [
+        0x8004,
+        0x8134,
+        0x8230,
+        0x832C,
+        0x8407,
+        0x856C,
+        0x8700,
+        0x8AFF,
+        0x8B00,
+        0x8C00 | u16::from(initial_r12),
+        0x8D3F,
+        0x8F02,
+        0x9001,
+        0x9100,
+        0x9200,
+    ] {
+        vdp_ctrl_w(&mut code, reg);
+    }
+
+    // CRAM colours 0..6: black, red, green, blue, yellow, cyan, magenta.
+    vdp_ctrl_l(&mut code, 0xC000_0000);
+    for c in [0x0000, 0x000E, 0x00E0, 0x0E00, 0x00EE, 0x0EE0, 0x0E0E] {
+        vdp_data_w(&mut code, c);
+    }
+
+    // Tile 1 at VRAM $0040 (64 bytes = 16 IM2 rows).
+    vdp_ctrl_l(&mut code, 0x4040_0000);
+    let tile1_rows: [u32; 16] = [
+        0x1111_1111, // row 0 (even): red
+        0x2222_2222, // row 1 (odd):  green
+        0x4444_4444, // row 2 (even): yellow
+        0x3333_3333, // row 3 (odd):  blue
+        0x5555_5555, // row 4 (even): cyan
+        0x6666_6666, // row 5 (odd):  magenta
+        0x1111_1111,
+        0x2222_2222,
+        0x1111_1111,
+        0x2222_2222,
+        0x1111_1111,
+        0x2222_2222,
+        0x1111_1111,
+        0x2222_2222,
+        0x1111_1111,
+        0x2222_2222,
+    ];
+    for r in tile1_rows {
+        vdp_data_l(&mut code, r);
+    }
+    // Tile 2 at VRAM $0080 (sprite): even rows cyan, odd rows magenta.
+    for row in 0..16 {
+        vdp_data_l(
+            &mut code,
+            if row & 1 == 0 {
+                0x5555_5555
+            } else {
+                0x6666_6666
+            },
+        );
+    }
+
+    // Plane A row 0 ($C000): 40 copies of Tile 1.
+    vdp_ctrl_l(&mut code, 0x4000_0003);
+    code.push(0x7013); // moveq #19,d0
+    let fill_loop = code.len();
+    vdp_data_l(&mut code, 0x0001_0001);
+    let dbra_at = code.len();
+    let disp = ((fill_loop as isize - (dbra_at as isize + 1)) * 2) as i16 as u16;
+    code.extend_from_slice(&[0x51C8, disp]); // dbra d0,fill_loop
+
+    // Sprite 0 at SAT $D800: IM2 Y = 256 + 16 (rows 16..31), X = 128 + 16, 1x1, Tile 2.
+    vdp_ctrl_l(&mut code, 0x5800_0003);
+    for w in [256 + 16, 0x0000, 0x0002, 128 + 16] {
+        vdp_data_w(&mut code, w);
+    }
+
+    // PSG channel 0 tone so audio output is active.
+    for b in [0x8Eu16, 0x0F, 0x90] {
+        code.extend_from_slice(&[0x13FC, b, 0x00C0, 0x0011]);
+    }
+    // Pad 1 TH output, display on, interrupts enabled.
+    code.extend_from_slice(&[0x13FC, 0x0040, 0x00A1, 0x0009]);
+    vdp_ctrl_w(&mut code, 0x8174);
+    code.extend_from_slice(&[0x46FC, 0x2000]); // move.w #$2000,sr
+
+    // Main loop: read Pad 1 and switch modes when a button is held.
+    let main_loop = code.len();
+    code.extend_from_slice(&[0x13FC, 0x0040, 0x00A1, 0x0003, 0x4E71, 0x4E71]);
+    code.extend_from_slice(&[0x1039, 0x00A1, 0x0003]); // move.b ($A10003).l,d0
+    code.extend_from_slice(&[0x13FC, 0x0000, 0x00A1, 0x0003, 0x4E71, 0x4E71]);
+    code.extend_from_slice(&[0x1239, 0x00A1, 0x0003]); // move.b ($A10003).l,d1
+    code.extend_from_slice(&[0x13C0, 0x00FF, 0x0003]); // move.b d0,($FF0003).l
+    code.extend_from_slice(&[0x13C1, 0x00FF, 0x0002]); // move.b d1,($FF0002).l
+
+    // Active-low bit test: if clear, write `reg` to (a1).
+    let mut on_btn = |reg_dn: u16, bit: u16, vdp_reg: u16| {
+        code.extend_from_slice(&[0x0800 | reg_dn, bit]); // btst #bit,dN
+        code.push(0x6604); // bne.s +4 (skip 4-byte move.w #imm,(a1))
+        vdp_ctrl_w(&mut code, vdp_reg);
+    };
+    on_btn(1, 5, 0x8C81); // Start -> progressive H40
+    on_btn(1, 4, 0x8C86); // A     -> IM2 H32
+    on_btn(0, 4, 0x8C83); // B     -> IM1 H40
+    on_btn(0, 5, 0x8C87); // C     -> IM2 H40
+    on_btn(0, 0, 0x817C); // Up    -> V30 (240/480 on PAL)
+    on_btn(0, 1, 0x8174); // Down  -> V28 (224/448)
+
+    code.extend_from_slice(&[0x4E72, 0x2000]); // stop #$2000
+    let bra_at = code.len();
+    let back = ((main_loop as isize - (bra_at as isize + 1)) * 2) as i16 as u16;
+    code.extend_from_slice(&[0x6000, back]); // bra.w main_loop
+
+    assert!(0x200 + code.len() * 2 <= 0x1000, "code overlapped VINT");
+    for (i, &w) in code.iter().enumerate() {
+        put16(&mut rom, 0x200 + i * 2, w);
+    }
+    rom
+}
+
+fn video_size() -> (c_uint, c_uint) {
+    let o = observed();
+    (o.width, o.height)
+}
+
+fn xrgb_pixel(x: usize, y: usize) -> u32 {
+    let o = observed();
+    let i = y * o.pitch + x * 4;
+    u32::from_ne_bytes(o.frame[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+}
+
+#[test]
+fn double_field_interlace_weaves_both_field_orders_and_handles_mode_changes() {
+    let _t = Test::new();
+    callbacks();
+    observed().capture_frame = true;
+    set_option("blastcore_render", "double field");
+    retro_init();
+    let rom = im2_pattern_rom(0x87);
+    assert!(load(&rom));
+    assert_eq!(av_info().geometry.max_height, 480);
+
+    // Frame 1 boots and sets R12 = $87 (IM2 latches at Frame 2 VBlank start).
+    retro_run();
+    assert_eq!(video_size(), (256, 192));
+
+    // Frame 2: first interlaced field (even, odd=0). Seeds both rows cleanly.
+    retro_run();
+    assert_eq!(video_size(), (320, 448));
+    assert_eq!(xrgb_pixel(4, 0), 0xff0000);
+    assert_eq!(
+        xrgb_pixel(4, 1),
+        0xff0000,
+        "first field seeds missing odd row"
+    );
+    assert_eq!(xrgb_pixel(4, 2), 0xffff00);
+    assert_eq!(xrgb_pixel(4, 3), 0xffff00);
+
+    // Frame 3: odd field (odd=1). Now both fields are present in even->odd order.
+    retro_run();
+    assert_eq!(video_size(), (320, 448));
+    let expected = [0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0x00ffff, 0xff00ff];
+    for (y, &want) in expected.iter().enumerate() {
+        let got = xrgb_pixel(4, y);
+        assert_eq!(
+            got, want,
+            "even->odd order row {y}: got {got:06x}, want {want:06x}"
+        );
+    }
+    // IM2 sprite at x=16..23, double-field rows 16 (even=cyan) and 17 (odd=magenta).
+    assert_eq!(xrgb_pixel(20, 16), 0x00ffff, "IM2 sprite even row");
+    assert_eq!(xrgb_pixel(20, 17), 0xff00ff, "IM2 sprite odd row");
+
+    // Frame 4: back to even field (odd=0); odd rows persist cleanly.
+    retro_run();
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(xrgb_pixel(4, y), want, "steady-state row {y}");
+    }
+
+    // Now test the opposite field order (odd -> even): we just completed an even
+    // field (Frame 4), so switching off and back on starts double-field on the
+    // odd field (Frame 5), then completes with the even field (Frame 6).
+    set_option("blastcore_render", "single field");
+    retro_run(); // Frame 5: odd field in single-field mode (224 lines).
+    assert_eq!(video_size(), (320, 224));
+    assert_eq!(
+        xrgb_pixel(4, 0),
+        0x00ff00,
+        "single-field odd row 0 is green"
+    );
+    assert_eq!(xrgb_pixel(4, 1), 0x0000ff, "single-field odd row 1 is blue");
+
+    retro_run(); // Frame 6: even field in single-field mode (224 lines).
+    assert_eq!(xrgb_pixel(4, 0), 0xff0000, "single-field even row 0 is red");
+    assert_eq!(
+        xrgb_pixel(4, 1),
+        0xffff00,
+        "single-field even row 1 is yellow"
+    );
+
+    set_option("blastcore_render", "double field");
+    retro_run(); // Frame 7: odd field first! Seeds both rows with odd field.
+    assert_eq!(video_size(), (320, 448));
+    assert_eq!(xrgb_pixel(4, 0), 0x00ff00);
+    assert_eq!(xrgb_pixel(4, 1), 0x00ff00);
+    retro_run(); // Frame 8: even field arrives second -> full 448-line pattern!
+    for (y, &want) in expected.iter().enumerate() {
+        let got = xrgb_pixel(4, y);
+        assert_eq!(
+            got, want,
+            "odd->even order row {y}: got {got:06x}, want {want:06x}"
+        );
+    }
+
+    // Mode change: IM2 H40 (320x448) -> IM2 H32 (256x448) -> IM1 H40 (320x448)
+    // -> progressive H40 (320x224) -> IM2 H40 (320x448).
+    // RetroPad id 1 = Genesis A -> R12 = $86 (IM2 H32).
+    observed().pressed = Some(1);
+    retro_run();
+    observed().pressed = None;
+    retro_run();
+    retro_run();
+    assert_eq!(video_size(), (256, 448));
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(xrgb_pixel(4, y), want, "H32 IM2 row {y}");
+    }
+
+    // RetroPad id 0 = Genesis B -> R12 = $83 (IM1 H40, 320x448).
+    observed().pressed = Some(0);
+    retro_run();
+    observed().pressed = None;
+    retro_run();
+    retro_run();
+    assert_eq!(video_size(), (320, 448));
+
+    // RetroPad id 3 = Start -> R12 = $81 (progressive H40, 320x224).
+    observed().pressed = Some(3);
+    retro_run();
+    observed().pressed = None;
+    retro_run();
+    assert_eq!(video_size(), (320, 224));
+    assert!(core().session.as_ref().unwrap().interlace.is_empty());
+
+    // RetroPad id 8 = Genesis C -> back to IM2 H40 (320x448).
+    observed().pressed = Some(8);
+    retro_run();
+    observed().pressed = None;
+    retro_run();
+    retro_run();
+    assert_eq!(video_size(), (320, 448));
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(xrgb_pixel(4, y), want, "re-entered IM2 row {y}");
+    }
+
+    // PAL V30 IM2 produces 480 lines.
+    set_option("blastcore_region_detect", "pal");
+    retro_run(); // rebuilds machine for PAL + runs Frame 1
+    retro_run(); // Frame 2: PAL V28 IM2 (448)
+    assert_eq!(video_size(), (320, 448));
+    observed().pressed = Some(4); // Up -> R1 = $7C (V30: 240 -> 480 lines)
+    retro_run();
+    observed().pressed = None;
+    retro_run();
+    retro_run();
+    assert_eq!(video_size(), (320, 480));
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(xrgb_pixel(4, y), want, "PAL V30 IM2 row {y}");
+    }
+}
+
+#[test]
+fn double_field_preserves_aspect_audio_ram_replay_and_handles_skip_and_rewind() {
+    let _t = Test::new();
+    callbacks();
+    observed().capture_frame = true;
+    retro_init();
+    let rom = im2_pattern_rom(0x87);
+
+    // Run 20 scripted frames in single field, then the exact same run in double field.
+    let run_mode = |mode: &str| {
+        set_option("blastcore_render", mode);
+        assert!(load(&rom));
+        let mut aspects = Vec::new();
+        observed().audio_samples.clear();
+        observed().audio_frames = 0;
+        for f in 0..20 {
+            observed().pressed = match f {
+                6 => Some(1),  // A -> H32 IM2
+                11 => Some(3), // Start -> progressive
+                15 => Some(8), // C -> H40 IM2
+                _ => None,
+            };
+            retro_run();
+            aspects.push(av_info().geometry.aspect_ratio);
+        }
+        observed().pressed = None;
+        let state_size = retro_serialize_size();
+        let mut state = vec![0u8; state_size];
+        assert!(retro_serialize(state.as_mut_ptr().cast(), state_size));
+        let (audio_frames, audio_samples, height) = {
+            let o = observed();
+            (o.audio_frames, o.audio_samples.clone(), o.height)
+        };
+        let result = (
+            aspects,
+            audio_frames,
+            audio_samples,
+            ram().to_vec(),
+            state,
+            height,
+        );
+        retro_unload_game();
+        result
+    };
+
+    let single = run_mode("single field");
+    let double = run_mode("double field");
+    assert_eq!(single.5, 224);
+    assert_eq!(double.5, 448);
+    assert_eq!(single.0, double.0, "display aspect agrees across modes");
+    assert_eq!(single.1, double.1, "audio sample count agrees across modes");
+    assert_eq!(single.2, double.2, "audio samples agree across modes");
+    assert_eq!(single.3, double.3, "work RAM agrees across modes");
+    assert_eq!(single.4, double.4, "serialized state agrees across modes");
+
+    // Check every aspect_ratio option agrees between single and double field.
+    set_option("blastcore_render", "single field");
+    assert!(load(&rom));
+    for _ in 0..3 {
+        retro_run();
+    }
+    assert_eq!(av_info().geometry.max_height, 240);
+    let mut single_aspects = Vec::new();
+    for opt in ["auto", "NTSC PAR", "PAL PAR", "4:3", "Uncorrected"] {
+        set_option("blastcore_aspect_ratio", opt);
+        retro_run();
+        single_aspects.push(av_info().geometry.aspect_ratio);
+    }
+    observed().av.clear();
+    set_option("blastcore_render", "double field");
+    retro_run();
+    assert_eq!(
+        observed().av.len(),
+        1,
+        "enabling double field sends SET_SYSTEM_AV_INFO for max_height=480"
+    );
+    assert_eq!(av_info().geometry.max_height, 480);
+    for (opt, want) in ["auto", "NTSC PAR", "PAL PAR", "4:3", "Uncorrected"]
+        .into_iter()
+        .zip(single_aspects)
+    {
+        set_option("blastcore_aspect_ratio", opt);
+        retro_run();
+        assert_eq!(
+            av_info().geometry.aspect_ratio,
+            want,
+            "aspect_ratio={opt} agrees in double field"
+        );
+    }
+    set_option("blastcore_aspect_ratio", "auto");
+
+    // Skipped frames: skipping an odd or even frame must not overwrite the
+    // opposite field with stale vdp.frame pixels.
+    retro_run();
+    retro_run();
+    let expected = [0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0x00ffff, 0xff00ff];
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(xrgb_pixel(4, y), want);
+    }
+    observed().av_flags = Some(2); // video disabled (skip)
+    let dupes_before = observed().dupes;
+    retro_run();
+    assert_eq!(observed().dupes, dupes_before + 1);
+    observed().av_flags = Some(3); // video enabled again
+    retro_run();
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(
+            xrgb_pixel(4, y),
+            want,
+            "row {y} intact after a skipped interlaced frame"
+        );
+    }
+
+    // Leaving interlace during a skipped frame clears stale weave data.
+    observed().pressed = Some(3); // Start -> progressive
+    retro_run();
+    observed().pressed = None;
+    observed().av_flags = Some(2); // skip progressive frame
+    retro_run();
+    assert!(core().session.as_ref().unwrap().interlace.is_empty());
+    observed().av_flags = Some(3);
+
+    // Rewind / state load clears stale weave state and reproduces exact rows.
+    observed().pressed = Some(8); // C -> IM2 H40
+    retro_run();
+    observed().pressed = None;
+    retro_run(); // even field
+    let size = retro_serialize_size();
+    let mut snap = vec![0u8; size];
+    assert!(retro_serialize(snap.as_mut_ptr().cast(), size));
+    retro_run(); // odd field
+    let ram_after_odd = ram().to_vec();
+    retro_run(); // another even field
+    assert!(retro_unserialize(snap.as_ptr().cast(), size));
+    assert!(core().session.as_ref().unwrap().interlace.is_empty());
+    retro_run(); // replays odd field (seeds both rows)
+    assert_eq!(ram(), &ram_after_odd[..]);
+    retro_run(); // replays even field (completes 448-line pattern)
+    for (y, &want) in expected.iter().enumerate() {
+        assert_eq!(xrgb_pixel(4, y), want, "post-rewind row {y}");
+    }
+    retro_unload_game();
+}
+
+#[test]
+fn double_field_works_with_rgb565_ntsc_lcd_and_crosshairs() {
+    let _t = Test::new();
+    observed().reject_xrgb = true;
+    observed().capture_frame = true;
+    callbacks();
+    retro_set_input_state(Some(touch_input));
+    set_option("blastcore_render", "double field");
+    set_option("blastcore_blargg_ntsc_filter", "rgb");
+    set_option("blastcore_lcd_filter", "enabled");
+    set_option("blastcore_gun_cursor", "enabled");
+    set_option("blastcore_gun_input", "touchscreen");
+    retro_init();
+    let mut rom = im2_pattern_rom(0x87);
+    let title = b"LETHAL  ENFORCERS II  GUN FIGHTERS";
+    rom[0x150..0x150 + title.len()].copy_from_slice(title);
+    assert!(load(&rom));
+    for _ in 0..4 {
+        retro_run();
+    }
+    let o = observed();
+    assert_eq!((o.width, o.height, o.pitch), (640, 448, 640 * 2));
+    // First Justifier aimed at centre (320, 224) in the 640x448 RGB565 output.
+    let rgb565 = |x: usize, y: usize| {
+        let i = y * o.pitch + x * 2;
+        u16::from_ne_bytes(o.frame[i..i + 2].try_into().unwrap())
+    };
+    assert_eq!(rgb565(320, 224), 0xffff, "white crosshair centre");
+    assert_eq!(rgb565(321, 224), 0x001f, "blue crosshair arm");
+    drop(o);
+    // Crosshairs must not pollute the persistent weave buffer.
+    let core = core();
+    let s = core.session.as_ref().unwrap();
+    assert_ne!(s.interlace[224 * 320 + 160] & 0x00ff_ffff, 0xffffff);
+    drop(core);
+    retro_unload_game();
+}
+
+#[test]
+fn touchscreen_preserves_title_light_guns_across_default_port_setup() {
+    let _t = Test::new();
+    callbacks();
+    retro_set_input_state(Some(touch_input));
+    set_option("blastcore_gun_input", "touchscreen");
+    retro_init();
+
+    // Mega Drive Justifiers title: RetroPal declares port 0 = JOYPAD and
+    // port 1 = NONE for single-player launches. Touchscreen mode preserves
+    // the auto-detected gun on port B until a real controller replaces it.
+    let mut md_rom = SMOKE.to_vec();
+    let title = b"LETHAL  ENFORCERS II  GUN FIGHTERS";
+    md_rom[0x150..0x150 + title.len()].copy_from_slice(title);
+    assert!(load(&md_rom));
+    retro_set_controller_port_device(0, DEVICE_JOYPAD);
+    retro_set_controller_port_device(1, DEVICE_NONE);
+    retro_run();
+    {
+        let core = core();
+        let Machine::Md(g) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(g.hw.io.gun, Gun::Justifiers);
+        assert!(!g.hw.io.empty[1]);
+    }
+    // Switching back to lightgun mode applies DEVICE_NONE as unplugged.
+    set_option("blastcore_gun_input", "lightgun");
+    retro_run();
+    {
+        let core = core();
+        let Machine::Md(g) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(g.hw.io.gun, Gun::None);
+        assert!(g.hw.io.empty[1]);
+    }
+    // Re-enabling touchscreen restores the title gun on port B, while an
+    // explicit controller still overrides it.
+    set_option("blastcore_gun_input", "touchscreen");
+    retro_run();
+    {
+        let core = core();
+        let Machine::Md(g) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(g.hw.io.gun, Gun::Justifiers);
+        assert!(!g.hw.io.empty[1]);
+    }
+    retro_set_controller_port_device(1, DEVICE_PAD3);
+    {
+        let core = core();
+        let Machine::Md(g) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(g.hw.io.gun, Gun::None);
+    }
+    retro_unload_game();
+
+    // Master System Light Phaser title: port 0 = JOYPAD keeps Phaser active
+    // in touchscreen mode and drops back to Pad in lightgun mode.
+    assert!(load_path(
+        include_bytes!("../../tests/roms/sms_smoke.bin"),
+        Some(c"gun.sms")
+    ));
+    {
+        let mut core = core();
+        let Machine::Ms(m) = &mut core.session.as_mut().unwrap().machine else {
+            unreachable!()
+        };
+        m.hw.title_device = Some(Device::Phaser);
+        m.hw.set_device(0, Device::Phaser);
+    }
+    retro_set_controller_port_device(0, DEVICE_JOYPAD);
+    retro_set_controller_port_device(1, DEVICE_NONE);
+    {
+        let core = core();
+        let Machine::Ms(m) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(m.hw.devices[0], Device::Phaser);
+    }
+    set_option("blastcore_gun_input", "lightgun");
+    retro_run();
+    {
+        let core = core();
+        let Machine::Ms(m) = &core.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(m.hw.devices[0], Device::Pad);
+    }
     retro_unload_game();
 }

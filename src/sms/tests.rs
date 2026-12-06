@@ -137,6 +137,76 @@ fn tms9918_graphics_mode_1_and_sprites() {
 }
 
 #[test]
+fn game_gear_tms_modes_take_colours_from_the_second_cram_palette() {
+    // Twisty (PD) draws in Graphics I on the Game Gear with colours from
+    // CRAM: colour c is entry 16 + c and transparent pixels show entry
+    // 16 + R7. The Master System VDP uses its fixed palette instead.
+    for (kind, cram, want) in [
+        (
+            Kind::Gg,
+            [0x00f, 0x0f0, 0xf00],
+            [0xff0000, 0x00ff00, 0x0000ff],
+        ),
+        (
+            Kind::GgSms,
+            [0x03, 0x0c, 0x30],
+            [0xff0000, 0x00ff00, 0x0000ff],
+        ),
+        (
+            Kind::Sms,
+            [0x03, 0x0c, 0x30],
+            [0x550000, 0x005500, 0x000055],
+        ),
+    ] {
+        let mut v = Vdp::new(kind, false);
+        for (reg, val) in [
+            (0, 0),
+            (1, 0xc0),
+            (2, 0x0e),
+            (3, 0x80),
+            (4, 0),
+            (5, 0x76),
+            (6, 3),
+            (7, 0x04),
+        ] {
+            v.write_ctrl(val);
+            v.write_ctrl(0x80 | reg);
+        }
+        // Entries 22 (colour 6), 28 (colour 12) and 20 (backdrop 4).
+        let mut entries = [0u16; 32];
+        (entries[22], entries[28], entries[20]) = (cram[0], cram[1], cram[2]);
+        v.write_ctrl(0);
+        v.write_ctrl(0xc0);
+        for e in entries {
+            v.write_data(e as u8);
+            if kind == Kind::Gg {
+                v.write_data((e >> 8) as u8);
+            }
+        }
+        v.vram[0x3800..0x3802].copy_from_slice(&[1, 8]); // names (0,0), (1,0)
+        v.vram[0x0008..0x0010].fill(0xf0);
+        v.vram[0x2000] = 0x6c; // patterns 0-7: fg 6, bg 12
+        v.vram[0x2001] = 0x60; // patterns 8-15: fg 6, bg 0 (transparent)
+        v.render_line(0);
+        assert_eq!([v.frame[0], v.frame[4], v.frame[8]], want, "{kind:?}");
+    }
+}
+
+#[test]
+fn copier_headers_are_dropped_from_any_odd_number_of_512_byte_blocks() {
+    // A 24 KiB SG-1000 dump behind a header is 49 blocks long.
+    let mut file = vec![0u8; 512];
+    file.extend_from_slice(&SG[..0x6000]);
+    let m = Sms::new(Model::Sg1000, &file, false).unwrap();
+    assert_eq!(m.hw.rom[..0x6000], SG[..0x6000]);
+    // An odd number of blocks with "SEGA" at $100 has no header.
+    let mut plain = SG[..0x6200].to_vec();
+    plain[0x100..0x104].copy_from_slice(b"SEGA");
+    let m = Sms::new(Model::Sg1000, &plain, false).unwrap();
+    assert_eq!(m.hw.rom[..0x6200], plain[..]);
+}
+
+#[test]
 fn sg1000_smoke_rom_renders_tms_graphics_and_pauses() {
     let mut m = Sms::new(Model::Sg1000, SG, false).unwrap();
     run(&mut m, 60);
@@ -211,6 +281,10 @@ fn terebi_oekaki_tablet_and_crc() {
     assert_eq!(m.hw.read(0xa000), 0x34, "Y axis after reset");
     m.hw.write(0x6000, 1);
     m.hw.buttons[0] = button::B;
+    // Timing a port access peeks at the instruction's bytes, which must not
+    // count as a read of the tablet.
+    assert_eq!(m.hw.peek_mem(0x8000), (0x80, true));
+    assert_eq!(m.hw.tablet, Some((0, true)), "a peek leaves it busy");
     assert_eq!(m.hw.read(0x8000), 0x80, "busy after axis write, pen down");
     assert_eq!(m.hw.read(0xa000), 0x12, "X axis");
     assert_eq!(m.hw.read(0x8000), 0x00);
@@ -260,22 +334,57 @@ fn master_tap_selects_pads_on_th_falling() {
 #[test]
 fn port_3e_disables_cartridge_and_io_on_master_system_only() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
-    let first = SMS[0];
-    m.hw.output(0x3e, 0xe8);
-    assert_eq!(m.hw.read(0x0000), 0xff, "cartridge disabled");
-    m.hw.ram[0] = 0x5a;
-    assert_eq!(m.hw.read(0xc000), 0x5a, "work RAM still enabled");
     m.hw.output(0x3e, 0xac);
-    assert_eq!(m.hw.read(0x0000), first);
+    assert_eq!(m.hw.read(0x0000), SMS[0], "cartridge still enabled");
     assert_eq!(m.hw.input(0xdc), 0xff, "I/O chip disabled");
     let state = m.save_state();
     m.hw.output(0x3e, 0xa8);
     assert!(m.load_state(&state));
     assert_eq!(m.hw.mem_ctrl, 0xac);
+    m.hw.output(0x3e, 0xe8);
+    assert_eq!(m.hw.read(0x0000), 0xff, "cartridge disabled");
+    m.hw.ram[0] = 0x5a;
+    assert_eq!(m.hw.read(0xc000), 0x5a, "work RAM still enabled");
 
     let mut gg = Sms::new(Model::GameGear, GG, false).unwrap();
     gg.hw.output(0x3e, 0xe8);
     assert_eq!(gg.hw.read(0x0000), GG[0], "Game Gear ignores port $3E");
+}
+
+/// A boot ROM run as content (Hang-On's BIOS 3.4) switches off its own slot.
+/// As in GPGX, the image then stays in the BIOS slot and the cartridge slot
+/// is empty: data reads there return the last opcode byte and opcode
+/// fetches read $FF.
+#[test]
+fn a_cartridge_that_switches_off_its_slot_becomes_the_bios() {
+    let mut rom = vec![0u8; 0x8000];
+    rom[0] = 0x5a;
+    let mut m = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    #[rustfmt::skip]
+    let program = [
+        0x3e, 0xe8, 0xd3, 0x3e, // both slots off: the image moves to the BIOS slot
+        0x3a, 0x00, 0x00, 0x47, // B = open bus, the opcode $3A
+        0x3e, 0xe0, 0xd3, 0x3e, // BIOS slot on
+        0x3a, 0x00, 0x00, 0x4f, // C = the image, now as the BIOS
+        0x3e, 0xa8, 0xd3, 0x3e, // cartridge slot on: empty
+        0xc3, 0x00, 0x00,       // JP $0000
+    ];
+    m.hw.ram[..program.len()].copy_from_slice(&program);
+    m.z80.pc = 0xc000;
+    for _ in 0..11 {
+        m.z80.step(&mut m.hw);
+    }
+    assert_eq!((m.z80.b, m.z80.c, m.z80.pc), (0x3a, 0x5a, 0));
+    m.z80.step(&mut m.hw);
+    assert_eq!(m.z80.pc, 0x38, "an opcode fetch reads $FF: RST $38");
+
+    let state = m.save_state();
+    let mut n = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    assert!(n.load_state(&state));
+    assert_eq!(n.hw.read(0x0000), 0xff, "the cartridge slot stays empty");
+    n.reset();
+    assert_eq!(n.hw.mem_ctrl, 0xe0, "reset maps the BIOS");
+    assert_eq!(n.hw.read(0x0000), 0x5a);
 }
 
 #[test]
@@ -306,6 +415,25 @@ fn bios_less_power_on_matches_gpgx() {
         (1, 2, 0x1234, 0),
         "reset keeps AF, SP"
     );
+    // RAM powers up with $F0 on a Mark III and a Japanese 60 Hz Master
+    // System, which Korean games rely on; not on a Mega Drive's converter.
+    let ram = |console, japan, pal| {
+        let force = Overrides {
+            console: Some(console),
+            japan: Some(japan),
+            pal: Some(pal),
+            ..Default::default()
+        };
+        Sms::with_cart(Model::MasterSystem, SMS, force, |_| None)
+            .unwrap()
+            .hw
+            .ram[0x100]
+    };
+    assert_eq!(ram(Console::MarkIII, true, false), 0xf0);
+    assert_eq!(ram(Console::MasterSystem2, true, false), 0xf0);
+    assert_eq!(ram(Console::MasterSystem2, true, true), 0);
+    assert_eq!(ram(Console::MasterSystem2, false, false), 0);
+    assert_eq!(ram(Console::MegaDrive, true, false), 0);
 }
 
 #[test]
@@ -326,8 +454,10 @@ fn sprites_overflow_while_the_display_is_off() {
 fn height_changes_take_effect_next_frame() {
     let mut v = Vdp::new(Kind::Sms, false);
     assert_eq!(v.begin_frame(), 192);
-    v.regs[0] |= 6;
-    v.regs[1] |= 0x10;
+    for (r, d) in [(0, v.regs[0] | 6), (1, v.regs[1] | 0x10)] {
+        v.write_ctrl(d);
+        v.write_ctrl(0x80 | r);
+    }
     assert_eq!(v.view().3, 192, "latched for the current frame");
     assert_eq!(v.begin_frame(), 224);
 }
@@ -454,8 +584,8 @@ fn state_of_version_7_loads_without_the_output_filter() {
     leg.bool(old[tail_at + 134] != 0); // spr_ovr
     leg.u16(u16::from_le_bytes([old[tail_at + 137], old[tail_at + 138]])); // height
     old.splice(tail_at..tail_at + 139, leg.buf);
-    // Strip gg_io(4+6=10), fm_delay, psg_blip, and output filter(24).
-    old.truncate(old.len() - 10 - (blip::DELAY * 8 + 1) - (1 + 4 * 4 + blip::WIDTH * 8) - 24);
+    // Strip the boot-ROM flag, gg_io(4+6=10), fm_delay, psg_blip, and output filter(24).
+    old.truncate(old.len() - 1 - 10 - (blip::DELAY * 8 + 1) - (1 + 4 * 4 + blip::WIDTH * 8) - 24);
     // Versions 6-8 keep a first-frame flag before the frame count and FM.
     let mut fm = StateWriter::new();
     m.hw.fm.save(&mut fm);
@@ -510,6 +640,301 @@ fn cartridge_database_entries() {
     assert_eq!(carts::find(0x7f7f_009d).unwrap().console, Console::Sg1000II);
     assert!(carts::find(0x679e_1676).unwrap().fm, "Wonder Boy III");
     assert!(carts::find(0).is_none());
+    let c = carts::find(0x76c5_bdfb).unwrap();
+    assert_eq!(
+        (c.console, c.board),
+        (Console::GameGearSms, Board::Mapper(Mapper::Korea16kV2)),
+        "Jang Pung II (SMS-GG)"
+    );
+    assert_eq!(
+        carts::find(0xfba9_4148).unwrap().board,
+        Board::Mapper(Mapper::Hicom)
+    );
+}
+
+/// A ROM whose 1 KiB pages hold their own number in their first two bytes.
+fn paged_rom(kb: usize) -> Vec<u8> {
+    let mut rom = vec![0u8; kb << 10];
+    for (k, page) in rom.chunks_mut(0x400).enumerate() {
+        page[..2].copy_from_slice(&(k as u16).to_le_bytes());
+    }
+    rom
+}
+
+/// A Master System cartridge of `kb` KiB of `paged_rom` with `mapper`.
+fn mapped(mapper: Mapper, kb: usize) -> Sms {
+    let c = cart(Console::MasterSystem, Board::Mapper(mapper));
+    with(Model::MasterSystem, &paged_rom(kb), c)
+}
+
+/// A page with no ROM: both bytes read $FF.
+const NO: u16 = 0xffff;
+
+/// The ROM's 1 KiB page at $0000, $2000, ... $A000, as data reads see it.
+fn layout(m: &mut Sms) -> [u16; 6] {
+    std::array::from_fn(|i| {
+        let a = (i * 0x2000) as u16;
+        u16::from_le_bytes([m.hw.read(a), m.hw.read(a + 1)])
+    })
+}
+
+/// Register writes, then the `layout` they give (GPGX `sms_cart.c`).
+type Step<'a> = (&'a [(u16, u8)], [u16; 6]);
+
+fn check_mapper(mapper: Mapper, kb: usize, steps: &[Step]) {
+    let mut m = mapped(mapper, kb);
+    for (i, (writes, want)) in steps.iter().enumerate() {
+        for &(a, v) in *writes {
+            m.hw.write(a, v);
+        }
+        assert_eq!(layout(&mut m), *want, "{mapper:?} step {i}");
+    }
+    // A state keeps the mapping, and a reset restores the first one.
+    let state = m.save_state();
+    let mut n = mapped(mapper, kb);
+    assert!(n.load_state(&state));
+    assert_eq!(
+        layout(&mut n),
+        steps.last().unwrap().1,
+        "{mapper:?} after a load"
+    );
+    n.reset();
+    assert_eq!(layout(&mut n), steps[0].1, "{mapper:?} after a reset");
+}
+
+#[test]
+fn korean_16k_mappers() {
+    // Jang Pung II: $4000 and $8000, and the Sega registers with the first
+    // 1 KiB banked too.
+    check_mapper(
+        Mapper::Korea16kV2,
+        256,
+        &[
+            (&[], [0, 8, 16, 24, 0, 8]),
+            (&[(0x4000, 5), (0x8000, 7)], [0, 8, 80, 88, 112, 120]),
+            (&[(0xfffd, 3)], [48, 56, 80, 88, 112, 120]),
+        ],
+    );
+    check_mapper(
+        Mapper::Korea16kV1,
+        256,
+        &[
+            (&[], [0, 8, 16, 24, 0, 8]),
+            (&[(0xa000, 9)], [0, 8, 16, 24, 144, 152]),
+        ],
+    );
+    check_mapper(
+        Mapper::Msx16k,
+        256,
+        &[
+            (&[], [0, 8, 0, 8, 0, 8]),
+            (&[(0x9123, 4)], [0, 8, 0, 8, 64, 72]),
+        ],
+    );
+    // 4-Pak All Action: $BFFF adds bits 4-5 of the $0000 page.
+    check_mapper(
+        Mapper::Multi16k,
+        512,
+        &[
+            (&[], [0, 8, 16, 24, 0, 8]),
+            (
+                &[(0x3ffe, 0x12), (0x7fff, 3), (0xbfff, 1)],
+                [288, 296, 48, 56, 272, 280],
+            ),
+        ],
+    );
+    check_mapper(
+        Mapper::Zemina16k32k,
+        256,
+        &[
+            (&[], [0, 8, 16, 24, 16, 24]),
+            (&[(0x0000, 0xd0)], [0, 8, 64, 72, 80, 88]),
+            (&[(0x0000, 0xf3)], [0, 8, 16, 24, 16, 24]),
+        ],
+    );
+    check_mapper(
+        Mapper::Hwasung,
+        256,
+        &[
+            (&[], [0, 8, 16, 24, 0, 8]),
+            (&[(0x2000, 1)], [0, 8, 48, 56, 64, 72]),
+            (&[(0x2000, 0)], [0, 8, 16, 24, 32, 40]),
+        ],
+    );
+}
+
+#[test]
+fn multi_game_16k_mappers() {
+    // One mode mirrors $4000-$7FFF at $8000 with its halves swapped; the
+    // others leave $8000-$BFFF empty.
+    check_mapper(
+        Mapper::Multi2x16kV1,
+        512,
+        &[
+            (&[], [0, 8, 16, 24, NO, NO]),
+            (&[(0xfffe, 0x45)], [64, 72, 80, 88, NO, NO]),
+            (&[(0xfffe, 0x23)], [0, 8, 48, 56, 56, 48]),
+        ],
+    );
+    check_mapper(
+        Mapper::Multi2x16kV2,
+        1024,
+        &[
+            (&[], [0, 8, 16, 24, NO, NO]),
+            (&[(0xbffc, 0x06)], [96, 104, 112, 120, NO, NO]),
+            (&[(0xbffc, 0xc5)], [512, 520, 80, 88, 88, 80]),
+        ],
+    );
+    // A 32 KiB base, then 16 KiB pages within it ($FFE5 and $FFFE are
+    // mirrors of $BFE5 and $BFEE).
+    check_mapper(
+        Mapper::Multi16k32kV1,
+        1024,
+        &[
+            (&[], [0, 8, 16, 24, 0, 8]),
+            (&[(0xffe5, 3)], [96, 104, 112, 120, 112, 120]),
+            (
+                &[(0xbfef, 0x12), (0xfffe, 5)],
+                [96, 104, 176, 184, 128, 136],
+            ),
+        ],
+    );
+    check_mapper(
+        Mapper::Multi16k32kV2,
+        1024,
+        &[
+            (&[], [0, 8, 16, 24, 0, 8]),
+            (&[(0xfff0, 2)], [64, 72, 80, 88, 64, 72]),
+            (&[(0xffff, 3)], [64, 72, 80, 88, 112, 120]),
+        ],
+    );
+    let mut m = mapped(Mapper::Multi16k32kV1, 1024);
+    m.hw.write(0xffe5, 3);
+    assert_eq!(m.hw.ram[0x1fe5], 3, "RAM keeps a register write");
+}
+
+#[test]
+fn mappers_with_8k_pages() {
+    check_mapper(
+        Mapper::Msx8k,
+        256,
+        &[
+            (&[], [0, 8, 0, 0, 0, 0]),
+            (&[(0, 7), (1, 8), (2, 5), (3, 6)], [0, 8, 40, 48, 56, 64]),
+        ],
+    );
+    // Nemesis: the last 8 KiB of its 128 KiB at $0000.
+    check_mapper(
+        Mapper::Nemesis,
+        128,
+        &[
+            (&[], [120, 8, 0, 0, 0, 0]),
+            (&[(2, 5)], [120, 8, 40, 0, 0, 0]),
+        ],
+    );
+    // $2000-$3FFF repeats $A000-$BFFF.
+    check_mapper(
+        Mapper::Multi8k,
+        512,
+        &[
+            (&[], [0, 0, 0, 0, 0, 0]),
+            (
+                &[(0x0200, 5), (0x0100, 3), (0x0000, 2), (0x03ff, 4)],
+                [0, 40, 24, 32, 16, 40],
+            ),
+        ],
+    );
+    check_mapper(
+        Mapper::Multi4x8k,
+        512,
+        &[
+            (&[], [0, 8, 0, 0, 0, 0]),
+            (&[(0x2000, 0x1f)], [0, 8, 0, 8, 16, 24]),
+        ],
+    );
+    // Bit 7 clear maps page 60 at $0000-$3FFF; after a write of $FF to
+    // $6000, the next write is XORed with $22.
+    check_mapper(
+        Mapper::Zemina4x8k,
+        512,
+        &[
+            (&[], [480, 480, 8, 0, 24, 16]),
+            (&[(0x8000, 0x84)], [56, 48, 40, 32, 56, 48]),
+            (
+                &[(0x8000, 0xff), (0x8000, 0x00)],
+                [480, 480, 280, 272, 264, 256],
+            ),
+        ],
+    );
+    check_mapper(
+        Mapper::Korea8k,
+        256,
+        &[
+            (&[], [0, 8, 0, 0, 0, 0]),
+            (
+                &[(0x4000, 3), (0x6000, 4), (0x8000, 5), (0xa000, 6)],
+                [0, 8, 24, 32, 40, 48],
+            ),
+            (&[(0xfffe, 3), (0xffff, 1)], [0, 8, 48, 56, 16, 24]),
+        ],
+    );
+}
+
+#[test]
+fn janggun_reverses_the_bits_of_protected_data_reads() {
+    let mut m = mapped(Mapper::Korea8k, 256);
+    m.hw.write(0x4000, 0x81);
+    // Page 1 (KiB 8) at $4000: data reads reverse $08 to $10, fetches don't.
+    assert_eq!(m.hw.read(0x4000), 0x10);
+    assert_eq!(m.hw.read(0x6000), 0x00);
+    assert_eq!(m.hw.read_arg(0x4000), 0x08);
+    assert_eq!(m.hw.read_op(0x4000), 0x08);
+    m.hw.write(0x8000, 0x81);
+    assert_eq!(m.hw.read(0x8000), 0x10);
+    m.hw.write(0x4000, 1);
+    assert_eq!(m.hw.read(0x4000), 0x08, "unprotected");
+}
+
+#[test]
+fn mappers_with_32k_pages() {
+    for (mapper, reg) in [(Mapper::Multi32k, 0x2000), (Mapper::Hicom, 0xffff)] {
+        check_mapper(
+            mapper,
+            1024,
+            &[
+                (&[], [0, 8, 16, 24, 0, 8]),
+                (&[(reg, 3)], [96, 104, 112, 120, 96, 104]),
+            ],
+        );
+    }
+    // Super Game 150/270 (2 MiB): the mode also maps the MSX BIOS at 1 MiB
+    // and the last 8 KiB.
+    const MSX: u16 = 1024;
+    const LAST: u16 = 2040;
+    check_mapper(
+        Mapper::Multi32k16k,
+        2048,
+        &[
+            (&[], [0, 8, 0, 8, LAST, LAST]),
+            (&[(0xfff3, 0x0b)], [176, 184, 176, 184, LAST, LAST]),
+            (&[(0xfffc, 0xa0)], [MSX, MSX + 8, 176, 184, 160, 168]),
+            (&[(0xfffc, 0xe0)], [LAST; 6]),
+        ],
+    );
+}
+
+#[test]
+fn sega_x_has_no_bank_shift() {
+    let mut sega = mapped(Mapper::Sega, 1024);
+    let mut x = mapped(Mapper::SegaX, 1024);
+    for m in [&mut sega, &mut x] {
+        m.hw.write(0xfffc, 1);
+        m.hw.write(0xfffe, 2);
+        m.hw.write(0xfffd, 3);
+    }
+    // The first 1 KiB stays; $FFFC bits 0-1 add 24 pages on the Sega mapper.
+    assert_eq!(layout(&mut sega)[..3], [0, 27 * 16 + 8, 26 * 16]);
+    assert_eq!(layout(&mut x)[..3], [0, 3 * 16 + 8, 2 * 16]);
 }
 
 #[test]
@@ -801,7 +1226,13 @@ fn tms_transparent_sprites_and_4k_16k_swizzle() {
     v.parse_sprites(15);
     v.render_line(16);
     assert_eq!(v.frame[16 * MAX_W + 40], 0xffffff);
-    assert_eq!(v.read_status() & 0x20, 0, "color-0 sprite does not collide");
+    // The TMS9918A flags 1 bits that meet, transparent or not; GPGX checks
+    // only the pixels the sprites in front show.
+    assert_eq!(
+        v.read_status() & 0x20 != 0,
+        !cfg!(feature = "gpgx-parity"),
+        "color-0 sprite in front"
+    );
 
     // 4K -> 16K -> 4K VRAM swizzle round-trip on R1 bit 7 toggle.
     let mut v = Vdp::new(Kind::Tms, false);
@@ -815,6 +1246,46 @@ fn tms_transparent_sprites_and_4k_16k_swizzle() {
     v.write_ctrl(0x00);
     v.write_ctrl(0x81);
     assert_eq!(v.vram, orig, "16K->4K is exact inverse");
+}
+
+#[test]
+fn tms_sprites_collide_where_their_1_bits_meet() {
+    let mut v = Vdp::new(Kind::Tms, false);
+    (v.regs[1], v.regs[5], v.regs[6]) = (0xc0, 0x76, 0x03);
+    // Pattern 0 has its left four pixels set, pattern 1 its right four.
+    (v.vram[0x1800], v.vram[0x1808]) = (0xf0, 0x0f);
+    // Both sprites at X=40 on line 16: the boxes overlap, the 1 bits do not.
+    v.vram[0x3b00..0x3b09].copy_from_slice(&[15, 40, 0, 15, 15, 40, 1, 15, 0xd0]);
+    v.parse_sprites(15);
+    v.render_line(16);
+    // GPGX flags any pixel of a box over a pixel an earlier sprite shows.
+    assert_eq!(
+        v.read_status() & 0x20 != 0,
+        cfg!(feature = "gpgx-parity"),
+        "boxes overlap"
+    );
+    // Sprite 1 four pixels left: its 1 bits meet sprite 0's.
+    v.vram[0x3b05] = 36;
+    v.parse_sprites(15);
+    v.render_line(16);
+    assert_ne!(v.read_status() & 0x20, 0, "1 bits meet");
+}
+
+#[test]
+fn tms_fifth_sprite_number_reads_back() {
+    let mut v = Vdp::new(Kind::Tms, false);
+    (v.regs[1], v.regs[5]) = (0xc0, 0x76);
+    // Sprites 3-7 are on line 16, so sprite 7 is the fifth.
+    for (i, y) in [100, 100, 100, 15, 15, 15, 15, 15, 0xd0]
+        .into_iter()
+        .enumerate()
+    {
+        v.vram[0x3b00 + i * 4] = y;
+    }
+    v.parse_sprites(15);
+    // GPGX's status read clears bit 1, a Mega Drive DMA flag, on every VDP.
+    let number = if cfg!(feature = "gpgx-parity") { 5 } else { 7 };
+    assert_eq!(v.read_status() & 0x1f, number);
 }
 
 #[test]
@@ -926,4 +1397,80 @@ fn skipped_frames_leave_the_machine_as_drawn_ones() {
             }
         }
     }
+}
+
+#[test]
+fn the_read_map_matches_a_full_decode() {
+    // A different byte at each ROM offset, so a wrong page shows.
+    let rom: Vec<u8> = (0..0x4_0000u32)
+        .map(|a| ((a >> 10) ^ (a * 7)) as u8)
+        .collect();
+    let boards = [
+        (Model::MasterSystem, Console::MasterSystem, Board::Sega),
+        (
+            Model::MasterSystem,
+            Console::MasterSystem,
+            Board::Codemasters,
+        ),
+        (Model::MasterSystem, Console::MasterSystem, Board::NoMapper),
+        (Model::GameGear, Console::GameGear, Board::Eeprom),
+        (Model::Sg1000, Console::Sg1000, Board::Ram8K),
+        (Model::Sg1000, Console::Sg1000II, Board::Ram8KLow),
+        (Model::Sg1000, Console::Sg1000, Board::Ram2K),
+    ];
+    let mut seed = 0x2545_f491u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for (model, console, board) in boards {
+        for size in [0x2000, 0xa000, 0x4_0000] {
+            let mut m = with(model, &rom[..size], cart(console, board));
+            for _ in 0..24 {
+                // Mapper, Codemasters bank and memory-control writes, ROM
+                // patches, and writes anywhere.
+                let r = random();
+                let v = (r >> 8) as u8;
+                let h = &mut m.hw;
+                match r & 7 {
+                    0..=2 => h.write(0xfffc + (r >> 3 & 3) as u16, v),
+                    3 => h.write([0, 0x4000, 0x8000][(r >> 3) as usize % 3], v),
+                    4 => h.output(0x3e, v),
+                    5 if r & 8 != 0 => h.set_rom_patches(vec![((r >> 16) as u16, v, None)]),
+                    5 => h.set_rom_patches(Vec::new()),
+                    _ => h.write((r >> 16) as u16, v),
+                }
+                for addr in 0..=0xffff {
+                    assert_eq!(
+                        m.hw.peek_mem(addr),
+                        m.hw.peek_slow(addr),
+                        "{board:?}, {size:#x} bytes, ${addr:04x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_224_line_mode_starts_with_the_next_frame() {
+    let mut v = Vdp::new(Kind::Sms, false);
+    v.begin_frame();
+    for (d, r) in [(0x06, 0x80), (0x10, 0x81)] {
+        v.write_ctrl(d);
+        v.write_ctrl(r);
+    }
+    assert_eq!(v.height(), 192, "not within the frame");
+    // GPGX's libretro layer drops the change when register 0 also changed
+    // during the frame; a Master System II shows the 224 lines.
+    #[cfg(feature = "gpgx-parity")]
+    v.gpgx_end_frame(true);
+    let next = if cfg!(feature = "gpgx-parity") {
+        192
+    } else {
+        224
+    };
+    assert_eq!(v.begin_frame(), next);
 }

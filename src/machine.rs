@@ -15,6 +15,13 @@ use std::path::Path;
 pub(crate) const SYSTEM_RAM: u32 = 2;
 pub(crate) const SAVE_RAM: u32 = 0;
 
+/// A CUE sheet and the files it names, read from beside it.
+fn read_cue(path: &Path) -> Option<Disc> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let dir = path.parent()?;
+    Disc::cue(&text, |name| std::fs::read(dir.join(name)).ok())
+}
+
 pub(crate) fn is_cd_image(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "cue" | "iso"))
@@ -107,10 +114,17 @@ impl Machine {
                     setup.japan.map_or(auto.0, |j| !j),
                     setup.pal.unwrap_or(auto.1),
                 );
-                let g = if region == auto {
-                    g
-                } else {
-                    Genesis::new(rom, Some(region)).ok()?
+                let region = (region != auto).then_some(region);
+                // A Mega-CD boot ROM (header type "BR") boots the console with
+                // no disc and shows its menu, as in GPGX.
+                let cart = &g.hw.cart.rom;
+                if g.hw.pico.is_none() && cart.get(0x180..0x182) == Some(b"BR") {
+                    let bios = &cart[..cart.len().min(0x2_0000)];
+                    return Some(Self::Md(Box::new(Genesis::new_cd(bios, region).ok()?)));
+                }
+                let g = match region {
+                    None => g,
+                    Some(region) => Genesis::new(rom, Some(region)).ok()?,
                 };
                 return Some(Self::Md(Box::new(g)));
             }
@@ -342,15 +356,12 @@ impl Machine {
     pub(crate) fn memory(&mut self, id: u32) -> Option<&mut Vec<u8>> {
         match (self, id) {
             (Self::Md(g), SYSTEM_RAM) => Some(&mut g.hw.ram),
-            (Self::Md(g), SAVE_RAM) => {
-                if let Some(s) = &mut g.hw.scd {
-                    Some(&mut s.hw.bram)
-                } else if g.hw.cart.has_sram {
-                    Some(&mut g.hw.cart.sram)
-                } else {
-                    None
-                }
-            }
+            // A Mode 1 cartridge keeps its own battery RAM.
+            (Self::Md(g), SAVE_RAM) => match &mut g.hw.scd {
+                Some(s) if !(s.mode1 && g.hw.cart.has_sram) => Some(&mut s.hw.bram),
+                _ if g.hw.cart.has_sram => Some(&mut g.hw.cart.sram),
+                _ => None,
+            },
             (Self::Ms(m), SYSTEM_RAM) => Some(&mut m.hw.ram),
             (Self::Ms(m), SAVE_RAM) if !m.hw.sram.is_empty() => Some(&mut m.hw.sram),
             _ => None,
@@ -416,9 +427,7 @@ impl Machine {
     pub(crate) fn load_cd_with(path: &str, bios_dir: &Path, setup: Setup) -> Option<Self> {
         let path = Path::new(path);
         let disc = if path.extension()?.eq_ignore_ascii_case("cue") {
-            let text = std::fs::read_to_string(path).ok()?;
-            let dir = path.parent()?;
-            Disc::cue(&text, |name| std::fs::read(dir.join(name)).ok())?
+            read_cue(path)?
         } else {
             Disc::iso(std::fs::read(path).ok()?)?
         };
@@ -442,14 +451,61 @@ impl Machine {
         if region != auto {
             g = Genesis::new_cd(&bios, Some(region)).ok()?;
         }
+        let mut header = [0; 0x200];
+        disc.read(0, &mut header);
+        g.hw.io.read_gun_profile(&header);
         g.hw.scd.as_mut()?.insert(Some(disc));
         Some(Self::Md(Box::new(g)))
+    }
+
+    /// Mode 1, as GPGX's "auto" add-on setting: a Mega Drive cartridge gets
+    /// the Mega-CD when a CUE sheet with its name sits beside it (MSU-MD
+    /// hacks play its CD-DA tracks), or when its header asks for the unit
+    /// ('C' among its devices, or "FLUX" in its name; `<name>.iso` is then
+    /// its disc if present). The boot ROM is the console region's from
+    /// `bios_dir`, else another region's (GPGX runs the cartridge alone);
+    /// without one, or for a MegaSD sheet (`REM LOOP`), the cartridge does.
+    pub(crate) fn attach_cd(&mut self, path: Option<&str>, bios_dir: &Path) {
+        let Self::Md(g) = self else {
+            return;
+        };
+        let rom = &g.hw.cart.rom;
+        if g.hw.scd.is_some() || rom.len() > 0x80_0000 {
+            return;
+        }
+        let field = |r: std::ops::Range<usize>| rom.get(r).unwrap_or_default();
+        let wants = field(0x190..0x19e).contains(&b'C')
+            || field(0x120..0x150).windows(4).any(|w| w == b"FLUX");
+        let path = path.map(Path::new);
+        let cue = path.map(|p| p.with_extension("cue")).filter(|cue| {
+            std::fs::read_to_string(cue).is_ok_and(|t| {
+                !t.to_ascii_uppercase().contains("REM LOOP")
+                    && !t.to_ascii_uppercase().contains("REM NOLOOP")
+            })
+        });
+        let disc = cue.as_deref().and_then(read_cue);
+        if disc.is_none() && !wants {
+            return;
+        }
+        let disc = disc.or_else(|| Disc::iso(std::fs::read(path?.with_extension("iso")).ok()?));
+        let names = match (g.hw.io.export, g.pal()) {
+            (false, _) => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
+            (true, true) => ["bios_CD_E.bin", "bios_CD_U.bin", "bios_CD_J.bin"],
+            (true, false) => ["bios_CD_U.bin", "bios_CD_E.bin", "bios_CD_J.bin"],
+        };
+        if let Some(bios) = names
+            .iter()
+            .find_map(|n| std::fs::read(bios_dir.join(n)).ok())
+        {
+            let _ = g.attach_cd(&bios[..bios.len().min(0x2_0000)], disc);
+        }
     }
 
     /// rcheevos console id (`rc_consoles.h`).
     pub(crate) fn console_id(&self) -> u32 {
         match self {
-            Self::Md(g) if g.hw.scd.is_some() => 9,
+            // A Mode 1 cartridge is a Mega Drive game.
+            Self::Md(g) if g.hw.scd.as_ref().is_some_and(|s| !s.mode1) => 9,
             Self::Md(g) if g.hw.pico.is_some() => 68,
             Self::Md(_) => 1,
             Self::Ms(m) => match m.hw.model {
@@ -479,7 +535,7 @@ impl Machine {
                 if a < 0x1_0000 {
                     return g.hw.ram.get(a).copied();
                 }
-                if let Some(s) = &g.hw.scd {
+                if let Some(s) = g.hw.scd.as_ref().filter(|s| !s.mode1) {
                     // PRG-RAM (512 KiB) and 2M word RAM (256 KiB) in 68000 byte order.
                     return match a {
                         0x1_0000..0x9_0000 => s.hw.prg.get((a - 0x1_0000) ^ 1).copied(),

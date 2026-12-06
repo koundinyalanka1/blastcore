@@ -1,8 +1,81 @@
-//! Genesis cartridge: header, region, SRAM, I2C serial EEPROM (24Cxx), J-Cart
-//! and the Sega SSF2 bank mapper.
+//! Genesis cartridge: header, region, SRAM, I2C serial EEPROM (24Cxx), J-Cart,
+//! the Sega SSF2 bank mapper, Pier Solar's board and the boards of the
+//! cartridge database.
+
+mod db;
+mod spi;
 
 use super::io::button;
 use crate::state::{StateReader, StateWriter};
+use db::{Read, Write};
+
+/// A database board's answer to a read: its handler's value (GPGX handlers
+/// return 32 bits; a byte read keeps the low byte, or at $A130xx the byte the
+/// address selects), or the open bus the handler falls back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardRead {
+    Data(u32),
+    /// GPGX `m68k_read_bus_8`: the prefetch byte at PC | (address & 1).
+    Bus8,
+    /// GPGX `m68k_read_bus_16`: the prefetch word.
+    Bus16,
+}
+
+/// $000000-$3FFFFF as a database board's mapper shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remap {
+    /// The default mapping, with the SSF2 and multi-game mappers.
+    Off,
+    /// Realtec after reset: the 8 KiB boot ROM at $7E000, mirrored.
+    RealtecBoot,
+    /// Realtec with ROM access enabled: bank n shows 64 KiB bank
+    /// `(n & 7 & !size) | (bank & size)`.
+    Realtec { size: u8, bank: u8 },
+    /// $000000-$0FFFFF from 32 KiB banks `v` and `v | 1`, ORed into each
+    /// 64 KiB bank's own address (GPGX `mapper_32k_w`).
+    K32(u8),
+    /// 64 KiB bank `v` throughout $000000-$0FFFFF (GPGX `mapper_64k_w`).
+    K64(u8),
+    /// Radica: bank n shows 64 KiB bank `n | index`; with `sram`,
+    /// $200000-$3FFFFF is SRAM instead.
+    Radica { index: u8, sram: bool },
+    /// Quackshot REV A's 512 KiB ROM: VA20 drives ROM A18 and VA18, VA19
+    /// and VA21 are not connected, so each 256 KiB half repeats through its
+    /// 1 MiB (GPGX `md_cart_init`).
+    Quackshot,
+}
+
+impl Remap {
+    fn encode(self) -> [u8; 3] {
+        match self {
+            Self::Off => [0, 0, 0],
+            Self::RealtecBoot => [1, 0, 0],
+            Self::Realtec { size, bank } => [2, size, bank],
+            Self::K32(v) => [3, v, 0],
+            Self::K64(v) => [4, v, 0],
+            Self::Radica { index, sram } => [5, index, sram as u8],
+            Self::Quackshot => [6, 0, 0],
+        }
+    }
+
+    fn decode([tag, x, y]: [u8; 3]) -> Self {
+        match tag {
+            1 => Self::RealtecBoot,
+            2 => Self::Realtec {
+                size: x & 6,
+                bank: y & 6,
+            },
+            3 => Self::K32(x & 0x3f),
+            4 => Self::K64(x & 15),
+            5 => Self::Radica {
+                index: x & 0x3f,
+                sram: y != 0,
+            },
+            6 => Self::Quackshot,
+            _ => Self::Off,
+        }
+    }
+}
 
 /// Regions a cartridge header lists. With none listed the console is American.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,6 +683,44 @@ const I2C_DB: &[BoardEntry] = &[
     }, // Pete Sampras Tennis 96 (Prototype) / Super Skidmarks
 ];
 
+/// A database board's registers and the mapping at power-on.
+fn board_power_on(db: Option<&db::Entry>, rom: &[u8]) -> ([u8; 4], Remap) {
+    match db {
+        Some(e) if e.realtec => (e.regs, Remap::RealtecBoot),
+        Some(e) => (e.regs, Remap::Off),
+        None if is_quackshot_rev_a(rom) => ([0; 4], Remap::Quackshot),
+        None => ([0; 4], Remap::Off),
+    }
+}
+
+/// The original 512 KiB dump of Quackshot REV A.
+fn is_quackshot_rev_a(rom: &[u8]) -> bool {
+    rom.len() == 0x8_0000
+        && contains_bytes(&rom[0x180..0x18e], b"00004054-01")
+        && rom[0x18e..0x190] == [0xa4, 0xb3]
+}
+
+/// Whether the ROM is bank-switched at power-on, and its 512 KiB banks: the
+/// SSF2 header, Pier Solar's board, or a 3 MiB Triple Play dump, whose upper
+/// 1 MiB the board shows at $300000 (GPGX checks for $FF at $200000, as in
+/// 4 MiB dumps). A bank-switched ROM shows nothing past $3FFFFF.
+fn power_on_banks(rom: &[u8], sram_over_rom: bool) -> (bool, [u8; 8]) {
+    if sram_over_rom && rom.get(0x20_0000).is_some_and(|&b| b != 0xff) {
+        (true, [0, 1, 2, 3, 4, 5, 4, 5])
+    } else {
+        (
+            rom.get(0x100..0x108) == Some(b"SEGA SSF") || is_t5740(rom),
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        )
+    }
+}
+
+/// Pier Solar's board, by its product code (GPGX's test).
+fn is_t5740(rom: &[u8]) -> bool {
+    rom.get(0x180..0x18e)
+        .is_some_and(|product| contains_bytes(product, b"T-5740"))
+}
+
 #[derive(Clone, Debug)]
 pub struct Cart {
     pub rom: Vec<u8>,
@@ -620,29 +731,56 @@ pub struct Cart {
     pub sram_enabled: bool,
     pub sram_write_protect: bool,
     pub has_sram: bool,
+    /// The last address the board decodes as SRAM (mirrored every 64 KiB).
+    sram_map_end: u32,
+    /// Triple Play's board maps SRAM over the ROM from power-on.
+    sram_over_rom: bool,
     board: Board,
     eeprom: Option<EepromI2c>,
     acclaim_eeprom_mapped: bool,
     jcart_th: bool,
     banked: bool,
     banks: [u8; 8],
+    /// The 64 KiB page shown at $000000 by the multi-game mapper; page n of
+    /// $000000-$3FFFFF shows page `(page + n) & 63`.
+    page: u8,
+    /// The cartridge database's board for this ROM, and its registers.
+    db: Option<&'static db::Entry>,
+    regs: [u8; 4],
+    /// The 64 KiB banks below $800000 whose reads and writes the board's
+    /// handlers take.
+    read_banks: u128,
+    write_banks: u128,
+    remap: Remap,
+    /// Sega Net: the ROM takes writes (`mapper_seganet_w`).
+    rom_writable: bool,
+    /// Pier Solar's SPI EEPROM, present on its T-5740 board only.
+    spi: Option<spi::EepromSpi>,
     pub regions: Regions,
 }
 
 impl Cart {
     pub fn new(data: &[u8]) -> Result<Self, String> {
-        let mut rom = data.to_vec();
-        if rom.len() % 0x4000 == 512 && rom.len() > 512 && rom[8] == 0xaa && rom[9] == 0xbb {
-            rom = deinterleave_smd(&rom[512..]);
-        }
+        let mut rom = strip_copier_header(data);
         if rom.len() < 0x200 {
             return Err("ROM smaller than the 512-byte vector table and header".into());
         }
         if rom.len() > 0xa0_0000 {
             return Err("ROM larger than 10 MiB".into());
         }
-        if rom.len() % 2 == 1 {
-            rom.push(0xff);
+        // An odd-size file (a hack) ends on a high byte; its low byte reads 0,
+        // as the hacks' checksum tools assume (Sonic Remix boots instead of
+        // showing its checksum error).
+        let odd = rom.len() % 2 == 1;
+        if odd {
+            rom.push(0);
+        }
+        let db = db::find(&rom);
+        // GPGX byte-swaps after its database lookup and then pads with $FF,
+        // which overwrites the last byte and leaves 0 after it.
+        if cfg!(feature = "gpgx-parity") && odd {
+            let n = rom.len();
+            rom[n - 2] = 0xff;
         }
         let be32 = |a: usize| u32::from_be_bytes([rom[a], rom[a + 1], rom[a + 2], rom[a + 3]]);
         let product = &rom[0x180..0x18e];
@@ -726,28 +864,64 @@ impl Cart {
             Board::Codemasters { .. } => EepromI2c::new(kind, 1, 0, 7),
             Board::Standard => EepromI2c::new(kind, 1, 0, 0),
         });
-        if eeprom.is_some() {
+        // Pier Solar's T-5740 board: three 512 KiB bank registers and an SPI
+        // EEPROM, which is the save (GPGX `md_cart_init`).
+        let spi = is_t5740(&rom).then(spi::EepromSpi::default);
+        if eeprom.is_some() || spi.is_some() {
             has_sram = true;
         }
 
-        let ssf2_hdr = &rom[0x100..0x108] == b"SEGA SSF";
-        let banked = ssf2_hdr;
+        // Boards that decode SRAM past the header's range (GPGX `md_cart_init`):
+        // Barkley Shut Up and Jam 2 mirrors it through the upper 2 MiB, Triple
+        // Play 96 and Triple Play Gold through $200000-$2FFFFF, over the 4 MiB
+        // dumps' copy of it. A 3 MiB dump's upper 1 MiB then sits at $300000.
+        let sram_over_rom =
+            contains_bytes(product, b"T-172026") || contains_bytes(product, b"T-172116");
+        // The Radica board with 128 KiB banks maps 8 KiB of SRAM through the
+        // upper 2 MiB when it switches banks (GPGX `mapper_128k_radica_r`).
+        let radica_sram = db.is_some_and(|e| e.time_r == Some(Read::Radica128k));
+        if radica_sram {
+            (start, end, has_sram) = (0x20_0000, 0x20_1fff, true);
+        }
+        let barkley = contains_bytes(product, b"T-119186") && start >= rom.len() as u32;
+        let sram_map_end = if sram_over_rom {
+            0x2f_ffff
+        } else if barkley || radica_sram {
+            0x3f_ffff
+        } else {
+            end | 0xffff
+        };
+        let (banked, banks) = power_on_banks(&rom, sram_over_rom);
         let regions = detect_regions(&rom);
-        let size = ((end - start + 1) as usize)
-            .next_power_of_two()
-            .max(0x10000);
+        let size = if spi.is_some() {
+            spi::SIZE
+        } else {
+            ((end - start + 1) as usize)
+                .next_power_of_two()
+                .max(0x10000)
+        };
         let rom_mask = if contains_bytes(intl, b"SONIC & KNUCKLES") {
             0x3f_ffff
         } else {
             rom.len().max(0x10000).next_power_of_two() - 1
         };
         let s3 = contains_bytes(intl, b"SONIC THE HEDGEHOG 3");
-        let sram_enabled = eeprom.is_none() && has_sram && !s3 && start >= rom.len() as u32;
+        let sram_enabled = eeprom.is_none()
+            && spi.is_none()
+            && has_sram
+            && !s3
+            && (start >= rom.len() as u32 || sram_over_rom);
         let init_byte = if contains_bytes(intl, b"Sonic 1 Remastered") {
             0x00
         } else {
             0xff
         };
+        let (regs, remap) = board_power_on(db, &rom);
+        let (read_banks, write_banks) = db.map_or((0, 0), |e| {
+            let banks = (e.banks[0]..=e.banks[1]).fold(0u128, |m, b| m | 1 << (b & 0x7f));
+            let on = |b: bool| if b { banks } else { 0 };
+            (on(e.regs_r.is_some()), on(e.regs_w.is_some()))
+        });
         Ok(Self {
             rom,
             rom_mask,
@@ -757,12 +931,22 @@ impl Cart {
             sram_enabled,
             sram_write_protect: false,
             has_sram,
+            sram_map_end,
+            sram_over_rom,
             board,
             eeprom,
             acclaim_eeprom_mapped: false,
             jcart_th: true,
             banked,
-            banks: [0, 1, 2, 3, 4, 5, 6, 7],
+            banks,
+            page: 0,
+            db,
+            regs,
+            read_banks,
+            write_banks,
+            remap,
+            rom_writable: false,
+            spi,
             regions,
         })
     }
@@ -776,16 +960,29 @@ impl Cart {
     }
 
     pub fn reset(&mut self) {
-        self.banks = [0, 1, 2, 3, 4, 5, 6, 7];
-        self.banked = self.rom.get(0x100..0x108) == Some(b"SEGA SSF");
+        (self.banked, self.banks) = power_on_banks(&self.rom, self.sram_over_rom);
+        match self.db {
+            // Realtec's boot ROM returns and its registers clear.
+            Some(e) if e.realtec => {
+                self.remap = Remap::RealtecBoot;
+                self.regs[..3].fill(0);
+            }
+            // Without GPGX's `bankshift` a board's mapping survives reset.
+            Some(e) if !e.bankshift => {}
+            _ => {
+                self.remap = board_power_on(self.db, &self.rom).1;
+                self.page = 0;
+            }
+        }
         let s3 = self
             .rom
             .get(0x150..0x180)
             .is_some_and(|intl| contains_bytes(intl, b"SONIC THE HEDGEHOG 3"));
-        self.sram_enabled = self.eeprom.is_none()
+        let header_sram = self.eeprom.is_none()
             && self.has_sram
             && !s3
-            && self.sram_start >= self.rom.len() as u32;
+            && (self.sram_start >= self.rom.len() as u32 || self.sram_over_rom);
+        self.sram_enabled = header_sram || matches!(self.remap, Remap::Radica { sram: true, .. });
         self.sram_write_protect = false;
         self.acclaim_eeprom_mapped = false;
         self.jcart_th = true;
@@ -795,24 +992,279 @@ impl Cart {
     }
 
     fn sram_hit(&self, a: u32) -> bool {
-        if self.eeprom.is_some() || !self.has_sram || !self.sram_enabled {
+        if self.eeprom.is_some() || self.spi.is_some() || !self.has_sram || !self.sram_enabled {
             return false;
         }
-        let bank_start = self.sram_start & 0xff_0000;
-        let bank_end = self.sram_end | 0xffff;
-        a >= bank_start && a <= bank_end
+        a >= self.sram_start & 0xff_0000 && a <= self.sram_map_end
+    }
+
+    /// The ROM offset of `a` in $000000-$3FFFFF, through the mappers.
+    fn rom_offset(&self, a: u32) -> usize {
+        let (a, bank) = (a as usize, (a >> 16) as usize);
+        match self.remap {
+            Remap::Off => {}
+            Remap::RealtecBoot => return 0x7_e000 | (a & 0x1fff),
+            Remap::Realtec { size, bank: b } => {
+                let (size, b) = (size as usize, b as usize);
+                return ((bank & 7 & !size) | (b & size)) << 16 | (a & 0xffff);
+            }
+            Remap::K32(v) if bank < 0x10 => {
+                let half = v as usize | ((a >> 15) & 1);
+                return bank << 16 | half << 15 | (a & 0x7fff);
+            }
+            Remap::K64(v) if bank < 0x10 => return (v as usize) << 16 | (a & 0xffff),
+            Remap::Radica { index, .. } => return (bank | index as usize) << 16 | (a & 0xffff),
+            Remap::Quackshot => return (a & 0x10_0000) >> 2 | (a & 0x3_ffff),
+            Remap::K32(_) | Remap::K64(_) => {}
+        }
+        if self.page != 0 {
+            ((bank + self.page as usize) & 0x3f) << 16 | (a & 0xffff)
+        } else if self.banked {
+            (self.banks[(a >> 19) & 7] as usize) << 19 | (a & 0x7_ffff)
+        } else {
+            a
+        }
+    }
+
+    /// GPGX's default multi-game mapper (`mapper_64k_multi_w`): a write to
+    /// $A13000-$A1305F shows 64 KiB page `a & 63` at $000000. A cartridge
+    /// without the mapper ignores the write, so only a page that starts with
+    /// a reset vector into the ROM is mapped; GPGX maps any, and a stray
+    /// write then runs whatever lies there (Olympic Gold (U) [a1], Sega
+    /// Channel).
+    pub fn write_time(&mut self, a: u32) {
+        if self.rom.get(0x100..0x108) == Some(b"SEGA SSF") {
+            return;
+        }
+        let page = a as usize & 0x3f;
+        let vector = self.rom.get((page << 16) + 4..(page << 16) + 8);
+        let pc = vector.map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
+        if page == 0 || pc.is_some_and(|pc| pc & 1 == 0 && (pc as usize) < self.rom.len()) {
+            self.page = page as u8;
+        }
+    }
+
+    /// A byte read of $018100-$0181FF on Pier Solar's board, which mirrors
+    /// the ROM's first 32 KiB there, so it reads $000100-$0001FF: the game
+    /// expects that at startup (GPGX `mapper_t5740_r`; word reads and
+    /// fetches see plain ROM).
+    #[inline]
+    pub fn byte_mirror(&self, a: u32) -> Option<u8> {
+        (self.spi.is_some() && a & 0xff_ff00 == 0x01_8100).then(|| self.rom[(a & 0x7fff) as usize])
+    }
+
+    /// Whether a board's handlers take a read of `a` (24 bits): $A130xx, or
+    /// a database board's register bank.
+    #[inline]
+    pub fn board_reads(&self, a: u32) -> bool {
+        if self.spi.is_some() {
+            return a >> 8 == 0xa130;
+        }
+        self.db.is_some_and(|e| {
+            if a >> 8 == 0xa130 {
+                e.time_r.is_some()
+            } else {
+                a < 0x80_0000 && (self.read_banks >> (a >> 16)) & 1 != 0
+            }
+        })
+    }
+
+    /// Whether a database board's handlers take a write to `a`: all of
+    /// $A130xx, a register bank, or Sega Net's writable ROM.
+    #[inline]
+    pub fn board_writes(&self, a: u32) -> bool {
+        if self.spi.is_some() {
+            return a >> 8 == 0xa130;
+        }
+        self.db.is_some()
+            && (a >> 8 == 0xa130
+                || (a < 0x80_0000 && (self.write_banks >> (a >> 16)) & 1 != 0)
+                || (self.rom_writable && a < 0x40_0000))
+    }
+
+    /// A read the board takes ([`Cart::board_reads`]). `pad` is player 1's
+    /// buttons, which Top Shooter's board reads.
+    pub fn board_read(&mut self, a: u32, pad: u16) -> BoardRead {
+        // Pier Solar's board answers $A130xx with the EEPROM's SO line.
+        if let Some(s) = &self.spi {
+            return BoardRead::Data(s.so() as u32);
+        }
+        let Some(e) = self.db else {
+            return BoardRead::Bus8;
+        };
+        let handler = if a >> 8 == 0xa130 { e.time_r } else { e.regs_r };
+        let hit = (0..4).find(|&i| a & e.mask[i] == e.addr[i]);
+        let reg = hit.map(|i| self.regs[i] as u32);
+        match handler {
+            None => BoardRead::Bus8,
+            Some(Read::Regs) => reg.map_or(BoardRead::Bus8, BoardRead::Data),
+            Some(Read::Regs16) => reg.map_or(BoardRead::Bus16, |r| BoardRead::Data(r << 8)),
+            Some(Read::Shifted) => reg.map_or(BoardRead::Bus8, |r| BoardRead::Data(r >> 1)),
+            Some(Read::Tekken) if a & 0x0e == 0x02 => {
+                BoardRead::Data((self.regs[0] as u32).wrapping_sub(1))
+            }
+            Some(Read::Tekken) => BoardRead::Bus16,
+            Some(Read::Multi128k) => {
+                let page = (a & 2) << 2 | (a & 4) | (a & 0x10) >> 3 | (a & 0x20) >> 5;
+                self.page = (page << 1) as u8;
+                BoardRead::Data(3)
+            }
+            Some(Read::Radica64k) => {
+                let index = (a >> 1) as u8 & 0x3f;
+                self.remap = Remap::Radica { index, sram: false };
+                BoardRead::Data(0xffff)
+            }
+            Some(Read::Radica128k) => {
+                let index = (a >> 1) as u8 & 0x3e;
+                self.remap = Remap::Radica { index, sram: true };
+                self.sram_enabled = true;
+                BoardRead::Data(0xffff)
+            }
+            Some(Read::TopShooter) if a >= 0x20_2000 => {
+                BoardRead::Data(self.sram[a as usize & 0xffff & (self.sram.len() - 1)] as u32)
+            }
+            Some(Read::TopShooter) => {
+                // Held buttons pull their bits low.
+                let low = |bits: &[(u16, u8)]| {
+                    bits.iter()
+                        .fold(0xffu8, |v, &(b, m)| if pad & b != 0 { v & !m } else { v })
+                };
+                let v = match a & 0xff {
+                    // Shoot, bet, start.
+                    0x43 => low(&[(button::A, 0x80), (button::B, 0x10), (button::START, 0x20)]),
+                    // Service mode, next option.
+                    0x45 => low(&[(button::UP, 0x08), (button::DOWN, 0x10)]),
+                    // Insert 10 coins.
+                    0x47 => low(&[(button::RIGHT, 0x03)]),
+                    // Clear coins, insert coins.
+                    0x49 => low(&[(button::LEFT, 0x03), (button::C, 0x01)]),
+                    0x51 => 0xa5,
+                    _ => return BoardRead::Bus8,
+                };
+                BoardRead::Data(v as u32)
+            }
+        }
+    }
+
+    /// A write the board takes ([`Cart::board_writes`]); `word` for a 16-bit
+    /// write, whose data the handlers see whole.
+    pub fn board_write(&mut self, a: u32, v: u32, word: bool) {
+        // Pier Solar's board (GPGX `mapper_t5740_w`): byte writes to $A13003,
+        // $A13005 and $A13007 show one of 16 512 KiB banks at $280000,
+        // $300000 and $380000; $A13009 drives the EEPROM. A word write
+        // reaches GPGX's handler with its even address, which none decodes.
+        if let Some(s) = &mut self.spi {
+            match a & 0xff {
+                n @ (0x03 | 0x05 | 0x07) => self.banks[n as usize / 2 + 4] = v as u8 & 0x0f,
+                0x09 => s.write(v as u8, &mut self.sram),
+                _ => {}
+            }
+            return;
+        }
+        let Some(e) = self.db else {
+            return;
+        };
+        let handler = if a >> 8 == 0xa130 {
+            e.time_w
+        } else if a < 0x80_0000 && (self.write_banks >> (a >> 16)) & 1 != 0 {
+            e.regs_w
+        } else {
+            return self.rom_write(a, v, word);
+        };
+        let hit = (0..4).find(|&i| a & e.mask[i] == e.addr[i]);
+        match handler {
+            Some(Write::Regs) => {
+                if let Some(i) = hit {
+                    self.regs[i] = v as u8;
+                }
+            }
+            Some(Write::Custom) if a >> 16 > 0x6f => {
+                self.remap = if v != 0 {
+                    Remap::K32(v as u8 & 0x3f)
+                } else {
+                    Remap::Off
+                };
+            }
+            Some(Write::Custom) => {
+                if let Some(i) = hit {
+                    self.regs[i] = v as u8;
+                }
+                let r = self.regs[0];
+                self.regs[2] = match self.regs[1] & 3 {
+                    0 => r << 1,
+                    1 => r >> 1,
+                    2 => r.rotate_left(4),
+                    _ => r.reverse_bits(),
+                };
+            }
+            Some(Write::CustomAlt) if a >> 16 > 0x5f => {
+                self.remap = if v != 0 {
+                    Remap::K64(v as u8 & 15)
+                } else {
+                    Remap::Off
+                };
+            }
+            Some(Write::CustomAlt) => {
+                if let Some(i) = hit {
+                    self.regs[i] = v as u8;
+                }
+            }
+            Some(Write::Realtec) => match a {
+                0x40_2000 => self.regs[1] = (v as u8 & 3) << 1,
+                0x40_4000 => self.regs[2] = (v as u8 & 3) << 1,
+                // Once ROM access is enabled the mapping holds until reset.
+                0x40_0000 if v & 1 != 0 && self.regs[0] == 0 => {
+                    self.remap = Remap::Realtec {
+                        size: self.regs[1],
+                        bank: self.regs[2],
+                    };
+                    self.regs[0] = v as u8;
+                }
+                _ => {}
+            },
+            Some(Write::Multi256k) => {
+                let page = (v & 1) << 2 | (v & 0xc0) >> 6;
+                self.page = (page << 2) as u8;
+            }
+            Some(Write::Tekken) => match a & 0x0e {
+                0x00 => self.regs[0] = 0,
+                0x02 | 0x0c | 0x0e => {}
+                n if v & 1 != 0 => self.regs[0] |= 1 << ((n - 4) >> 1),
+                _ => {}
+            },
+            Some(Write::TopShooter) if a >= 0x20_2000 => {
+                let m = self.sram.len() - 1;
+                self.sram[a as usize & 0xffff & m] = v as u8;
+            }
+            Some(Write::SegaNet) if a & 0xff == 0xf1 => self.rom_writable = v & 1 == 0,
+            None | Some(Write::TopShooter | Write::SegaNet) => {}
+        }
+    }
+
+    /// Sega Net's writable ROM (SRAM where it is mapped).
+    fn rom_write(&mut self, a: u32, v: u32, word: bool) {
+        let bytes = [
+            (a, if word { (v >> 8) as u8 } else { v as u8 }),
+            (a | 1, v as u8),
+        ];
+        for &(a, b) in &bytes[..1 + word as usize] {
+            if self.sram_hit(a) {
+                let m = self.sram.len() - 1;
+                self.sram[(a - (self.sram_start & 0xff_0000)) as usize & m] = b;
+            } else {
+                let i = self.rom_offset(a) & self.rom_mask;
+                if let Some(r) = self.rom.get_mut(i) {
+                    *r = b;
+                }
+            }
+        }
     }
 
     fn rom_or_sram_read8(&self, a: u32) -> u8 {
         if self.sram_hit(a) {
             return self.sram[(a - (self.sram_start & 0xff_0000)) as usize & (self.sram.len() - 1)];
         }
-        let off = if self.banked {
-            (self.banks[(a >> 19) as usize & 7] as usize) << 19 | (a as usize & 0x7_ffff)
-        } else {
-            a as usize
-        };
-        let idx = off & self.rom_mask;
+        let idx = self.rom_offset(a) & self.rom_mask;
         if idx < self.rom.len() {
             self.rom[idx]
         } else {
@@ -924,12 +1376,7 @@ impl Cart {
                 self.sram[(i + 1) & m],
             ]));
         }
-        let off = if self.banked {
-            (self.banks[(a >> 19) as usize & 7] as usize) << 19 | (a as usize & 0x7_ffff)
-        } else {
-            a as usize
-        };
-        let idx = off & self.rom_mask;
+        let idx = self.rom_offset(a) & self.rom_mask;
         // The ROM has an even length.
         Some(match self.rom.get(idx..idx + 2) {
             Some(w) => u16::from_be_bytes([w[0], w[1]]),
@@ -1052,15 +1499,27 @@ impl Cart {
         extra: Option<CartExtraState>,
     ) {
         self.sram.copy_from_slice(sram);
-        self.sram_enabled = sram_enabled && self.eeprom.is_none();
+        self.sram_enabled = sram_enabled && self.eeprom.is_none() && self.spi.is_none();
         self.banks = banks;
         self.sram_write_protect = sram_write_protect;
-        self.banked = self.rom.get(0x100..0x108) == Some(b"SEGA SSF")
+        self.banked = power_on_banks(&self.rom, self.sram_over_rom).0
             || self.banks != [0, 1, 2, 3, 4, 5, 6, 7];
+        self.page = extra.as_ref().map_or(0, |ex| ex.page);
+        let (regs, remap) = board_power_on(self.db, &self.rom);
+        (self.regs, self.remap, self.rom_writable) = extra
+            .as_ref()
+            .and_then(|ex| ex.board)
+            .unwrap_or((regs, remap, false));
+        if let Some(rom) = extra.as_ref().and_then(|ex| ex.rom.as_ref()) {
+            self.rom.copy_from_slice(rom);
+        }
         if let Some(ex) = extra {
             self.acclaim_eeprom_mapped = ex.acclaim_eeprom_mapped;
             self.jcart_th = ex.jcart_th;
             if let (Some(dst), Some(src)) = (&mut self.eeprom, ex.eeprom) {
+                *dst = src;
+            }
+            if let (Some(dst), Some(src)) = (&mut self.spi, ex.spi) {
                 *dst = src;
             }
         } else {
@@ -1068,6 +1527,9 @@ impl Cart {
             self.jcart_th = true;
             if let Some(e) = &mut self.eeprom {
                 e.reset();
+            }
+            if let Some(s) = &mut self.spi {
+                *s = spi::EepromSpi::default();
             }
         }
     }
@@ -1083,9 +1545,29 @@ impl Cart {
         if let Some(e) = &self.eeprom {
             e.save(w);
         }
+        w.u8(self.page);
+        if self.db.is_some() {
+            w.bytes(&self.regs);
+            w.bytes(&self.remap.encode());
+            w.bool(self.rom_writable);
+        }
+        if self.ram_rom() {
+            w.bytes(&self.rom);
+        }
+        if let Some(s) = &self.spi {
+            s.save(w);
+        }
     }
 
-    pub fn load_extra(&self, r: &mut StateReader) -> CartExtraState {
+    /// Sega Net's ROM, which games are copied into, belongs in save states
+    /// (GPGX does not save it).
+    fn ram_rom(&self) -> bool {
+        self.db.is_some_and(|e| e.time_w == Some(Write::SegaNet))
+    }
+
+    /// `paged`: the state holds the multi-game mapper's page and the database
+    /// board's state (version 18).
+    pub fn load_extra(&self, r: &mut StateReader, paged: bool) -> CartExtraState {
         let acclaim_eeprom_mapped = r.bool();
         let jcart_th = r.bool();
         let has_eeprom = r.bool();
@@ -1098,10 +1580,27 @@ impl Cart {
         } else {
             None
         };
+        let page = if paged { r.u8() & 0x3f } else { 0 };
+        let board = (paged && self.db.is_some()).then(|| {
+            let (mut regs, mut remap) = ([0; 4], [0; 3]);
+            r.bytes_into(&mut regs);
+            r.bytes_into(&mut remap);
+            (regs, Remap::decode(remap), r.bool())
+        });
+        let rom = (paged && self.ram_rom()).then(|| {
+            let mut rom = vec![0; self.rom.len()];
+            r.bytes_into(&mut rom);
+            rom
+        });
+        let spi = (paged && self.spi.is_some()).then(|| spi::EepromSpi::load(r));
         CartExtraState {
             acclaim_eeprom_mapped,
             jcart_th,
             eeprom,
+            page,
+            board,
+            rom,
+            spi,
         }
     }
 }
@@ -1110,6 +1609,13 @@ pub struct CartExtraState {
     acclaim_eeprom_mapped: bool,
     jcart_th: bool,
     eeprom: Option<EepromI2c>,
+    page: u8,
+    /// The database board's registers, mapping and ROM write enable.
+    board: Option<([u8; 4], Remap, bool)>,
+    /// Sega Net's ROM image.
+    rom: Option<Vec<u8>>,
+    /// Pier Solar's EEPROM interface.
+    spi: Option<spi::EepromSpi>,
 }
 
 fn jcart_pad_byte(buttons: u16, th: bool) -> u8 {
@@ -1192,6 +1698,27 @@ fn parse_regions(f: &[u8]) -> Regions {
         japan_pal: bits & 2 != 0,
         usa: bits & 4 != 0,
         europe: bits & 8 != 0,
+    }
+}
+
+/// The ROM image in `data` without a copier's 512-byte header. An SMD file
+/// ($AA $BB at bytes 8-9) has one, as has (GPGX `load_rom`) any file of an
+/// odd number of 512-byte blocks without "SEGA" at $100. The image is
+/// interleaved in 16 KiB blocks unless it reads "SEGA" at $100 itself: a
+/// plain dump behind a header, which GPGX deinterleaves into garbage.
+fn strip_copier_header(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let sega = |d: &[u8]| d.get(0x100..0x104) == Some(b"SEGA");
+    let smd = n % 0x4000 == 512 && n > 512 && data[8] == 0xaa && data[9] == 0xbb;
+    let odd_blocks = n > 512 && n % 512 == 0 && (n / 512) % 2 == 1;
+    if !smd && (!odd_blocks || sega(data)) {
+        return data.to_vec();
+    }
+    let body = &data[512..];
+    if sega(body) {
+        body.to_vec()
+    } else {
+        deinterleave_smd(body)
     }
 }
 

@@ -68,7 +68,11 @@ export EXACT_OLD=$old EXACT_NEW=$new EXACT_CACHE=$cache EXACT_OUT=$out EXACT_FRA
 xargs -0 -n 1 -P "$jobs" bash -c '
     rom=$1
     id=$(printf "%s" "$rom" | cksum | cut -d" " -f1)
-    [ -s "$EXACT_CACHE/$id" ] || "$EXACT_BIN" "$EXACT_OLD" "$rom" "$EXACT_FRAMES" > "$EXACT_CACHE/$id" 2>/dev/null || true
+    # Renamed when complete, so a stopped run leaves no short cache entry.
+    [ -s "$EXACT_CACHE/$id" ] || {
+        "$EXACT_BIN" "$EXACT_OLD" "$rom" "$EXACT_FRAMES" > "$EXACT_CACHE/$id.part" 2>/dev/null
+        mv "$EXACT_CACHE/$id.part" "$EXACT_CACHE/$id"
+    }
     "$EXACT_BIN" "$EXACT_NEW" "$rom" "$EXACT_FRAMES" > "$EXACT_OUT/$id" 2>/dev/null || true
     if cmp -s "$EXACT_CACHE/$id" "$EXACT_OUT/$id"; then
         printf "same\t%s\n" "$rom"

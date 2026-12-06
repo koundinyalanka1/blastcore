@@ -150,6 +150,22 @@ fn pico_registers_pen_buttons_pages_and_state() {
 }
 
 #[test]
+fn title_calibration_moves_the_beam_latch_for_a_manually_selected_gun() {
+    let mut rom = SMOKE.to_vec();
+    rom[0x150..0x15a].copy_from_slice(b"BODY COUNT");
+    let mut g = Genesis::new(&rom, None).unwrap();
+    g.hw.io.set_gun(Gun::Justifiers);
+    g.hw.io.write(5, 0x80);
+    g.hw.io.gun_xy[0] = (100, 50);
+    g.hw.vdp.regs[0] |= 2;
+    g.hw.vdp.hv_latch = 0;
+    g.gun_line(50);
+    assert_eq!(g.hw.vdp.hv_latch, 0);
+    g.gun_line(26);
+    assert_eq!(g.hw.vdp.hv_latch, 0x10000 | 26 << 8 | (50 + 68));
+}
+
+#[test]
 fn menacer_spot_latches_hv_counter_and_raises_level_2() {
     let mut g = Genesis::new(SMOKE, None).unwrap();
     g.hw.io.set_gun(Gun::Menacer);
@@ -305,6 +321,32 @@ fn memory_dma_chunk_shows_on_its_own_line() {
     assert_ne!(g.hw.vdp.frame[last - vdp::MAX_W], backdrop);
 }
 
+/// Bad Omen: a 68000-memory DMA to VSRAM after a VRAM copy runs at the
+/// word rate, not at the copy's half rate.
+#[test]
+fn memory_dma_after_a_vram_copy_runs_at_its_own_rate() {
+    let mut v = vdp::Vdp::new(false);
+    // Display and DMA on, H32, increment 2.
+    for r in [0x8004, 0x8154, 0x8c00, 0x8f02] {
+        v.write_ctrl(r, 0);
+    }
+    v.begin_line(224, true);
+    // A 4-byte VRAM copy.
+    for r in [0x9304, 0x9400, 0x9500, 0x9600, 0x97c0] {
+        v.write_ctrl(r, 0);
+    }
+    v.write_ctrl(0x0000, 0);
+    assert!(!v.write_ctrl(0x00c0, 0));
+    // 40 words from $FF0000 to VSRAM: 161 words a line in VBlank.
+    for r in [0x9328, 0x9400, 0x9500, 0x9680, 0x977f] {
+        v.write_ctrl(r, 900);
+    }
+    v.write_ctrl(0x4000, 900);
+    assert!(v.write_ctrl(0x0090, 900));
+    let (dma, end) = v.mem_dma(900).unwrap();
+    assert_eq!((dma.len, end), (40, 900 + 40 * 3420 / 161));
+}
+
 /// A display-on H40 VDP with an 8x8 sprite at x = 0 on lines 10-17.
 fn sprite_vdp() -> vdp::Vdp {
     let mut v = vdp::Vdp::new(false);
@@ -361,6 +403,36 @@ fn display_switch_redraws_within_hblank_and_blanks_after() {
     assert_ne!(px(10), px(9));
     assert_eq!(px(11), px(10));
     assert_eq!(px(12), px(9));
+}
+
+#[test]
+fn a_late_display_enable_parses_fewer_sprites_but_follows_every_link() {
+    // Ranger-X turns the display on 752 master clocks into an HBlank: the
+    // next line's parse then stops after 32 entries, yet entry 0 may still
+    // link to entry 40.
+    let mut v = sprite_vdp();
+    let words = |v: &mut vdp::Vdp, a: u16, data: &[u16]| {
+        v.write_ctrl(0x4000 | (a & 0x3fff), 0);
+        v.write_ctrl(a >> 14, 0);
+        for &d in data {
+            v.write_data(d, 0, false);
+        }
+    };
+    words(&mut v, 0xf800, &[128 + 100, 40]);
+    words(&mut v, 0xf940, &[128 + 10, 0, 1, 128]);
+    v.start_line(224, true);
+    v.start_line(261, false);
+    for l in 0..=8 {
+        v.start_line(l, false);
+    }
+    v.write_ctrl(0x8104, 3000);
+    v.start_line(9, false);
+    v.write_ctrl(0x8144, 752);
+    v.start_line(10, false);
+    v.start_line(11, false);
+    let px = |l: usize| v.frame[l * vdp::MAX_W];
+    assert_ne!(px(10), px(9), "entry 40 is on line 10");
+    assert_eq!(px(10), px(11));
 }
 
 #[test]
@@ -474,6 +546,7 @@ fn main_bus_16bit_io_does_not_double_read_and_z80_bus_requires_not_reset() {
     let mut bus = MainBus {
         hw: &mut g.hw,
         z80_ctl: None,
+        z80: false,
     };
     let w = bus.read16(0xa1_0002);
     assert_eq!(w >> 8, w & 0xff, "16-bit I/O read duplicates single byte");
@@ -493,6 +566,473 @@ fn main_bus_16bit_io_does_not_double_read_and_z80_bus_requires_not_reset() {
     let psg_before = bus.hw.psg.clone();
     bus.write8(0xa0_7f11, 0x90);
     assert_eq!(format!("{:?}", bus.hw.psg), format!("{psg_before:?}"));
+}
+
+#[test]
+fn unused_addresses_read_the_prefetch_but_the_z80_reads_ff() {
+    // GPGX returns the prefetched word at the 68000 PC from unused and, with
+    // its default "System Lock-Ups" option, illegal addresses (Olympic Gold).
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    let mut bus = MainBus {
+        hw: &mut g.hw,
+        z80_ctl: None,
+        z80: false,
+    };
+    bus.hw.pc = 0x100; // "SEGA"
+    assert_eq!(bus.read16(0x95_38d8), 0x5345, "32X area");
+    assert_eq!(bus.read8(0x40_0001), 0x45, "expansion area, odd byte");
+    assert_eq!(bus.read16(0xc0_0018), 0x5345, "unused VDP port");
+    assert_eq!(bus.read8(0xa1_4000), 0x53, "TMSS register");
+    // Through its bank window the Z80 reads $FF there (GPGX `zbank_unused_r`).
+    g.hw.z80_bank = 0x40_0000;
+    assert_eq!(ZBus(&mut g.hw).read(0x8006), 0xff);
+    g.hw.z80_bank = 0x80_0000;
+    assert_eq!(ZBus(&mut g.hw).read(0x8000), 0xff);
+}
+
+#[test]
+fn the_multi_game_mapper_switches_only_to_a_page_with_a_reset_vector() {
+    // Four 64 KiB pages; page 2 holds a game (reset PC $200), page 1 data.
+    let mut rom = rom_with_header(0x4_0000, b"GM 00000000-00", b"MULTI");
+    rom[0x1_0004..0x1_0008].copy_from_slice(&0x1234_5677u32.to_be_bytes());
+    rom[0x2_0004..0x2_0008].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    rom[0x2_0200] = 0x4e;
+    rom[0x3_0005] = 3;
+    let mut g = Genesis::new(&rom, None).unwrap();
+    let mut bus = MainBus {
+        hw: &mut g.hw,
+        z80_ctl: None,
+        z80: false,
+    };
+    bus.write8(0xa1_3002, 0);
+    assert_eq!(bus.read8(0x200), 0x4e, "page 2 at $000000");
+    assert_eq!(bus.read16(0x1_0004), 0x0003, "page 3 at $010000");
+    bus.write8(0xa1_3001, 0);
+    assert_eq!(bus.read8(0x200), 0x4e, "page 1 has no reset vector");
+    let state = g.save_state();
+    let mut bus = MainBus {
+        hw: &mut g.hw,
+        z80_ctl: None,
+        z80: false,
+    };
+    bus.write8(0xa1_3000, 0);
+    assert_eq!(bus.read8(0x200), 0x60, "back to page 0");
+    assert!(g.load_state(&state));
+    assert_eq!(g.hw.cart.read8(0x200), 0x4e, "the page is saved");
+    g.reset();
+    assert_eq!(g.hw.cart.read8(0x200), 0x60, "a reset maps page 0");
+}
+
+#[test]
+fn copier_headers_are_stripped_with_or_without_the_smd_signature() {
+    let mut rom: Vec<u8> = (0..0x8000u32).map(|i| (i * 7 + (i >> 8)) as u8).collect();
+    rom[0x100..0x104].copy_from_slice(b"SEGA");
+    // Each 16 KiB block holds the odd bytes, then the even ones.
+    let interleaved: Vec<u8> = rom
+        .chunks(0x4000)
+        .flat_map(|c| {
+            let odd = c.iter().skip(1).step_by(2);
+            odd.chain(c.iter().step_by(2)).copied().collect::<Vec<_>>()
+        })
+        .collect();
+    let headered = |body: &[u8], sig: bool| {
+        let mut file = vec![0u8; 512];
+        file[..2].copy_from_slice(&[2, 3]);
+        if sig {
+            file[8..10].copy_from_slice(&[0xaa, 0xbb]);
+        }
+        file.extend_from_slice(body);
+        file
+    };
+    let image = |file: &[u8]| {
+        let cart = Cart::new(file).unwrap();
+        (0..rom.len() as u32)
+            .map(|a| cart.read8(a))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(image(&headered(&interleaved, true)), rom, "SMD file");
+    // Langrisser Hikari II (J) (REV 00) [T+Chi]: no $AA $BB (GPGX's rule).
+    assert_eq!(
+        image(&headered(&interleaved, false)),
+        rom,
+        "unsigned SMD file"
+    );
+    assert_eq!(
+        image(&headered(&rom, false)),
+        rom,
+        "plain dump behind a header"
+    );
+
+    // An odd number of 512-byte blocks with "SEGA" at $100 is a plain dump.
+    let mut intro = rom[..0x4200].to_vec();
+    intro[..4].copy_from_slice(&[0, 0xff, 0x80, 0]);
+    let cart = Cart::new(&intro).unwrap();
+    assert_eq!([cart.read8(1), cart.read8(0x4100)], [0xff, intro[0x4100]]);
+}
+
+#[test]
+fn an_odd_size_rom_ends_with_a_zero_low_byte() {
+    let mut rom = vec![0u8; 0x8001];
+    rom[0x8000] = 0x12;
+    let cart = Cart::new(&rom).unwrap();
+    // GPGX's $FF padding overwrites the last byte.
+    let last = if cfg!(feature = "gpgx-parity") {
+        0xff
+    } else {
+        0x12
+    };
+    assert_eq!([cart.read8(0x8000), cart.read8(0x8001)], [last, 0]);
+    assert_eq!(cart.read8(0x8002), 0xff, "past the ROM");
+}
+
+/// `rom` with header checksum `chk` and the word at `fix` set so that the
+/// words from $200 sum to `real`: a match in the cartridge database.
+fn with_checksums(mut rom: Vec<u8>, chk: u16, real: u16, fix: usize) -> Vec<u8> {
+    rom[0x18e..0x190].copy_from_slice(&chk.to_be_bytes());
+    rom[fix..fix + 2].fill(0);
+    let sum = rom[0x200..].chunks(2).fold(0u16, |s, w| {
+        s.wrapping_add(u16::from_be_bytes([w[0], w[1]]))
+    });
+    rom[fix..fix + 2].copy_from_slice(&real.wrapping_sub(sum).to_be_bytes());
+    rom
+}
+
+fn main_bus(g: &mut Genesis) -> MainBus<'_> {
+    MainBus {
+        hw: &mut g.hw,
+        z80_ctl: None,
+        z80: false,
+    }
+}
+
+#[test]
+fn database_protection_registers_answer_the_68000_and_the_z80() {
+    // Lion King 2: registers at $400000 and $400004, mask $FFFFFD.
+    let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"PIRATE");
+    let mut g = Genesis::new(&with_checksums(rom, 0xffff, 0x1d9b, 0x1_0000), None).unwrap();
+    g.hw.pc = 0x100; // Open bus: the prefetch "SE".
+    let mut bus = main_bus(&mut g);
+    bus.write8(0x40_0000, 0x12);
+    bus.write16(0x40_0006, 0x3456);
+    assert_eq!(bus.read8(0x40_0002), 0x12, "mirrored by the mask");
+    assert_eq!(bus.read16(0x40_0000), 0x0012, "word reads get the byte");
+    assert_eq!(bus.read8(0x40_0004), 0x56, "word writes latch the low byte");
+    assert_eq!(bus.read8(0x40_0001), b'E', "unmatched: open bus");
+    assert_eq!(bus.read16(0x40_0008), b'S' as u16, "a byte of it for words");
+    // The default multi-game mapper and SRAM switch are not on the board.
+    bus.write8(0xa1_3001, 1);
+    bus.write8(0xa1_30f1, 0);
+    assert_eq!(bus.read8(0x200), 0x60);
+    g.hw.z80_bank = 0x40_0000;
+    assert_eq!(ZBus(&mut g.hw).read(0x8004), 0x56, "the Z80 reads them too");
+    assert_eq!(
+        ZBus(&mut g.hw).read(0x8001),
+        b'E',
+        "with the 68000's open bus"
+    );
+    let state = g.save_state();
+    main_bus(&mut g).write8(0x40_0000, 0);
+    assert!(g.load_state(&state));
+    assert_eq!(
+        main_bus(&mut g).read8(0x40_0000),
+        0x12,
+        "registers are saved"
+    );
+    g.reset();
+    assert_eq!(main_bus(&mut g).read8(0x40_0000), 0x12, "and survive reset");
+}
+
+#[test]
+fn database_registers_at_a130_read_as_words() {
+    // Pocket Monster: registers shifted right at $A13000, $A13002 and $A1303E.
+    let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"PIRATE");
+    let mut g = Genesis::new(&with_checksums(rom, 0xd6fc, 0x1eb1, 0x1_0000), None).unwrap();
+    g.hw.pc = 0x100;
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read16(0xa1_303e), 0x000f);
+    assert_eq!(
+        bus.read8(0xa1_303e),
+        0x00,
+        "an even byte read takes the upper half"
+    );
+    assert_eq!(bus.read8(0xa1_303f), b'E', "unmatched: open bus");
+    bus.write8(0xa1_3000, 0x42);
+    assert_eq!(bus.read16(0xa1_3000), 0x0021);
+    assert_eq!(bus.read8(0x200), 0x60, "no multi-game mapper");
+}
+
+#[test]
+fn realtec_boots_from_its_boot_rom_then_maps_fixed_banks() {
+    // Whac-a-Critter: the 8 KiB boot ROM at $7E000 is everywhere after reset.
+    let mut rom = rom_with_header(0x8_0000, b"GM 00000000-00", b"REALTEC");
+    for (i, b) in rom.iter_mut().enumerate().skip(0x400) {
+        *b = (i >> 16) as u8 | 0x80;
+    }
+    rom[0x7_e000..0x7_e008].copy_from_slice(&[0, 0xff, 0xf0, 0, 0, 0, 0x01, 0x00]);
+    rom[0x7_f234] = 0x5a;
+    let mut g = Genesis::new(&with_checksums(rom, 0xffff, 0xf863, 0x6_0000), None).unwrap();
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read16(0x6), 0x0100, "the boot ROM's reset vector");
+    assert_eq!(bus.read8(0x31_3234), 0x5a, "mirrored every 8 KiB");
+    // ROM A16 (bank bit 1) fixed at 1: bank n shows (n & 5) | 2.
+    bus.write8(0x40_2000, 1);
+    bus.write8(0x40_4000, 1);
+    bus.write8(0x40_0000, 1);
+    assert_eq!(bus.read8(0x1000), 0x82, "bank 0 shows bank 2");
+    assert_eq!(bus.read8(0x5_1000), 0x87, "bank 5 shows bank 7");
+    assert_eq!(bus.read8(0x0c_1000), 0x86, "VA19-VA21 are not decoded");
+    bus.write8(0x40_4000, 0);
+    bus.write8(0x40_0000, 1);
+    assert_eq!(bus.read8(0x1000), 0x82, "the mapping holds until reset");
+    g.reset();
+    assert_eq!(
+        g.hw.cart.read8(0x31_3234),
+        0x5a,
+        "reset brings back the boot ROM"
+    );
+}
+
+#[test]
+fn custom_registers_shuffle_bits_and_bank_32_kib() {
+    // Mulan: registers at $600001/3/5 (mask $F00007), 32 KiB banks above $700000.
+    let mut rom = rom_with_header(0x20_0000, b"GM 00000000-00", b"PIRATE");
+    for (i, b) in rom.iter_mut().enumerate().skip(0x400) {
+        *b = (i >> 15) as u8;
+    }
+    let mut g = Genesis::new(&with_checksums(rom, 0x0404, 0x1b40, 0x1f_0000), None).unwrap();
+    let mut bus = main_bus(&mut g);
+    bus.write8(0x6a_bcd1, 0x83);
+    for (mode, want) in [(0, 0x06), (1, 0x41), (2, 0x38), (3, 0xc1)] {
+        bus.write8(0x60_0003, mode);
+        assert_eq!(bus.read8(0x60_0005), want, "mode {mode}");
+    }
+    assert_eq!(bus.read8(0x60_0001), 0x83);
+    bus.write8(0x70_0000, 2);
+    // 32 KiB banks 2 and 3, ORed into each 64 KiB bank's address.
+    assert_eq!(bus.read8(0x1000), 2);
+    assert_eq!(bus.read8(0x9000), 3);
+    assert_eq!(bus.read8(0x2_1000), 6, "bank 2: $20000 | $10000");
+    assert_eq!(bus.read8(0x10_1000), 0x20, "only $000000-$0FFFFF");
+    let state = g.save_state();
+    g.reset();
+    assert_eq!(g.hw.cart.read8(0x1000), 0, "the board resets its mapping");
+    assert!(g.load_state(&state));
+    assert_eq!(g.hw.cart.read8(0x9000), 3, "the mapping is saved");
+    main_bus(&mut g).write8(0x70_0000, 0);
+    assert_eq!(g.hw.cart.read8(0x9000), 1);
+}
+
+#[test]
+fn radica_and_1800_in_1_menus_switch_banks_on_a130_reads() {
+    let mut rom = rom_with_header(0x40_0000, b"GM 00000000-00", b"RADICA");
+    for (i, b) in rom.iter_mut().enumerate().skip(0x400) {
+        *b = (i >> 16) as u8;
+    }
+    // Radica Volume 1: bank n shows bank n | index, index = address bits 1-6.
+    let mut g = Genesis::new(
+        &with_checksums(rom.clone(), 0x24f4, 0xfc84, 0x3f_0000),
+        None,
+    )
+    .unwrap();
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read16(0xa1_3020), 0xffff);
+    assert_eq!((bus.read8(0x1000), bus.read8(0x21_1000)), (0x10, 0x31));
+    g.reset();
+    assert_eq!(
+        g.hw.cart.read8(0x1000),
+        0x10,
+        "the game stays mapped on reset"
+    );
+    // 1800-in-1: $A13018 selects $040000 and returns the largest menu.
+    let mut g = Genesis::new(&with_checksums(rom, 0x3296, 0x2370, 0x3f_0000), None).unwrap();
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read16(0xa1_3018), 3);
+    assert_eq!((bus.read8(0x1000), bus.read8(0x3d_1000)), (4, 1));
+}
+
+#[test]
+fn quackshot_rev_a_repeats_each_256_kib_half_through_1_mib() {
+    let mut rom = rom_with_header(0x8_0000, b"GM 00004054-01", b"QUACKSHOT");
+    rom[0x18e..0x190].copy_from_slice(&[0xa4, 0xb3]);
+    for (i, b) in rom.iter_mut().enumerate().skip(0x400) {
+        *b = (i >> 16) as u8;
+    }
+    let mut g = Genesis::new(&rom, None).unwrap();
+    let c = &g.hw.cart;
+    assert_eq!(
+        (c.read8(0x1000), c.read8(0xc_1000)),
+        (0, 0),
+        "$0C0000: bank 0"
+    );
+    assert_eq!(
+        (c.read8(0x13_1000), c.read8(0x1f_1000)),
+        (7, 7),
+        "upper half"
+    );
+    assert_eq!(
+        (c.read8(0x31_1000), c.read8(0x2c_1000)),
+        (5, 0),
+        "VA21 unused"
+    );
+    g.reset();
+    assert_eq!(g.hw.cart.read8(0x15_1000), 5, "after reset");
+}
+
+#[test]
+fn sega_net_rom_takes_writes_until_protected() {
+    // Game no Kanzume Otokuyou.
+    let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"SEGANET");
+    let mut g = Genesis::new(&with_checksums(rom, 0x0000, 0xf9d1, 0x1_0000), None).unwrap();
+    let mut bus = main_bus(&mut g);
+    bus.write16(0x1000, 0xbeef);
+    assert_eq!(bus.read16(0x1000), 0, "write-protected at power-on");
+    bus.write8(0xa1_30f1, 0);
+    bus.write16(0x1000, 0xbeef);
+    bus.write8(0x1003, 0x42);
+    assert_eq!((bus.read16(0x1000), bus.read8(0x1003)), (0xbeef, 0x42));
+    bus.write8(0xa1_30f1, 1);
+    bus.write16(0x1000, 0);
+    assert_eq!(bus.read16(0x1000), 0xbeef);
+    let state = g.save_state();
+    main_bus(&mut g).write8(0xa1_30f1, 0);
+    main_bus(&mut g).write16(0x1000, 0x1234);
+    assert!(g.load_state(&state));
+    assert_eq!(
+        main_bus(&mut g).read16(0x1000),
+        0xbeef,
+        "states keep the ROM"
+    );
+    main_bus(&mut g).write16(0x1000, 0x1234);
+    assert_eq!(
+        main_bus(&mut g).read16(0x1000),
+        0xbeef,
+        "and its write protection"
+    );
+}
+
+#[test]
+fn top_shooter_reads_buttons_and_tekken_counts_protection_bits() {
+    let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"ARCADE");
+    let mut g = Genesis::new(&with_checksums(rom, 0xffff, 0x3632, 0x1_0000), None).unwrap();
+    g.hw.io.buttons[0] = button::A | button::RIGHT;
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read8(0x20_0043), 0x7f, "shoot");
+    assert_eq!(bus.read8(0x20_0047), 0xfc, "insert coins");
+    assert_eq!(bus.read8(0x20_0051), 0xa5);
+    bus.write8(0x20_2001, 0x99);
+    assert_eq!(bus.read8(0x20_2001), 0x99, "SRAM from $202000");
+
+    // Tekken 3 Special: D0 of writes to $400004-$40000A sets counter bits.
+    let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"TEKKEN");
+    let mut g = Genesis::new(&with_checksums(rom, 0x0000, 0xc2f0, 0x1_0000), None).unwrap();
+    let mut bus = main_bus(&mut g);
+    bus.write16(0x40_0004, 1);
+    bus.write16(0x40_0008, 0xff);
+    bus.write16(0x40_000a, 0xfe);
+    assert_eq!(bus.read16(0x40_0002), 4, "bits 0 and 2, minus one");
+    bus.write16(0x40_0000, 0xff);
+    assert_eq!(bus.read16(0x40_0002), 0xffff);
+}
+
+/// One byte each way over Pier Solar's SPI port ($A13009 writes SI = D0,
+/// SCK = D1, /HOLD = D2, /CS = D3; $A130xx reads SO in D0), with SO sampled
+/// after each rising clock edge.
+fn spi_byte(bus: &mut MainBus<'_>, out: u8) -> u8 {
+    (0..8).rev().fold(0, |acc, i| {
+        let si = out >> i & 1;
+        bus.write8(0xa1_3009, 0x4 | si);
+        bus.write8(0xa1_3009, 0x6 | si);
+        acc << 1 | bus.read8(0xa1_3001) & 1
+    })
+}
+
+/// Selects the EEPROM, sends `bytes` and returns what came back.
+fn spi_command(bus: &mut MainBus<'_>, bytes: &[u8]) -> Vec<u8> {
+    bus.write8(0xa1_3009, 0x4);
+    let back = bytes.iter().map(|&b| spi_byte(bus, b)).collect();
+    bus.write8(0xa1_3009, 0xc);
+    back
+}
+
+#[test]
+fn pier_solar_board_banks_512_kib_pages_and_saves_to_its_spi_eeprom() {
+    let mut rom = rom_with_header(0x80_0000, b"GM T-574013-00", b"PIER SOLAR");
+    for bank in 0..16 {
+        rom[bank << 19 | 0x1234] = 0x10 + bank as u8;
+    }
+    rom[0x1_8100..0x1_8104].copy_from_slice(&[1, 2, 3, 4]);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(
+        g.hw.cart.sram.len(),
+        0x1_0000,
+        "the save is the 64 KiB EEPROM"
+    );
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read8(0x28_1234), 0x15, "bank 5 at power-on");
+    bus.write8(0xa1_3003, 0x3a); // 16 banks: D3-D0
+    bus.write8(0xa1_3005, 0x07);
+    bus.write8(0xa1_3007, 0x00);
+    bus.write16(0xa1_3002, 0x0003); // ignored, as by GPGX
+    assert_eq!(
+        [
+            bus.read8(0x28_1234),
+            bus.read8(0x30_1234),
+            bus.read8(0x38_1234)
+        ],
+        [0x1a, 0x17, 0x10]
+    );
+    assert_ne!(
+        bus.read8(0x40_1234),
+        0x18,
+        "the upper 4 MiB only through the banks"
+    );
+    // Byte reads of $0181xx mirror the first 32 KiB; words read the ROM.
+    assert_eq!(bus.read8(0x01_8100), bus.read8(0x100));
+    assert_eq!(bus.read16(0x01_8100), 0x0102);
+
+    // A write needs WREN; READ then streams the array.
+    spi_command(&mut bus, &[0x02, 0x12, 0x34, 0xa5]);
+    assert_eq!(
+        spi_command(&mut bus, &[0x03, 0x12, 0x34, 0])[3],
+        0xff,
+        "not enabled"
+    );
+    spi_command(&mut bus, &[0x06]);
+    assert_eq!(spi_command(&mut bus, &[0x05, 0])[1], 0x02, "WEL set");
+    spi_command(&mut bus, &[0x02, 0x12, 0x7f, 0xa5, 0x5a]); // wraps in the page
+    let back = spi_command(&mut bus, &[0x03, 0x12, 0x7f, 0, 0]);
+    assert_eq!(back[3..], [0xa5, 0xff]);
+    assert_eq!(bus.read8(0xa1_3000), 0, "SO reads in the odd byte");
+    // BP1-BP0 = 3 protects everything.
+    spi_command(&mut bus, &[0x01, 0x0c]);
+    spi_command(&mut bus, &[0x02, 0x00, 0x00, 0x77]);
+    let g = &mut g;
+    assert_eq!(
+        [
+            g.hw.cart.sram[0x127f],
+            g.hw.cart.sram[0x1200],
+            g.hw.cart.sram[0]
+        ],
+        [0xa5, 0x5a, 0xff]
+    );
+
+    // Mid-command state survives a save state; a reset maps the banks back.
+    let mut bus = main_bus(g);
+    bus.write8(0xa1_3009, 0x4);
+    for b in [0x03, 0x12] {
+        spi_byte(&mut bus, b);
+    }
+    let state = g.save_state();
+    let mut bus = main_bus(g);
+    spi_byte(&mut bus, 0x7f);
+    assert_eq!(spi_byte(&mut bus, 0), 0xa5);
+    assert!(g.load_state(&state));
+    let mut bus = main_bus(g);
+    spi_byte(&mut bus, 0x00);
+    assert_eq!(spi_byte(&mut bus, 0), 0x5a, "resumed at the address byte");
+    assert_eq!(bus.read8(0x28_1234), 0x1a);
+    g.reset();
+    assert_eq!(main_bus(g).read8(0x28_1234), 0x15);
 }
 
 #[test]
@@ -625,6 +1165,39 @@ fn vdp_2cell_vscroll_left_column_quirk_and_window_bug() {
 }
 
 #[test]
+fn plane_a_stops_at_the_h32_width_after_a_mid_frame_switch() {
+    // Zoom switches an H40 frame to H32 at line 3: the frame stays 320
+    // wide and Plane B fills it, but Plane A ends at 256 pixels (GPGX
+    // `window_clip`).
+    let mut v = Vdp::new(false);
+    v.regs[0] = 0x04;
+    v.regs[1] = 0x44;
+    v.regs[2] = 0x30; // Plane A at $C000
+    v.regs[4] = 0x07; // Plane B at $E000
+    v.regs[12] = 0x81; // H40
+    v.regs[16] = 0x01; // 64x32
+    v.vram[32..64].fill(0x11);
+    v.vram[64..96].fill(0x22);
+    v.cram[1] = 0x000e;
+    v.cram[2] = 0x00e0;
+    for c in 0..64 {
+        v.vram[0xc000 + c * 2 + 1] = 1;
+        v.vram[0xe000 + c * 2 + 1] = 2;
+    }
+    v.begin_line(0, false);
+    v.regs[12] = 0x80;
+    v.begin_line(5, false);
+    v.draw_active_line();
+    let px = |x: usize| v.frame[5 * vdp::MAX_W + x];
+    let is_red = |p: u32| (p >> 16) & 0xff > 0x80 && (p >> 8) & 0xff == 0 && p & 0xff == 0;
+    let is_green = |p: u32| (p >> 16) & 0xff == 0 && (p >> 8) & 0xff > 0x80 && p & 0xff == 0;
+    assert_eq!(v.width, 320);
+    assert!(is_red(px(255)), "Plane A: {:08x}", px(255));
+    assert!(is_green(px(256)), "Plane B beyond 256: {:08x}", px(256));
+    assert!(is_green(px(319)));
+}
+
+#[test]
 fn z80_psg_write_applies_68k_bus_access_wait_before_ticking_psg() {
     let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
     g.hw.frame_mclk = 0;
@@ -639,6 +1212,45 @@ fn z80_psg_write_applies_68k_bus_access_wait_before_ticking_psg() {
         before + PSG_DIV,
         "PSG must tick at 240 MCLK before applying a Z80 write at 210 + 45 MCLK"
     );
+}
+
+#[test]
+fn only_a_ym2612_data_write_brings_the_chip_up_to_date() {
+    // Nikkan Sports Pro Yakyuu Van's driver writes the address of register
+    // $27 just past the frame end; rendering there would slip a sample.
+    let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
+    g.hw.frame_mclk = 0;
+    g.hw.snd.ym_next = 0;
+    g.hw.snd.ym_out.clear();
+    g.hw.z80_cycle = 2 * YM_DIV + 1;
+    ZBus(&mut g.hw).write(0x4000, 0x27);
+    assert_eq!((g.hw.snd.ym_next, g.hw.snd.ym_out.len()), (0, 0));
+    ZBus(&mut g.hw).write(0x4001, 0x00);
+    assert_eq!((g.hw.snd.ym_next, g.hw.snd.ym_out.len()), (3 * YM_DIV, 3));
+}
+
+#[test]
+fn z80_waits_for_a_dma_at_its_access_and_repeats_after_the_wait() {
+    // LDIR from the 68000 bank during a 68000-memory DMA (Vectorman's sound
+    // driver): the read waits from its access time (the 16 table cycles) for
+    // the DMA's end, then the 3-cycle bus access, then the 5-cycle repeat.
+    let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
+    g.hw.frame_mclk = 0;
+    (g.hw.z80_reset, g.hw.z80_busreq) = (false, false);
+    g.hw.zram[..2].copy_from_slice(&[0xed, 0xb0]);
+    g.z80.pc = 0;
+    g.z80.set_hl(0x8000);
+    g.z80.set_de(0x1000);
+    g.z80.set_bc(2);
+    g.z80_mclk = 0;
+    g.hw.dma_end = 1000;
+    g.run_z80(1);
+    assert_eq!(g.z80.pc, 0, "LDIR repeats");
+    assert_eq!(g.z80_mclk, 1000 + 3 * 15 + 5 * 15);
+    // Without a DMA the access comes 16 cycles in.
+    g.run_z80(g.z80_mclk + 1);
+    assert_eq!(g.z80.pc, 2);
+    assert_eq!(g.z80_mclk, 1120 + 16 * 15 + 3 * 15);
 }
 
 #[test]
@@ -775,14 +1387,133 @@ fn delayed_irq_across_movem_advances_prev_start_by_variable_cycles() {
     g.hw.vdp.regs[1] = 0x20;
     g.hw.vdp.raise_vint();
     g.hw.irq_hold = Some((0, 6));
-    // Run the delayed MOVEM.L (68 cycles = 476 MCLK).
+    // Run the delayed MOVEM.L (68 cycles = 476 MCLK); the VBlank follows
+    // in the same run.
     g.run_until(movem_start + 1);
-    assert_eq!(g.prev_ipl, 6);
+    assert_eq!(g.cpu.pc, 0x220);
     assert_eq!(
-        g.prev_start,
-        movem_start + 56 * 7,
+        g.hw.irq_mclk,
+        (movem_start + 56 * 7) as i64,
         "delayed IRQ E-clock phase must include MOVEM.L's 56 variable cycles"
     );
+}
+
+#[test]
+fn delayed_irq_through_a_looping_dbf_takes_the_phase_two_cycles_early() {
+    // $200: MOVE #$2000, SR; $204: DBF D0, $204 (Virtual Bart's register
+    // upload loop lets a DBF through when it enables a pending VBlank).
+    let mut rom = vec![0u8; 0x400];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    rom[0x78..0x7c].copy_from_slice(&0x0000_0220u32.to_be_bytes());
+    rom[0x200..0x208].copy_from_slice(&[0x46, 0xfc, 0x20, 0x00, 0x51, 0xc8, 0xff, 0xfe]);
+    rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
+    let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+    g.cpu_mclk = 100;
+    g.refresh = 10_000;
+    g.run_until(101);
+    g.cpu.d[0] = 5;
+    let dbf_start = g.cpu_mclk;
+    g.hw.vdp.regs[1] = 0x20;
+    g.hw.vdp.raise_vint();
+    g.hw.irq_hold = Some((0, 6));
+    g.run_until(dbf_start + 1);
+    assert_eq!(
+        (g.cpu.pc, g.cpu.d[0]),
+        (0x220, 4),
+        "one DBF, then the VBlank"
+    );
+    // Musashi charges -2 cycles inside the handler, before the table's 12.
+    assert_eq!(g.hw.irq_mclk, (dbf_start - 2 * 7) as i64);
+}
+
+#[test]
+fn an_interrupt_an_sr_write_unmasks_is_taken_before_the_run_ends() {
+    // $200: MOVE #$2000, SR; $204: BRA.S $204. The VBlank handler at $220
+    // is an RTE. Comix Zone's HBlank handler ends past the line with its RTE
+    // and must take the next pending HBlank before the line counter moves on.
+    let mut rom = vec![0u8; 0x400];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    rom[0x78..0x7c].copy_from_slice(&0x0000_0220u32.to_be_bytes());
+    rom[0x200..0x206].copy_from_slice(&[0x46, 0xfc, 0x20, 0x00, 0x60, 0xfe]);
+    rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
+    let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+    g.cpu_mclk = 100;
+    g.refresh = 10_000;
+    g.hw.vdp.regs[1] = 0x20;
+    g.hw.vdp.raise_vint();
+    // The MOVE to SR starts one cycle before the end of the run.
+    g.run_until(101);
+    assert_eq!(g.cpu.pc, 0x220, "VBlank entered within the same run");
+    assert_eq!(g.hw.vdp.ipl(), 0, "and acknowledged");
+    // With nothing pending the RTE returns and the run stops at its end.
+    let end = g.cpu_mclk + 1;
+    g.run_until(end);
+    assert_eq!(g.cpu.pc, 0x204);
+}
+
+#[test]
+fn a_move_l_enabling_a_pending_vblank_takes_it_with_its_own_start_phase() {
+    // Flashback: $204 MOVE.L #$80048174, 4(A0) writes registers 0 and 1,
+    // enabling a pending VBlank. GPGX lets no instruction through after a
+    // MOVE.L: it takes the interrupt inside the second write, before adding
+    // the instruction's 24 cycles, so the E-clock phase is its start.
+    let mut rom = vec![0u8; 0x400];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    rom[0x78..0x7c].copy_from_slice(&0x0000_0220u32.to_be_bytes());
+    rom[0x200..0x20e].copy_from_slice(&[
+        0x46, 0xfc, 0x23, 0x00, 0x21, 0x7c, 0x80, 0x04, 0x81, 0x74, 0x00, 0x04, 0x60, 0xfe,
+    ]);
+    rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
+    let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+    g.cpu_mclk = 100;
+    g.refresh = 10_000;
+    g.cpu.a[0] = 0xc0_0000;
+    g.hw.vdp.regs[1] = 0x54;
+    g.hw.vdp.raise_vint();
+    g.run_until(101);
+    let start = g.cpu_mclk;
+    g.run_until(start + 1);
+    assert_eq!(g.cpu.pc, 0x220, "VBlank entered in the same run");
+    assert_eq!(g.hw.irq_mclk, start as i64);
+}
+
+#[test]
+fn an_sr_write_let_through_ahead_of_a_delayed_vblank() {
+    // Slaughter Sport: $200 MOVE.W #$8174, (A5) enables a pending VBlank
+    // while an HBlank is pending too, and $204 MOVE #$2000, SR is let
+    // through. GPGX enters the HBlank inside the SR write (acknowledging the
+    // VBlank) and the VBlank preempts it at once; the 68000 itself sees
+    // level 6 by then, takes the VBlank and leaves the HBlank pending.
+    let mut rom = vec![0u8; 0x400];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    rom[0x70..0x74].copy_from_slice(&0x0000_0240u32.to_be_bytes());
+    rom[0x78..0x7c].copy_from_slice(&0x0000_0220u32.to_be_bytes());
+    rom[0x200..0x20a]
+        .copy_from_slice(&[0x3a, 0xbc, 0x81, 0x74, 0x46, 0xfc, 0x20, 0x00, 0x60, 0xfe]);
+    rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
+    rom[0x240..0x242].copy_from_slice(&[0x4e, 0x73]);
+    let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+    g.cpu_mclk = 100;
+    g.refresh = 10_000;
+    g.cpu.a[5] = 0xc0_0004;
+    g.hw.vdp.regs[0] = 0x14;
+    g.hw.vdp.regs[1] = 0x54;
+    g.hw.vdp.hint_pending = true;
+    g.hw.vdp.raise_vint();
+    let sp = g.cpu.a[7];
+    g.run_until(101);
+    // The run ends after the let-through instruction only once the delayed
+    // interrupt has been entered.
+    let end = g.cpu_mclk + 1;
+    g.run_until(end);
+    assert_eq!(g.cpu.pc, 0x220, "in the VBlank handler");
+    let parity = cfg!(feature = "gpgx-parity");
+    assert_eq!(g.cpu.a[7], sp - if parity { 12 } else { 6 });
+    assert_eq!(g.hw.vdp.hint_pending, !parity);
 }
 
 fn rom_with_header(size: usize, product: &[u8], intl: &[u8]) -> Vec<u8> {
@@ -1053,6 +1784,50 @@ fn cart_db_sram_overrides_and_sram_hack_guard() {
     assert_eq!(ww_o.read16_bus(0x20_0000, [0, 0]), Some(1));
 }
 
+#[test]
+fn boards_that_decode_sram_past_the_header_mirror_it() {
+    // Header SRAM at $200001 up to $20xxFF (odd bytes).
+    let sram_header = |rom: &mut [u8], end: u8| {
+        rom[0x1b0..0x1bc].copy_from_slice(&[
+            b'R', b'A', 0xf8, 0x20, 0x00, 0x20, 0x00, 0x01, 0x00, 0x20, end, 0xff,
+        ]);
+    };
+    // Barkley Shut Up and Jam 2 declares $200001-$200FFF but keeps its saves
+    // at $230001: the board mirrors SRAM through the upper 2 MiB.
+    let mut rom = rom_with_header(0x20_0000, b"GM T-119186-00", b"BARKLEY");
+    sram_header(&mut rom, 0x0f);
+    let mut c = cart::Cart::new(&rom).unwrap();
+    c.write8(0x23_0001, 0x5a);
+    assert_eq!(c.read8(0x23_0001), 0x5a);
+    assert_eq!(c.read8(0x3f_0001), 0x5a, "mirrored every 64 KiB");
+    assert_eq!(c.read8(0x20_0001), 0x5a);
+    // Another title with that header decodes only the header's bank.
+    let mut rom = rom_with_header(0x20_0000, b"GM T-000000-00", b"OTHER");
+    sram_header(&mut rom, 0x0f);
+    let mut c = cart::Cart::new(&rom).unwrap();
+    c.write8(0x23_0001, 0x5a);
+    assert_eq!(c.read8(0x23_0001), 0);
+
+    // Triple Play maps SRAM over $200000-$2FFFFF from power-on, where the
+    // 4 MiB dumps hold a copy of it; ROM continues at $300000.
+    let mut rom = rom_with_header(0x40_0000, b"GM T-172116-00", b"TRIPLE PLAY");
+    sram_header(&mut rom, 0xff);
+    rom[0x20_0000..0x30_0000].fill(0xff);
+    rom[0x30_0000] = 0x33;
+    let mut c = cart::Cart::new(&rom).unwrap();
+    c.write8(0x2f_0001, 0x5a);
+    assert_eq!(c.read8(0x20_0001), 0x5a);
+    assert_eq!(c.read8(0x30_0000), 0x33);
+    // A 3 MiB dump's upper 1 MiB appears at $300000, under SRAM at $200000.
+    let mut rom = rom[..0x30_0000].to_vec();
+    rom[0x20_0000] = 0x44;
+    let mut c = cart::Cart::new(&rom).unwrap();
+    assert_eq!(c.read8(0x30_0000), 0x44);
+    assert_eq!(c.read8(0x20_0001), 0xff);
+    c.reset();
+    assert_eq!(c.read8(0x30_0000), 0x44, "after a reset");
+}
+
 /// A 2 MiB cartridge with the SVP: `m68k` at `$200`, the DSP's `dsp` at
 /// word `$400`.
 fn svp_rom(m68k: &[u16], dsp: &[u16]) -> Vec<u8> {
@@ -1118,6 +1893,7 @@ fn svp_dram_dma_reaches_vram_one_word_late() {
     let mut bus = MainBus {
         hw: &mut g.hw,
         z80_ctl: None,
+        z80: false,
     };
     // DMA on, increment 2, 4 words from $300000 to VRAM $0000.
     for r in [
@@ -1154,4 +1930,43 @@ fn skipped_frames_leave_the_machine_as_drawn_ones() {
             assert!(skipping.hw.vdp.frame == drawn.hw.vdp.frame, "frame {frame}");
         }
     }
+}
+
+#[test]
+fn mode_1_keeps_the_cartridge_low_and_puts_the_mega_cd_at_400000() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    assert_ne!(main_bus(&mut g).read8(0xa1_0001) & 0x20, 0, "no CD unit");
+    let mut bios = vec![0u8; 0x400];
+    bios[0x100..0x104].copy_from_slice(b"BOOT");
+    g.attach_cd(&bios, None).unwrap();
+    let mut bus = main_bus(&mut g);
+    assert_eq!(bus.read8(0xa1_0001) & 0x20, 0, "CD unit attached");
+    assert_eq!(bus.read8(0x100), SMOKE[0x100]);
+    assert_eq!(bus.read8(0x40_0100), b'B');
+    assert_eq!(bus.read8(0xa1_2001), 2, "sub-CPU held, bus requested");
+    bus.write8(0x42_0001, 0x5a); // PRG-RAM
+    bus.write8(0x60_0002, 0xa5); // 2M Word RAM
+    assert_eq!((bus.read8(0x42_0001), bus.read8(0x60_0002)), (0x5a, 0xa5));
+    let s = g.hw.scd.as_ref().unwrap();
+    assert_eq!((s.hw.prg[1], s.hw.word[2]), (0x5a, 0xa5));
+    assert!(g.attach_cd(&bios[..0x100], None).is_err());
+}
+
+#[test]
+fn level2_ext_ack_preserves_pending_hint() {
+    let mut v = Vdp::new(false);
+    v.regs[11] = 0x08; // EXT interrupt enabled; H-INT masked (R0 bit 4 clear)
+    v.hint_pending = true;
+    v.ext_pending = true;
+    assert_eq!(v.ipl(), 2);
+    v.ack(2);
+    assert!(!v.ext_pending, "level-2 ack clears EXT");
+    assert!(
+        v.hint_pending,
+        "level-2 ack must not clear a latched H-INT (Lethal Enforcers II)"
+    );
+    v.regs[0] = 0x10; // Re-enabling H-INT exposes the still-pending line IRQ
+    assert_eq!(v.ipl(), 4);
+    v.ack(4);
+    assert!(!v.hint_pending);
 }
