@@ -411,6 +411,27 @@ A repository review found memory-safety and save-data bugs on the threaded playe
   - The README no longer calls the project a starter or presents the starter CLI machine's limits as the emulator's.
   - The M14k note no longer names the removed `Sms::access_offset`.
   - A `--features player` build no longer warns that `attach_cd` is unused.
+- **RetroArch check:** `scripts/check-retroarch.sh` failed on every system with RetroArch 1.18.0, the Ubuntu 24.04 package, and also failed at `4ca94e6`. The causes were in RetroArch and the script, not the core:
+  - RetroArch 1.18 clears the current core info when no info file matches the core's file name (`core_info_list_get_info`). A core loaded with `-L` from Cargo's output therefore counted as having no save states.
+  - RetroArch 1.18 logs `Loading state "<path>"` without the colon the script looked for.
+  - It sorts states into per-core folders by default.
+
+  The script now installs the core as `blastcore_libretro` beside `packaging/blastcore_libretro.info`, which also tests the info file. It turns off state sorting and compression and accepts both log formats.
+
+| Check | Observed result |
+| --- | --- |
+| `bash scripts/check.sh` (Rust 1.97.0, Linux) | Passed: `fmt`, Clippy with warnings denied, 216 default + 271 all-feature lib tests, 1 CLI test, demo `Steps=2 PC=0000000C D0=FFFFFFFF SR=2708`, diagnostic `Ticks=476 Steps=3 PC=00000020 D1=52555354 RAM=52555354`, 23 libretro tests, 25-symbol C ABI smoke test, all 5 offline rcheevos maps, `rc_client` award while the threaded player ran. Before this work it failed at Clippy on 1.97. |
+| CI `baseline` workflow (GitHub Actions: Rust 1.100.1 on `ubuntu-latest` and `macos-latest`; `msrv` on 1.88) | Passed on the lint fix (`f319641`), all three jobs. On `3812754` and `6abf932` the Ubuntu baseline and `msrv` passed. The macOS job was cancelled after about 15 minutes in the queue, before any runner picked it up. The runs for earlier pushes of this branch failed at Clippy (`type_complexity`, then the MSRV-gated lints), as described above. |
+| `cargo +1.100.1 clippy --locked --offline --all-targets --all-features -- -D warnings`; `cargo +1.100.1 fmt --all -- --check` | Passed locally on the final tree. |
+| `cargo +1.88 check --locked --offline --all-targets --all-features` | Passed. |
+| `bash scripts/check-flutter.sh` (Flutter 3.50.1, Linux host) | Passed: `android audio: 2000 error/stop races passed` under AddressSanitizer, `flutter analyze` found no issues, 10/10 Dart tests. |
+| Each new regression test against the code before its fix | Fails there, as noted in each item above; the AddressSanitizer harness reports a heap-use-after-free in `reopen` with the previous `sega_android.c`. |
+| Mutation fuzzer with overflow checks (scratch harness; Mega Drive, Pico, Sega CD, Master System, Game Gear, SG-1000) | Before: 4 distinct panics in 9,000 damaged states, all in `blip.rs`; none in 6,000 damaged ROMs or in a release build. After: no panics in 9,000 damaged states (8,860 loaded and run); no panics in 1,800 damaged ROMs with a new seed, each loaded and run for 90 frames. |
+| `scripts/check-mobile.sh`; `scripts/check-flutter.sh --android` | **not run**: this environment's network policy blocks the Android NDK download (`dl.google.com`). The JNI glue was instead type-checked against stub headers (clang `gnu11` and `c11`, gcc `gnu11`, `-Wall -Wextra -Werror`), and its audio stop path was run under AddressSanitizer with a fake AAudio. |
+| `scripts/check-flutter.sh --ios`; iOS app builds | **not run**: they need macOS and Xcode. |
+| `bash scripts/check-retroarch.sh` (RetroArch 1.18.0, Ubuntu 24.04 package, under Xvfb) | Passed with the script fix: RetroArch saved and loaded a state on each system. Sizes in bytes: Mega Drive and Pico 208,304; Master System and Game Gear 58,480; SG-1000 18,544; Sega CD 1,090,040. RetroArch's core info cache shows the new display name, system names, notes and three optional BIOS entries. |
+| GPGX sweeps (`docs/DIAGNOSTICS.md`) | **not run**. The emulation changes are wrapping arithmetic that matches a release build's and lint rewrites with the same semantics; the libretro tests, C smoke test and RetroArch check pass. |
+| RetroPal (`koundinyalanka1/yage`) build and tests | **not run**: RetroPal builds Blastcore's `main` (pinned at `4ca94e6`) and loads only the libretro core, so it picks up this work once the branch is merged and the pin is bumped (M14o). |
 
 ### 2026-12-06 · RetroPal quality plan (Steps 1–4) and T5 Android/iOS qualification
 

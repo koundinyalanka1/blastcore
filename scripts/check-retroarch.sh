@@ -12,8 +12,12 @@ export CARGO_TARGET_DIR="$PWD/target/retroarch-build"
 cargo +stable build --locked --offline --features libretro --release --lib
 out="$PWD/target/retroarch-check"
 rm -rf "$out"
-mkdir -p "$out"/{content,saves,states}
-core="$CARGO_TARGET_DIR/release/libblastcore.$DYLIB"
+mkdir -p "$out"/{content,saves,states,cores,info}
+# Install the core with its info file, as a frontend would: RetroArch 1.18
+# treats a core that has no matching info file as having no save states.
+core="$out/cores/blastcore_libretro.$DYLIB"
+cp "$CARGO_TARGET_DIR/release/libblastcore.$DYLIB" "$core"
+cp packaging/blastcore_libretro.info "$out/info/"
 cp tests/roms/genesis_smoke.bin "$out/content/genesis.md"
 cp tests/roms/pico_smoke.bin "$out/content/pico.md"
 for sys in sms gg sg; do cp tests/roms/${sys}_smoke.bin "$out/content/$sys.$sys"; done
@@ -22,8 +26,15 @@ port=$((55400 + RANDOM % 500))
 cfg="$out/retroarch.cfg"
 cat > "$cfg" <<EOF
 system_directory = "$out/system"
+libretro_directory = "$out/cores"
+libretro_info_path = "$out/info"
 savefile_directory = "$out/saves"
 savestate_directory = "$out/states"
+sort_savefiles_enable = "false"
+sort_savestates_enable = "false"
+sort_savefiles_by_content_enable = "false"
+sort_savestates_by_content_enable = "false"
+savestate_file_compression = "false"
 network_cmd_enable = "true"
 network_cmd_port = "$port"
 audio_driver = "null"
@@ -50,7 +61,8 @@ for c in "$out"/content/* "$out/system/game.cue"; do
     wait $pid || true
     state="$out/states/$stem.state"
     if grep -qi "failed to load content\|core does not support" "$log" || [[ ! -s $state ]] \
-        || ! grep -q "Loading content file" "$log" || ! grep -q "Loading state: \"$state\"" "$log"; then
+        || ! grep -q "Loading content file" "$log" \
+        || ! grep -Fq -e "Loading state: \"$state\"" -e "Loading state \"$state\"" "$log"; then
         echo "FAIL: $stem (log $log)"
         fail=1
     else
