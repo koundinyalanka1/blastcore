@@ -378,10 +378,10 @@ impl Hw {
                     if self.dma_latency() {
                         self.vdp.skip_first_dma_word();
                     }
-                    if let Some(end) = self.mem_dma(cycle) {
-                        if cpu {
-                            self.stall += end.saturating_sub(self.line_cycle);
-                        }
+                    if let Some(end) = self.mem_dma(cycle)
+                        && cpu
+                    {
+                        self.stall += end.saturating_sub(self.line_cycle);
                     }
                 }
             }
@@ -621,10 +621,10 @@ impl Hw {
             self.ym_to(self.frame_mclk + self.line_cycle);
             self.ym.reset();
             self.ym_busy = 0;
-            if !self.z80_reset {
-                if let Some(z) = z80 {
-                    z.reset();
-                }
+            if !self.z80_reset
+                && let Some(z) = z80
+            {
+                z.reset();
             }
         }
         self.z80_reset = asserted;
@@ -1485,13 +1485,13 @@ impl Genesis {
             self.gun_line(line);
             self.hw.io.line();
             // Memory DMA resumes where fill/copy does and holds the 68000.
-            if self.hw.vdp.vblank_start() || !self.hw.vdp.vblank() {
-                if let Some(end) = self.hw.mem_dma(0) {
-                    self.cpu_mclk = end;
-                    if self.hw.z80_dma_wait {
-                        self.z80_mclk = self.z80_mclk.max(end);
-                        self.hw.z80_dma_wait = self.hw.vdp.mem_dma_active();
-                    }
+            if (self.hw.vdp.vblank_start() || !self.hw.vdp.vblank())
+                && let Some(end) = self.hw.mem_dma(0)
+            {
+                self.cpu_mclk = end;
+                if self.hw.z80_dma_wait {
+                    self.z80_mclk = self.z80_mclk.max(end);
+                    self.hw.z80_dma_wait = self.hw.vdp.mem_dma_active();
                 }
             }
             // Like GPGX, the line is drawn after its DMA chunk.

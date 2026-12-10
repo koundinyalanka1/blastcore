@@ -408,8 +408,9 @@ impl CdMaps {
         };
         if let Some(s) = scd {
             for (dst, src) in [(&mut self.prg, &s.hw.prg), (&mut self.word, &s.hw.word)] {
-                for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
-                    d.copy_from_slice(&[s[1], s[0]]);
+                let (src, _) = src.as_chunks::<2>();
+                for (d, &[a, b]) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *d = [b, a];
                 }
             }
         }

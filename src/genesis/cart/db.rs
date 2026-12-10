@@ -88,9 +88,10 @@ pub(super) fn find(rom: &[u8]) -> Option<&'static Entry> {
     if !DB.iter().any(|e| e.chk == chk) {
         return None;
     }
-    let real = rom.get(0x200..)?.chunks_exact(2).fold(0u16, |s, w| {
-        s.wrapping_add(u16::from_be_bytes([w[0], w[1]]))
-    });
+    let (words, _) = rom.get(0x200..)?.as_chunks::<2>();
+    let real = words
+        .iter()
+        .fold(0u16, |s, &w| s.wrapping_add(u16::from_be_bytes(w)));
     DB.iter().find(|e| e.chk == chk && e.real == real)
 }
 

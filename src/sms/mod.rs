@@ -1218,11 +1218,12 @@ impl Sms {
         // number of 512-byte blocks without "SEGA" at $100 (an 8, 24 or
         // 40 KiB SG-1000 dump has one too).
         let blocks = rom.len() / 512;
-        let rom = if rom.len() % 512 == 0 && blocks % 2 == 1 && &rom[0x100..0x104] != b"SEGA" {
-            &rom[512..]
-        } else {
-            rom
-        };
+        let rom =
+            if rom.len().is_multiple_of(512) && blocks % 2 == 1 && &rom[0x100..0x104] != b"SEGA" {
+                &rom[512..]
+            } else {
+                rom
+            };
         let mut data = rom.to_vec();
         data.resize(data.len().div_ceil(0x4000) * 0x4000, 0xff);
         let word = |a: usize| {

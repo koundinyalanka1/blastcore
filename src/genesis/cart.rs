@@ -1391,10 +1391,10 @@ impl Cart {
     pub fn write8(&mut self, a: u32, v: u8) {
         match self.board {
             Board::Ea | Board::Sega if (0x20_0000..=0x3f_ffff).contains(&a) => {
-                if a & 1 != 0 {
-                    if let Some(e) = &mut self.eeprom {
-                        e.write_pins(v as u16, &mut self.sram);
-                    }
+                if a & 1 != 0
+                    && let Some(e) = &mut self.eeprom
+                {
+                    e.write_pins(v as u16, &mut self.sram);
                 }
                 return;
             }
@@ -1641,9 +1641,10 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 fn detect_regions(rom: &[u8]) -> Regions {
     let product = &rom[0x180..0x18e];
     let checksum = u16::from_be_bytes([rom[0x18e], rom[0x18f]]);
-    let real_checksum = rom[0x200..].chunks_exact(2).fold(0u16, |acc, w| {
-        acc.wrapping_add(u16::from_be_bytes([w[0], w[1]]))
-    });
+    let (words, _) = rom[0x200..].as_chunks::<2>();
+    let real_checksum = words
+        .iter()
+        .fold(0u16, |acc, &w| acc.wrapping_add(u16::from_be_bytes(w)));
     let force_pal = (contains_bytes(product, b"T-45033") && checksum == 0x0f81)
         || contains_bytes(product, b"T-69046-50")
         || contains_bytes(product, b"T-120106-00")
@@ -1710,7 +1711,7 @@ fn strip_copier_header(data: &[u8]) -> Vec<u8> {
     let n = data.len();
     let sega = |d: &[u8]| d.get(0x100..0x104) == Some(b"SEGA");
     let smd = n % 0x4000 == 512 && n > 512 && data[8] == 0xaa && data[9] == 0xbb;
-    let odd_blocks = n > 512 && n % 512 == 0 && (n / 512) % 2 == 1;
+    let odd_blocks = n > 512 && n.is_multiple_of(512) && (n / 512) % 2 == 1;
     if !smd && (!odd_blocks || sega(data)) {
         return data.to_vec();
     }

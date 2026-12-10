@@ -961,19 +961,19 @@ fn convert(
         let row = &row[..w];
         match format {
             FORMAT_XRGB8888 => {
-                for (d, &p) in dst.chunks_exact_mut(4).zip(row) {
+                for (d, &p) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row) {
                     d.copy_from_slice(&p.to_ne_bytes());
                 }
             }
             FORMAT_RGB565 => {
-                for (d, &p) in dst.chunks_exact_mut(2).zip(row) {
+                for (d, &p) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row) {
                     let v =
                         (((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f)) as u16;
                     d.copy_from_slice(&v.to_ne_bytes());
                 }
             }
             _ => {
-                for (d, &p) in dst.chunks_exact_mut(2).zip(row) {
+                for (d, &p) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row) {
                     let v =
                         (((p >> 9) & 0x7c00) | ((p >> 6) & 0x03e0) | ((p >> 3) & 0x001f)) as u16;
                     d.copy_from_slice(&v.to_ne_bytes());
@@ -1415,7 +1415,7 @@ pub extern "C" fn retro_run() {
                     done += n.min(frames - done);
                 }
             } else if let Some(sample) = callbacks.audio {
-                for lr in audio.chunks_exact(2) {
+                for lr in audio.as_chunks::<2>().0 {
                     // SAFETY: registered synchronous sample callback.
                     unsafe { sample(lr[0], lr[1]) };
                 }

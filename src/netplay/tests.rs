@@ -27,7 +27,7 @@ impl Transport for Mem {
             (0, self.node as u32)
         };
         w.sent += 1;
-        if data[4] == INPUT && self.drop_every > 0 && w.sent % self.drop_every == 0 {
+        if data[4] == INPUT && self.drop_every > 0 && w.sent.is_multiple_of(self.drop_every) {
             return;
         }
         let at = w.tick + self.latency;

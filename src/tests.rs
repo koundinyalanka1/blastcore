@@ -763,7 +763,7 @@ fn interrupt_rom(main: &[u16], handler: &[u16]) -> Vec<u8> {
         image[vector * 4..vector * 4 + 4].copy_from_slice(&0x140u32.to_be_bytes());
     }
     for (start, words) in [(0x100, main), (0x140, handler)] {
-        for (slot, word) in image[start..].chunks_exact_mut(2).zip(words) {
+        for (slot, word) in image[start..].as_chunks_mut::<2>().0.iter_mut().zip(words) {
             slot.copy_from_slice(&word.to_be_bytes());
         }
     }

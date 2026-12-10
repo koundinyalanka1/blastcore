@@ -232,11 +232,11 @@ impl Player {
             name.push(".srm");
             Some(d.join(name))
         });
-        if let (Some(p), Some(ram)) = (&sram_path, machine.memory(SAVE_RAM)) {
-            if let Ok(data) = std::fs::read(p) {
-                let n = data.len().min(ram.len());
-                ram[..n].copy_from_slice(&data[..n]);
-            }
+        if let (Some(p), Some(ram)) = (&sram_path, machine.memory(SAVE_RAM))
+            && let Ok(data) = std::fs::read(p)
+        {
+            let n = data.len().min(ram.len());
+            ram[..n].copy_from_slice(&data[..n]);
         }
         let (fps, rate) = machine.timing();
         let shared = Arc::new(Shared {
@@ -753,7 +753,7 @@ fn emulate(sh: &Shared) {
         let ptr = sh.pointer.load(Relaxed);
         let pointer = (ptr as i16, (ptr >> 16) as i16, ptr >> 32 & 1 != 0);
         let n = sh.frames.load(Relaxed) + 1;
-        let publish = n % (sh.frameskip.load(Relaxed) as u64 + 1) == 0;
+        let publish = n.is_multiple_of(sh.frameskip.load(Relaxed) as u64 + 1);
         let mut netplay = false;
         let (audio, w, h) = {
             let mut m = lock(&sh.machine);
@@ -806,7 +806,8 @@ fn emulate(sh: &Shared) {
         let ff = sh.fast_forward.load(Relaxed) && !netplay;
         let mut a = lock(&sh.audio);
         let cap = a.target() * 4;
-        a.queue.extend(audio.chunks_exact(2).map(|s| (s[0], s[1])));
+        a.queue
+            .extend(audio.as_chunks::<2>().0.iter().map(|&[l, r]| (l, r)));
         let excess = a.queue.len().saturating_sub(cap);
         a.queue.drain(..excess);
         if ff {
