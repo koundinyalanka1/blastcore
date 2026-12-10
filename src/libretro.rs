@@ -1,12 +1,14 @@
-//! M7 libretro core for the Sega Genesis / Mega Drive.
+//! libretro core for the Mega Drive/Genesis, Sega CD, Pico, Master System,
+//! Game Gear and SG-1000.
 //!
-//! Video is XRGB8888 (RGB565 fallback) at 256/320 x 224/240, audio is the
-//! YM2612 + PSG mix at the YM2612 sample rate, and pads 1-2 use the Genesis Plus
-//! GX RetroPad layout (Y/B/A = A/B/C, L/X/R = X/Y/Z, Select = Mode).
-//! Save states use `Genesis::save_state`. Memory for RetroAchievements follows
-//! Genesis Plus GX: no memory maps, `SYSTEM_RAM` is the 64 KiB work RAM with each
-//! 16-bit word stored little-endian, and `SAVE_RAM` is the 64 KiB cartridge RAM.
-//! rcheevos maps these to RA addresses `$000000` and `$010000`.
+//! Video is XRGB8888 (RGB565, then 0RGB1555, if the frontend refuses it) and
+//! audio is the console's mix at its native rate. Mega Drive pads use the
+//! Genesis Plus GX RetroPad layout (Y/B/A = A/B/C, L/X/R = X/Y/Z, Select =
+//! Mode). Save states are the machine's own. Memory for RetroAchievements
+//! follows Genesis Plus GX: on a Mega Drive, `SYSTEM_RAM` is the 64 KiB work RAM
+//! with each 16-bit word stored little-endian and `SAVE_RAM` is the cartridge
+//! RAM, which rcheevos maps to RA addresses `$000000` and `$010000`; only a
+//! Sega CD also publishes memory maps, for its PRG and word RAM (`cd_maps`).
 //!
 //! # Frontend safety/lifetime contract
 //! All calls and raw memory accesses must be serialized on the frontend core
@@ -585,15 +587,15 @@ pub extern "C" fn retro_api_version() -> c_uint {
     boundary(|| 1)
 }
 
-/// `library_version`, followed by the revision a build system passes as
-/// `GIT_VERSION` (see `scripts/build-libretro.sh`).
+/// `library_version`: the crate version, followed by the revision a build
+/// system passes as `GIT_VERSION` (see `scripts/build-libretro.sh`).
 fn library_version() -> *const c_char {
     static VERSION: OnceLock<std::ffi::CString> = OnceLock::new();
     VERSION
         .get_or_init(|| {
             let v = match option_env!("BLASTCORE_GIT_VERSION").unwrap_or("") {
-                "" => "0.2.0".to_owned(),
-                git => format!("0.2.0 {git}"),
+                "" => env!("CARGO_PKG_VERSION").to_owned(),
+                git => format!("{} {git}", env!("CARGO_PKG_VERSION")),
             };
             std::ffi::CString::new(v).unwrap_or_default()
         })

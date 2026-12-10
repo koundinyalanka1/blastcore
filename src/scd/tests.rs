@@ -205,6 +205,20 @@ fn cue_sheet_maps_files_tracks_pregaps_and_raw_sectors() {
 }
 
 #[test]
+fn damaged_cue_sheets_are_refused() {
+    let open = |_: &str| Some(vec![0u8; 4 * 2352]);
+    for time in ["99999999:00:00", "-1:00:00", "00:100:00", "00:00", "a:b:c"] {
+        let cue = format!("FILE a.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 {time}\n");
+        assert!(cd::Disc::cue(&cue, open).is_none(), "{time}");
+    }
+    // Enough pregaps to overflow a frame count.
+    let mut cue = String::from("FILE a.bin BINARY\nTRACK 01 MODE1/2352\n");
+    cue += &"PREGAP 99:99:99\n".repeat(5000);
+    cue += "INDEX 01 00:00:00\n";
+    assert!(cd::Disc::cue(&cue, open).is_none(), "pregaps");
+}
+
+#[test]
 fn cdda_tracks_play_through_the_fader() {
     let mut audio = Vec::new();
     for _ in 0..10 * 588 {

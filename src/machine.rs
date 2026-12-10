@@ -466,6 +466,7 @@ impl Machine {
     /// its disc if present). The boot ROM is the console region's from
     /// `bios_dir`, else another region's (GPGX runs the cartridge alone);
     /// without one, or for a MegaSD sheet (`REM LOOP`), the cartridge does.
+    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
     pub(crate) fn attach_cd(&mut self, path: Option<&str>, bios_dir: &Path) {
         let Self::Md(g) = self else {
             return;

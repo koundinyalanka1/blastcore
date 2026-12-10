@@ -104,8 +104,12 @@ fn wave_data(b: &[u8]) -> Option<std::ops::Range<usize>> {
     None
 }
 
+/// A cue sheet's `mm:ss:ff` in frames. Each field has two digits at most, as
+/// in GPGX's parser, so a damaged sheet cannot overflow the sums below.
 fn msf(s: &str) -> Option<i32> {
-    let mut p = s.split(':').map(|x| x.parse::<i32>().ok());
+    let mut p = s
+        .split(':')
+        .map(|x| x.parse::<u8>().ok().filter(|&v| v < 100).map(i32::from));
     let (m, s, f) = (p.next()??, p.next()??, p.next()??);
     Some((m * 60 + s) * 75 + f)
 }
@@ -175,7 +179,7 @@ impl Disc {
                 }
                 "PREGAP" => {
                     gap = msf(words.next()?)?;
-                    shift += gap;
+                    shift = shift.checked_add(gap)?;
                 }
                 "INDEX" => match words.next()? {
                     "00" | "0" => {
@@ -185,7 +189,7 @@ impl Disc {
                         let idx = msf(words.next()?)?;
                         let (data, sector) = kind.take()?;
                         let file = d.files.len().checked_sub(1)?;
-                        let start = origin + shift + idx;
+                        let start = origin.checked_add(shift)?.checked_add(idx)?;
                         if let Some(prev) = d.tracks.last_mut().filter(|t| t.file == file) {
                             prev.end = start - gap;
                         }
@@ -214,7 +218,8 @@ impl Disc {
         };
         let len = self.files[fi].len() as u64;
         let t = self.tracks.last_mut().filter(|t| t.file == fi)?;
-        t.end = t.start + (len.checked_sub(t.offset)? / t.sector as u64) as i32;
+        let sectors = i32::try_from(len.checked_sub(t.offset)? / t.sector as u64).ok()?;
+        t.end = t.start.checked_add(sectors)?;
         Some(t.end - shift)
     }
 

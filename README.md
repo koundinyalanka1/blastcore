@@ -1,6 +1,6 @@
 # Blastcore
 
-A dependency-free Rust starter for emulating the Sega Genesis/Mega Drive. Genesis Plus GX is a behavioral reference; this is an independent implementation, not a port. Start with the [milestone roadmap](ROADMAP.md); [docs/SETUP.md](docs/SETUP.md) sets up macOS or Linux, and [AGENTS.md](AGENTS.md) summarizes how to continue the work.
+A dependency-free Rust emulator of the Sega Mega Drive/Genesis, Sega CD, Pico, Master System, Game Gear and SG-1000. Genesis Plus GX is a behavioral reference; this is an independent implementation, not a port. Start with the [milestone roadmap](ROADMAP.md); [docs/SETUP.md](docs/SETUP.md) sets up macOS or Linux, and [AGENTS.md](AGENTS.md) summarizes how to continue the work.
 
 **Status: experimental playable Genesis libretro core.** `genesis::Genesis`
 combines a 68000, Z80, VDP, YM2612, PSG, pads, SRAM, serial EEPROM, the SSF2
@@ -45,13 +45,15 @@ cargo run --locked --offline -- local-media/homebrew.bin 1
 
 On Windows, if the default MSVC toolchain cannot find `link.exe` and the Windows GNU Rust toolchain is installed, use `cargo +stable-x86_64-pc-windows-gnu run --locked --offline`. No toolchain override is needed for the project itself.
 
-## What works now
+## The starter machine
+
+The CLI demo and diagnostics run `blastcore::Machine`, the crate's original starter: a flat cartridge bus and a 68000 subset (`src/m68k.rs`). The consoles above use the complete interpreter in `cpu::m68000` instead, so the limits in this section are the starter's alone.
 
 `Machine::from_rom` mounts read-only cartridge bytes and resets the 68000. It defaults to NTSC; `Machine::from_rom_in_region` also accepts PAL. The bus supports byte, word and long reads/writes into 64 KiB of work RAM mirrored across `$E00000–$FFFFFF`. Odd word/long addresses, unmapped accesses and writes to ROM return errors. A long access is two ordered word transfers.
 
 `Machine::step` runs to the next instruction retirement, including from mid-instruction. `advance_ticks(n)` returns the number retired in `n` master ticks; `advance_ticks_traced(n, callback)` also streams successful bus transfers. Tick zero is after reset. On error the clock stops at the failing event; earlier writes remain visible. Debugger bus inspection does not advance the clock or enter the trace. This models logical CPU transfers, not bus pins, prefetch or wait states.
 
-The CPU supports `NOP`, `MOVEQ`, and `MOVE.B/W/L` with immediate, data-register, absolute-long, address-indirect and postincrement sources (where legal) and data-register or memory destinations using those supported address modes. `MOVEA.W/L` and word/long address-register sources are also present; byte address-register forms are rejected. `ADDQ/SUBQ.B/W/L` on data registers set the five condition flags. `BRA`, `BSR` and all fourteen conditional branches accept short and word displacements. `BSR` and `RTS` support nested calls using A7. Internal execution delays advance time without inventing bus transactions. No full CPU, VDP, sound, controller or commercial-game support is claimed.
+The CPU supports `NOP`, `MOVEQ`, and `MOVE.B/W/L` with immediate, data-register, absolute-long, address-indirect and postincrement sources (where legal) and data-register or memory destinations using those supported address modes. `MOVEA.W/L` and word/long address-register sources are also present; byte address-register forms are rejected. `ADDQ/SUBQ.B/W/L` on data registers set the five condition flags. `BRA`, `BSR` and all fourteen conditional branches accept short and word displacements. `BSR` and `RTS` support nested calls using A7. Internal execution delays advance time without inventing bus transactions. The starter has no VDP, sound or controllers.
 
 `Machine::set_interrupt_level(0..=7)` drives the external interrupt request (0 deasserts). It is sampled between instructions. Entry selects the autovector, stacks SR and PC on the supervisor stack, and raises the mask. Entry is not a retired instruction; `step()` continues to the next instruction retirement. `RTE` restores the six-byte frame. `MOVE #imm,SR` and `RTE` from user mode take privilege vector 8. For debugger changes to supervisor mode, use `M68k::set_status` so the active A7 bank follows the S bit. Bus/address faults are still host diagnostics, not hardware exception frames.
 

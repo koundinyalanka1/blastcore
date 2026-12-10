@@ -116,8 +116,10 @@ impl Blip {
     /// Record a new target level `(l, r)` at sub-sample position `frac / period`
     /// (`0 <= frac < period`).
     pub fn set(&mut self, l: i32, r: i32, frac: u32, period: u32) {
-        let dl = l - self.last[0];
-        let dr = r - self.last[1];
+        // The arithmetic wraps, as a release build's does, so that levels and
+        // sums from a damaged save state cannot panic a debug build.
+        let dl = l.wrapping_sub(self.last[0]);
+        let dr = r.wrapping_sub(self.last[1]);
         if dl == 0 && dr == 0 {
             return;
         }
@@ -129,15 +131,19 @@ impl Blip {
         let h0 = &table[p];
         let h1 = &table[p + 1];
         // Split each delta so d0 + d1 == d exactly, keeping exact unit DC gain.
-        let dl1 = (dl * mu) >> SUB_SHIFT;
-        let dl0 = dl - dl1;
-        let dr1 = (dr * mu) >> SUB_SHIFT;
-        let dr0 = dr - dr1;
+        let split = |d: i32| {
+            let d1 = d.wrapping_mul(mu) >> SUB_SHIFT;
+            (d.wrapping_sub(d1), d1)
+        };
+        let (dl0, dl1) = split(dl);
+        let (dr0, dr1) = split(dr);
         let base = self.pos;
         for k in 0..WIDTH {
+            let tap =
+                |d0: i32, d1: i32| d0.wrapping_mul(h0[k]).wrapping_add(d1.wrapping_mul(h1[k]));
             let slot = &mut self.buf[(base + k) & (WIDTH - 1)];
-            slot[0] = slot[0].wrapping_add(dl0 * h0[k] + dl1 * h1[k]);
-            slot[1] = slot[1].wrapping_add(dr0 * h0[k] + dr1 * h1[k]);
+            slot[0] = slot[0].wrapping_add(tap(dl0, dl1));
+            slot[1] = slot[1].wrapping_add(tap(dr0, dr1));
         }
     }
 
@@ -148,10 +154,8 @@ impl Blip {
         self.pos = (self.pos + 1) & (WIDTH - 1);
         self.acc[0] = self.acc[0].wrapping_add(s[0]);
         self.acc[1] = self.acc[1].wrapping_add(s[1]);
-        (
-            (self.acc[0] + (1 << (SHIFT - 1))) >> SHIFT,
-            (self.acc[1] + (1 << (SHIFT - 1))) >> SHIFT,
-        )
+        let round = |acc: i32| acc.wrapping_add(1 << (SHIFT - 1)) >> SHIFT;
+        (round(self.acc[0]), round(self.acc[1]))
     }
 
     pub fn save(&self, w: &mut StateWriter) {
@@ -283,6 +287,27 @@ mod tests {
         }
         for &s in &samples[40..] {
             assert!((s - 2100).abs() <= 4, "SMS period-0 alias: {s}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_state_cannot_overflow() {
+        let mut w = StateWriter::new();
+        w.u8(0);
+        for v in [i32::MAX, i32::MIN, i32::MIN, i32::MAX] {
+            w.i32(v);
+        }
+        for _ in 0..WIDTH {
+            w.i32(i32::MAX);
+            w.i32(i32::MIN);
+        }
+        let mut b = Blip::new();
+        let mut r = StateReader::new(&w.buf);
+        b.load(&mut r);
+        assert!(!r.bad && r.at_end());
+        for i in 0..64 {
+            b.set(4200 * (i & 1), -4200, 503, 1008);
+            b.step();
         }
     }
 

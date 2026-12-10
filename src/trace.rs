@@ -16,9 +16,9 @@ struct Trace {
 }
 
 impl Trace {
-    /// Opens the file named by the `path` variable; the `frames` variable
-    /// (`first-last`) limits the frames.
-    fn open(path: &str, frames: &str) -> Self {
+    /// Opens the file named by the `path` variable, or `default` when it is
+    /// unset; the `frames` variable (`first-last`) limits the frames.
+    fn open(path: &str, default: Option<&str>, frames: &str) -> Self {
         let frames = std::env::var(frames)
             .ok()
             .and_then(|s| {
@@ -27,6 +27,7 @@ impl Trace {
             })
             .unwrap_or(0..=u64::MAX);
         let sink = std::env::var_os(path)
+            .or_else(|| default.map(Into::into))
             .and_then(|path| std::fs::File::create(path).ok())
             .map(|f| Mutex::new(LineWriter::new(f)));
         Self { sink, frames }
@@ -50,7 +51,7 @@ impl Trace {
 pub fn z80(frame: u64, pc: u16, mclk: u32, a: u8, irq: bool, iff1: bool) {
     static TRACE: OnceLock<Trace> = OnceLock::new();
     TRACE
-        .get_or_init(|| Trace::open("SMS_ZTRACE", "SMS_ZTRACE_FRAMES"))
+        .get_or_init(|| Trace::open("SMS_ZTRACE", None, "SMS_ZTRACE_FRAMES"))
         .line(
             frame,
             format_args!("{pc:04X} {mclk} {a:02X} irq{} iff{}", irq as u8, iff1 as u8),
@@ -67,7 +68,7 @@ pub fn m68k(frame: u64, pc: u32, line: u16, mclk: u32, d: &[u32; 8], a: &[u32; 8
     static TRACE: OnceLock<(Trace, bool)> = OnceLock::new();
     let (trace, regs) = TRACE.get_or_init(|| {
         let regs = std::env::var_os("MD_68KTRACE_REGS").is_some();
-        (Trace::open("MD_68KTRACE", "MD_68KTRACE_FRAMES"), regs)
+        (Trace::open("MD_68KTRACE", None, "MD_68KTRACE_FRAMES"), regs)
     });
     let regs = Regs(if *regs { Some((d, a)) } else { None });
     trace.line(frame, format_args!("{pc:06X} {frame} {line} {mclk}{regs}"));
@@ -94,13 +95,9 @@ pub fn watch(pc: u32, mclk: u32, addr: u32, v: u8) {
     let w = WATCH.get_or_init(|| {
         let a = std::env::var("MD_WATCH").ok()?;
         let a = u32::from_str_radix(a.trim_start_matches("0x").trim_start_matches('$'), 16).ok()?;
-        if std::env::var_os("MD_WATCH_LOG").is_none() {
-            // SAFETY: called once, before the trace file is opened.
-            unsafe { std::env::set_var("MD_WATCH_LOG", "md_watch.txt") };
-        }
         Some((
             a & 0xffff,
-            Trace::open("MD_WATCH_LOG", "MD_68KTRACE_FRAMES"),
+            Trace::open("MD_WATCH_LOG", Some("md_watch.txt"), "MD_68KTRACE_FRAMES"),
         ))
     });
     if let Some((a, t)) = w
@@ -120,13 +117,9 @@ pub fn zwatch(who: u32, t: u32, addr: u32, v: u8) {
     let w = WATCH.get_or_init(|| {
         let a = std::env::var("Z80_WATCH").ok()?;
         let a = u32::from_str_radix(a.trim_start_matches("0x").trim_start_matches('$'), 16).ok()?;
-        if std::env::var_os("Z80_WATCH_LOG").is_none() {
-            // SAFETY: called once, before the trace file is opened.
-            unsafe { std::env::set_var("Z80_WATCH_LOG", "z80_watch.txt") };
-        }
         Some((
             a & 0x1fff,
-            Trace::open("Z80_WATCH_LOG", "MD_68KTRACE_FRAMES"),
+            Trace::open("Z80_WATCH_LOG", Some("z80_watch.txt"), "MD_68KTRACE_FRAMES"),
         ))
     });
     if let Some((a, t_)) = w
