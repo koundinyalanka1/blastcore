@@ -409,6 +409,72 @@ fn udp_netplay_matches_offline_run() {
     assert_eq!(guest.net_status().state, 0);
 }
 
+/// Carry relay packets between a host and one guest until both have run
+/// `frames` frames of the session.
+fn relay_until_running(host: &Player, guest: &Player, frames: u64) {
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut buf = [0u8; 2048];
+    loop {
+        while let Some((_, n)) = host.net_next_packet(&mut buf) {
+            guest.net_receive(0, &buf[..n]);
+        }
+        while let Some((_, n)) = guest.net_next_packet(&mut buf) {
+            host.net_receive(1, &buf[..n]);
+        }
+        let (h, g) = (host.net_status(), guest.net_status());
+        if h.state == 3 && g.state == 3 && g.frame >= frames {
+            return;
+        }
+        assert!(Instant::now() < end, "host {h:?} guest {g:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn netplay_guest_keeps_its_own_battery_save() {
+    let d = dir("net-sram");
+    let path = rom(&d, "sms_smoke.bin", "sms");
+    let (hd, gd) = (d.join("host"), d.join("guest"));
+    for (save, byte) in [(&hd, 0x11u8), (&gd, 0x22)] {
+        std::fs::create_dir_all(save).unwrap();
+        std::fs::write(save.join("game.srm"), vec![byte; 0x8000]).unwrap();
+    }
+    let sram = |p: &Player, at: usize, data: &[u8]| {
+        p.with_machine(|m| m.memory(SAVE_RAM).unwrap()[at..at + data.len()].copy_from_slice(data))
+    };
+    let mut host = Player::open(&path, &d, Some(&hd)).unwrap();
+    let mut guest = Player::open(&path, &d, Some(&gd)).unwrap();
+    // Unsaved local progress from before joining is written when joining.
+    sram(&guest, 0x100, b"LOCAL");
+    let own = guest.save_state();
+    host.net_relay(true, 2, 0, 1);
+    guest.net_relay(false, 2, 0, 1);
+    host.start();
+    guest.start();
+    relay_until_running(&host, &guest, 30);
+    // The guest plays on the host's battery RAM but does not save it.
+    assert_eq!(
+        guest.with_machine(|m| m.memory(SAVE_RAM).unwrap()[0x4000]),
+        0x11
+    );
+    assert!(guest.save_sram());
+    let file = std::fs::read(gd.join("game.srm")).unwrap();
+    assert_eq!(&file[0x100..0x105], b"LOCAL");
+    assert!(file[0x105..].iter().all(|&b| b == 0x22));
+    // A local state makes the battery RAM the guest's own again.
+    guest.net_stop();
+    assert!(guest.load_state(&own));
+    sram(&guest, 0x200, b"AFTER");
+    drop(guest);
+    let file = std::fs::read(gd.join("game.srm")).unwrap();
+    assert_eq!(&file[0x100..0x105], b"LOCAL");
+    assert_eq!(&file[0x200..0x205], b"AFTER");
+    assert_eq!(file[0x4000], 0x22);
+    // The host keeps saving its own.
+    drop(host);
+    assert_eq!(std::fs::read(hd.join("game.srm")).unwrap()[0x4000], 0x11);
+}
+
 #[test]
 fn phase5_sram_dots_audio_underrun_relay_drop_and_netplay_guards() {
     // 1) Filenames containing dots keep their full stem for .srm saves.

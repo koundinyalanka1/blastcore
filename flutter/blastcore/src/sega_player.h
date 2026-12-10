@@ -70,7 +70,9 @@ void smp_set_frame_callback(smp_player* p, smp_frame_cb cb, void* user);
  * device's player mask (0 = player 1 on the host, the next free player on a
  * guest); input delay is 0-8 frames. Fast-forward is ignored while connected,
  * the frame callback sees only real (not re-simulated) frames, and the game
- * keeps running locally when the session ends. */
+ * keeps running locally when the session ends. A guest saves its battery RAM
+ * when it joins, then plays on the host's and does not write that to its own
+ * save (smp_save_sram and smp_close skip it) until it loads a local state. */
 enum { SMP_NET_IDLE = 0, SMP_NET_CONNECTING = 1, SMP_NET_SYNCING = 2, SMP_NET_RUNNING = 3,
        SMP_NET_ENDED = 4 };
 enum { SMP_NET_REASON_NONE = 0, SMP_NET_REASON_TIMEOUT = 1, SMP_NET_REASON_LEFT = 2,

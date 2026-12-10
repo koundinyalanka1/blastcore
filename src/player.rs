@@ -184,6 +184,9 @@ struct Shared {
     net: Mutex<Option<Net>>,
     /// Content fingerprint netplay devices compare.
     game: u64,
+    /// Battery RAM came from a netplay host, so it is not written over this
+    /// device's save until a local state replaces it.
+    sram_borrowed: AtomicBool,
 }
 
 struct Net {
@@ -262,6 +265,7 @@ impl Player {
             present_hook: Slot::new(),
             net: Mutex::new(None),
             game: fingerprint(path),
+            sram_borrowed: AtomicBool::new(false),
         });
         Some(Self {
             shared,
@@ -481,11 +485,19 @@ impl Player {
         self.with_machine(|m| m.save_state())
     }
 
+    /// Load a local state (refused during netplay). Its battery RAM is this
+    /// device's again, so SRAM writes resume after a netplay session as guest.
     pub fn load_state(&self, data: &[u8]) -> bool {
         if self.net_active() {
             return false;
         }
-        self.with_machine(|m| m.load_state(data))
+        self.with_machine(|m| {
+            let ok = m.load_state(data);
+            if ok {
+                self.shared.sram_borrowed.store(false, Relaxed);
+            }
+            ok
+        })
     }
 
     fn start_net(&self, session: Session, relay: Option<Arc<Mutex<Relay>>>) {
@@ -518,8 +530,15 @@ impl Player {
         let Ok(t) = Udp::connect(address) else {
             return false;
         };
+        self.save_sram_before_joining();
         self.start_net(Session::join(Box::new(t), users, self.shared.game), None);
         true
+    }
+
+    /// A guest runs on the host's battery RAM and stops writing its own, so
+    /// keep local progress made before joining.
+    fn save_sram_before_joining(&self) {
+        self.save_sram();
     }
 
     /// Like [`Self::net_host`]/[`Self::net_join`], but the app carries the
@@ -531,6 +550,7 @@ impl Player {
         let s = if host {
             Session::host(t, devices, users, delay, self.shared.game)
         } else {
+            self.save_sram_before_joining();
             Session::join(t, users, self.shared.game)
         };
         self.start_net(s, Some(relay));
@@ -579,13 +599,21 @@ impl Player {
     }
 
     /// Write battery RAM to `<save_dir>/<name>.srm`; true if there is none.
+    /// A netplay guest holds the host's battery RAM, which would replace its
+    /// own save, so it writes nothing (and returns true) until it loads a
+    /// local state.
     pub fn save_sram(&self) -> bool {
         let Some(path) = &self.sram_path else {
             return true;
         };
-        self.with_machine(|m| match m.memory(SAVE_RAM) {
-            Some(ram) => std::fs::write(path, &ram[..]).is_ok(),
-            None => true,
+        self.with_machine(|m| {
+            if self.shared.sram_borrowed.load(Relaxed) {
+                return true;
+            }
+            match m.memory(SAVE_RAM) {
+                Some(ram) => std::fs::write(path, &ram[..]).is_ok(),
+                None => true,
+            }
         })
     }
 }
@@ -639,6 +667,9 @@ fn net_frame(sh: &Shared, m: &mut Machine, users: &[u16; USERS], ptr: u64) -> Ne
     };
     let s = &mut net.session;
     s.poll(m);
+    if s.adopted_host_state() {
+        sh.sram_borrowed.store(true, Relaxed);
+    }
     match s.phase() {
         Phase::Ended => {
             lock(&sh.audio).bias = 0.0;

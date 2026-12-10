@@ -316,6 +316,8 @@ pub struct Session {
     last_send: Instant,
     last_hello: Option<Instant>,
     stats: Status,
+    /// A guest loaded the host's state, battery RAM included.
+    adopted: bool,
 }
 
 fn header(kind: u8, sender: u8) -> Vec<u8> {
@@ -433,6 +435,7 @@ impl Session {
             last_send: now,
             last_hello: None,
             stats: Status::default(),
+            adopted: false,
         }
     }
 
@@ -445,6 +448,12 @@ impl Session {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// Whether this guest has loaded the host's state, so its battery RAM
+    /// is now the host's.
+    pub fn adopted_host_state(&self) -> bool {
+        self.adopted
     }
 
     /// This device's user mask and whether it supplies the pointer.
@@ -662,6 +671,7 @@ impl Session {
                     self.end(REASON_REJECTED);
                     return None;
                 }
+                self.adopted = true;
                 self.blob = Vec::new();
                 self.phase = Phase::Running;
             }

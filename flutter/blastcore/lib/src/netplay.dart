@@ -61,6 +61,9 @@ class SegaNetStatus {
 /// device runs the game; remote input is predicted and frames are re-run
 /// when it arrives. Guests connect to the host, which forwards inputs and
 /// sends its state (including SRAM and port devices) before the first frame.
+/// A guest saves its own SRAM when it joins and does not write the host's
+/// over it afterwards ([SegaPlayer.saveSram] and [SegaPlayer.close] skip the
+/// write until a local state is loaded).
 /// RetroAchievements hardcore mode is switched off while connected.
 extension SegaNetplay on SegaPlayer {
   static const defaultPort = 7845;
