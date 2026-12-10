@@ -447,8 +447,7 @@ impl Ym2413 {
                 self.ops[ch][0].phase = 0;
                 self.ops[ch][1].phase = 0;
             }
-            for slot in 0..2 {
-                let flags = patch[slot];
+            for (slot, &flags) in patch.iter().enumerate().take(2) {
                 let mul = MULT[(flags & 15) as usize];
                 let pm = if flags & 64 != 0 {
                     LFO_PM[((fnum >> 6) & 7) as usize][pm_step]

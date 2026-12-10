@@ -23,3 +23,12 @@ jobs:
         run: bash scripts/setup-local-media.sh rcheevos lrcommon
       - name: Baseline
         run: bash scripts/check.sh
+  msrv:
+    # Keep in step with rust-version in Cargo.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust 1.88
+        run: rustup toolchain install 1.88 --profile minimal
+      - name: Build every target and feature
+        run: cargo +1.88 check --locked --offline --all-targets --all-features

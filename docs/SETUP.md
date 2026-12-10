@@ -7,7 +7,7 @@ the next task, read [AGENTS.md](../AGENTS.md) and the
 
 ## Baseline toolchain
 
-The baseline needs stable Rust 1.85 or newer (edition 2024) through rustup,
+The baseline needs stable Rust 1.88 or newer (edition 2024) through rustup,
 with rustfmt and Clippy, plus a C compiler:
 
 | Host | C compiler |

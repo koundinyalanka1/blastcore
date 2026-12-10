@@ -178,20 +178,20 @@ fn clearing_a_callback_waits_for_the_call_in_progress() {
     p.set_frame_callback(Some((slow_frame, frame.user())));
     p.set_present_callback(Some((slow_present, present.user())));
     p.start();
-    let clears: [(&Probe, fn(&Player)); 2] = [
-        (&frame, |p| p.set_frame_callback(None)),
-        (&present, |p| p.set_present_callback(None)),
-    ];
-    for (probe, clear) in clears {
-        probe.wait_active();
-        clear(&p);
-        // The call that was running has returned, and no new one starts.
-        assert_eq!(probe.active.load(SeqCst), 0);
-        let calls = probe.calls.load(SeqCst);
-        let n = p.frame_count();
-        assert!(p.wait_frames(n + 5, Duration::from_secs(30)));
-        assert_eq!(probe.calls.load(SeqCst), calls);
-    }
+    clear_mid_call(&p, &frame, |p| p.set_frame_callback(None));
+    clear_mid_call(&p, &present, |p| p.set_present_callback(None));
+}
+
+/// Clear a callback while a call is running: that call has returned when
+/// the setter returns, and no new one starts.
+fn clear_mid_call(p: &Player, probe: &Probe, clear: fn(&Player)) {
+    probe.wait_active();
+    clear(p);
+    assert_eq!(probe.active.load(SeqCst), 0);
+    let calls = probe.calls.load(SeqCst);
+    let n = p.frame_count();
+    assert!(p.wait_frames(n + 5, Duration::from_secs(30)));
+    assert_eq!(probe.calls.load(SeqCst), calls);
 }
 
 #[test]
