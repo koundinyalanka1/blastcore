@@ -190,7 +190,10 @@ fn cue_sheet_maps_files_tracks_pregaps_and_raw_sectors() {
     let mut d = [0u8; 2048];
     disc.read(3, &mut d);
     assert_eq!(d[0], 0x42);
-    assert!(cd::Disc::cue(cue, |_| None).is_none(), "missing file");
+    assert!(
+        cd::Disc::cue(cue, |_| None::<Vec<u8>>).is_none(),
+        "missing file"
+    );
 
     let mut s = Scd::new(&[0; 0x200], 53_693_175);
     s.insert(Some(disc));
@@ -518,6 +521,83 @@ fn a_wave_track_in_a_cue_plays_its_data_chunk() {
     let disc = Disc::cue(cue, open(true)).unwrap();
     disc.audio(1, 4, &mut frame);
     assert_eq!(frame[..], pcm[..2352]);
+    // A damaged file of endless empty chunks is refused without a long scan.
+    let mut junk = wav[..12].to_vec();
+    junk.extend(b"JUNK\0\0\0\0".repeat(2000));
+    junk.extend(b"data\0\0\0\0");
+    let open = |name: &str| {
+        Some(if name == "song.wav" {
+            junk.clone()
+        } else {
+            vec![0; 2048]
+        })
+    };
+    assert!(Disc::cue(cue, open).is_none());
+}
+
+#[test]
+fn an_opened_disc_reads_as_it_would_from_memory() {
+    let dir = std::env::temp_dir().join(format!("blastcore-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Ten raw mode-1 sectors and ten audio frames in one file, then a
+    // WAVE file with a chunk before its samples.
+    let mut bin: Vec<u8> = (0..20 * 2352u32)
+        .map(|i| (i * 13 + i / 2352) as u8)
+        .collect();
+    for s in bin.chunks_mut(2352).take(10) {
+        s[..12].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0]);
+    }
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+    wav.extend([1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend((3 * 2352u32).to_le_bytes());
+    wav.extend((0..3 * 2352u32).map(|i| (i * 5) as u8));
+    std::fs::write(dir.join("game.bin"), &bin).unwrap();
+    std::fs::write(dir.join("song.wav"), &wav).unwrap();
+    let cue = "FILE game.bin BINARY\n TRACK 01 MODE1/2352\n  INDEX 01 00:00:00\n\
+               TRACK 02 AUDIO\n  INDEX 01 00:00:10\nFILE song.wav WAVE\n TRACK 03 AUDIO\n\
+               INDEX 01 00:00:00\n";
+    let opened = Disc::cue(cue, |name| cd::Image::open(&dir.join(name))).unwrap();
+    let memory = Disc::cue(cue, |name| std::fs::read(dir.join(name)).ok()).unwrap();
+    assert_eq!(opened.tracks, memory.tracks);
+    assert_eq!(opened.end(), 23);
+    for lba in -1..25 {
+        let (mut a, mut b) = ([1; 2048], [2; 2048]);
+        opened.read(lba, &mut a);
+        memory.read(lba, &mut b);
+        assert_eq!(a, b, "sector {lba}");
+        for track in 0..3 {
+            let (mut a, mut b) = ([1; 2352], [2; 2352]);
+            opened.audio(track, lba, &mut a);
+            memory.audio(track, lba, &mut b);
+            assert_eq!(a, b, "track {track} frame {lba}");
+        }
+    }
+    let mut sector = [0; 2048];
+    opened.read(3, &mut sector);
+    assert_eq!(sector[..], bin[3 * 2352 + 16..][..2048]);
+    let mut frame = [0; 2352];
+    opened.audio(2, 21, &mut frame);
+    assert_eq!(frame[..], wav[44 + 2352..][..2352]);
+    let iso = Disc::iso(cd::Image::open(&dir.join("game.bin")).unwrap()).unwrap();
+    assert_eq!(
+        (iso.tracks[0].start, iso.tracks[0].end),
+        (0, 20),
+        "raw sectors"
+    );
+    iso.read(3, &mut sector);
+    assert_eq!(sector[..], bin[3 * 2352 + 16..][..2048]);
+    // A file cut short while the disc is in reads as silence.
+    let song = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("song.wav"));
+    song.unwrap().set_len(100).unwrap();
+    opened.audio(2, 21, &mut frame);
+    assert!(frame.iter().all(|&b| b == 0));
+    assert!(cd::Image::open(&dir).is_none(), "a directory");
+    assert!(cd::Image::open(&dir.join("missing.bin")).is_none());
+    drop((opened, iso));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Sub-CPU program at PRG-RAM `$100`: count loop passes until the main

@@ -393,6 +393,24 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-10 · Review follow-ups
+
+Open items from the review entry below, one slice at a time.
+
+- **Sega CD discs read from their files:** a disc's files were read whole into memory (`std::fs::read`, then copied once more into an `Arc<[u8]>`). Because the core reports `need_fullpath=false`, a libretro frontend also read a bare `.iso` into memory before calling the core, which ignored that buffer and read the file itself. Opening a 600 MB `.iso` through the player C API peaked at 1,231,620 kB resident, before any frontend copy. `src/scd/cd.rs` now keeps each file of an image open (`Image`) and reads a sector or CD-DA frame at its offset when the drive reaches it (`read_exact_at` on Unix, `seek_read` on Windows; other targets still read the file whole). A WAVE track keeps only the offset and length of its `data` chunk; the chunk scan stops after 1,024 chunks, so a damaged file cannot stall the load. A read past the end of a file, or one that fails (a file cut short while the disc is in, say), gives zeros, as a missing sector did before. The libretro core asks frontends to pass `.cue` and `.iso` content by path (`SET_CONTENT_INFO_OVERRIDE`, `need_fullpath` for `cue|iso` only); RetroArch 1.18 then skips reading it ("Content loading skipped"). With the same image, peak resident memory after opening is 5,948 kB. Regressions: `scd::tests::an_opened_disc_reads_as_it_would_from_memory` (every sector and CD-DA frame of an opened cue sheet, with raw sectors and a WAVE file, equals the in-memory reading; a truncated file reads zeros; a directory and a missing file are refused) and an assertion on the override in `libretro::tests::sega_cd_image_boots_bios_from_system_directory`, which fails without the core change; that test also boots a bare ISO passed with no data. `scripts/check-retroarch.sh` now also runs a bare ISO and, for discs, expects "Content loading skipped" where cartridges log "Loading content file". Limitations:
+  - The image files must not change while the disc is in, and each file of a cue sheet stays open meanwhile (up to 99, as GPGX keeps its track files open).
+  - Images are opened with `std::fs`, not the frontend's VFS, as before.
+  - RetroPal does not handle environment 65, so it still reads a bare `.iso` whole into its own buffer (up to 512 MiB) and keeps it for the session; the core no longer adds a second copy. Its `.cue` loads read only the sheet. RetroPal can drop the buffer by honouring the override.
+
+| Check | Observed result |
+| --- | --- |
+| `bash scripts/check.sh` (Rust 1.97.0, Linux), Sega CD streaming | Passed: 217 default + 272 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
+| `cargo +1.100.1 clippy --all-targets --all-features -- -D warnings`; `cargo +1.88 check --all-targets --all-features` | Passed. |
+| `cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings`; `cargo check --target wasm32-unknown-unknown --lib` | Passed. These only compile the Windows `seek_read` path and the whole-file fallback; neither has been run. |
+| `bash scripts/check-retroarch.sh` (RetroArch 1.18.0, Xvfb) | Passed on all seven runs; the Sega CD cue sheet and the bare ISO each saved and loaded a 1,090,040-byte state, and RetroArch logged the `cue` and `iso` overrides. With the previous script the cue sheet failed only on the "Loading content file" line. |
+| Peak resident memory after `smp_open` of a sparse 600 MB `.iso` (scratch C program, synthetic boot ROM) | `049f4c4`: 1,231,620 kB. Now: 5,948 kB. |
+| `scripts/check-mobile.sh` | **not run**: the NDK download (`dl.google.com`) is blocked here. The build, exported symbols and core options are unchanged. |
+
 ### 2026-12-10 · Review fixes: player callbacks, saves, plugin teardown, toolchain, damaged input, metadata
 
 A repository review found memory-safety and save-data bugs on the threaded player and Flutter plugin path, overflows on damaged save states and cue sheets, and build and documentation drift. RetroPal is not on the player path: it loads `blastcore_libretro` through its own C frontend (`native/yage_*.c`), so the player and plugin fixes do not change RetroPal's build. In the core it loads, the changes are the damaged-input fixes (release output unchanged), the lint rewrites and the metadata.

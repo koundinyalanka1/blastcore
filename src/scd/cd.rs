@@ -2,6 +2,7 @@
 //! with its 16 KiB sector buffer, CD-DA playback through the fader, and
 //! CUE/ISO disc images. Not emulated yet: subcode and mode-2 sectors.
 use crate::state::{StateReader, StateWriter};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const CD_STOP: u8 = 0x00;
@@ -83,21 +84,114 @@ pub struct Track {
 #[derive(Clone, Default)]
 pub struct Disc {
     pub tracks: Vec<Track>,
-    files: Vec<Arc<[u8]>>,
+    files: Vec<Image>,
 }
 
-/// The 'data' chunk of a RIFF WAVE file (16-bit stereo at 44.1 kHz is
-/// assumed, as GPGX does).
-fn wave_data(b: &[u8]) -> Option<std::ops::Range<usize>> {
-    if b.get(8..12)? != b"WAVE" {
+/// A file of a disc image, or the samples of a WAVE file. An opened file is
+/// read a sector at a time as the drive reaches it, so a disc never has to
+/// fit in memory; the bytes must not change while the disc is in.
+#[derive(Clone)]
+pub struct Image {
+    src: Source,
+    start: u64,
+    len: u64,
+}
+
+#[derive(Clone)]
+enum Source {
+    Memory(Arc<[u8]>),
+    #[cfg(any(unix, windows))]
+    File(Arc<std::fs::File>),
+}
+
+impl From<Vec<u8>> for Image {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            start: 0,
+            len: bytes.len() as u64,
+            src: Source::Memory(bytes.into()),
+        }
+    }
+}
+
+impl Image {
+    /// The file at `path`, kept open for reads at an offset (or read whole
+    /// where the platform has none).
+    pub fn open(path: &Path) -> Option<Self> {
+        #[cfg(any(unix, windows))]
+        {
+            let file = std::fs::File::open(path).ok()?;
+            let meta = file.metadata().ok()?;
+            meta.is_file().then(|| Self {
+                start: 0,
+                len: meta.len(),
+                src: Source::File(Arc::new(file)),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            std::fs::read(path).ok().map(Self::from)
+        }
+    }
+
+    /// Fill `dst` from byte `at`. A read past the end, or one that fails,
+    /// leaves `dst` zeroed and returns false.
+    fn read(&self, at: u64, dst: &mut [u8]) -> bool {
+        let ok = at
+            .checked_add(dst.len() as u64)
+            .is_some_and(|end| end <= self.len)
+            && self.read_at(self.start + at, dst);
+        if !ok {
+            dst.fill(0);
+        }
+        ok
+    }
+
+    fn read_at(&self, pos: u64, dst: &mut [u8]) -> bool {
+        match &self.src {
+            Source::Memory(b) => {
+                let start = pos as usize;
+                dst.copy_from_slice(&b[start..start + dst.len()]);
+                true
+            }
+            #[cfg(unix)]
+            Source::File(f) => std::os::unix::fs::FileExt::read_exact_at(&**f, dst, pos).is_ok(),
+            #[cfg(windows)]
+            Source::File(f) => {
+                let mut done = 0;
+                while done < dst.len() {
+                    let at = pos + done as u64;
+                    match std::os::windows::fs::FileExt::seek_read(&**f, &mut dst[done..], at) {
+                        Ok(0) => return false,
+                        Ok(n) => done += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return false,
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// The 'data' chunk of a RIFF WAVE file as (offset, length) (16-bit stereo
+/// at 44.1 kHz is assumed, as GPGX does). Real files carry a handful of
+/// chunks; the scan stops at 1024 so a damaged one cannot stall the load.
+fn wave_data(file: &Image) -> Option<(u64, u64)> {
+    let mut riff = [0; 12];
+    if !file.read(0, &mut riff) || riff[8..] != *b"WAVE" {
         return None;
     }
-    let mut at = 12;
-    while let Some(head) = b.get(at..at + 8) {
-        let len = u32::from_le_bytes(head[4..].try_into().ok()?) as usize;
+    let mut at = 12u64;
+    let mut head = [0; 8];
+    for _ in 0..1024 {
+        if !file.read(at, &mut head) {
+            break;
+        }
+        let len = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
         at += 8;
-        if &head[..4] == b"data" {
-            return Some(at..b.len().min(at.saturating_add(len)));
+        if head[..4] == *b"data" {
+            return Some((at, len.min(file.len - at)));
         }
         at = at.checked_add(len + (len & 1))?;
     }
@@ -116,13 +210,15 @@ fn msf(s: &str) -> Option<i32> {
 
 impl Disc {
     /// A single data track in 2048-byte (ISO) or raw 2352-byte sectors.
-    pub fn iso(bytes: Vec<u8>) -> Option<Self> {
-        let sector = if bytes.len() >= 2352 && bytes[..12] == SYNC {
+    pub fn iso(file: impl Into<Image>) -> Option<Self> {
+        let file = file.into();
+        let mut sync = [0; 12];
+        let sector = if file.len >= 2352 && file.read(0, &mut sync) && sync == SYNC {
             2352
         } else {
             2048
         };
-        let end = (bytes.len() / sector as usize) as i32;
+        let end = i32::try_from(file.len / u64::from(sector)).ok()?;
         (end > 0).then(|| Self {
             tracks: vec![Track {
                 data: true,
@@ -132,12 +228,16 @@ impl Disc {
                 offset: 0,
                 sector,
             }],
-            files: vec![bytes.into()],
+            files: vec![file],
         })
     }
 
-    /// Parse a CUE sheet; `open` returns the bytes of each referenced FILE.
-    pub fn cue(text: &str, mut open: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Self> {
+    /// Parse a CUE sheet; `open` returns each referenced FILE, as bytes or
+    /// as an opened [`Image`].
+    pub fn cue<T: Into<Image>>(
+        text: &str,
+        mut open: impl FnMut(&str) -> Option<T>,
+    ) -> Option<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut d = Self::default();
         let (mut origin, mut shift, mut gap) = (0, 0, 0);
@@ -156,16 +256,21 @@ impl Disc {
                         Some(q) => q.split_once('"')?,
                         None => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
                     };
-                    let mut bytes = open(name)?;
+                    let mut file = open(name)?.into();
                     // Like GPGX, look into anything not declared raw for a
                     // WAVE file, and play its 'data' chunk.
                     let kind = kind.trim().to_ascii_uppercase();
-                    if kind != "BINARY" && kind != "MOTOROLA" && bytes.starts_with(b"RIFF") {
-                        let data = wave_data(&bytes)?;
-                        bytes.truncate(data.end);
-                        bytes.drain(..data.start);
+                    let mut magic = [0; 4];
+                    if kind != "BINARY"
+                        && kind != "MOTOROLA"
+                        && file.read(0, &mut magic)
+                        && magic == *b"RIFF"
+                    {
+                        let (start, len) = wave_data(&file)?;
+                        file.start += start;
+                        file.len = len;
                     }
-                    d.files.push(bytes.into());
+                    d.files.push(file);
                 }
                 "TRACK" => {
                     let mode = words.nth(1)?.to_ascii_uppercase();
@@ -216,7 +321,7 @@ impl Disc {
         let Some(fi) = self.files.len().checked_sub(1) else {
             return Some(origin);
         };
-        let len = self.files[fi].len() as u64;
+        let len = self.files[fi].len;
         let t = self.tracks.last_mut().filter(|t| t.file == fi)?;
         let sectors = i32::try_from(len.checked_sub(t.offset)? / t.sector as u64).ok()?;
         t.end = t.start.checked_add(sectors)?;
@@ -227,31 +332,28 @@ impl Disc {
         self.tracks.last().map_or(0, |t| t.end)
     }
 
-    /// The 2048 user bytes of a mode-1 sector of track 1.
+    /// The 2048 user bytes of a mode-1 sector of track 1 (zeros where the
+    /// image has none, or cannot be read).
     pub fn read(&self, lba: i32, dst: &mut [u8]) {
-        dst.fill(0);
         let t = &self.tracks[0];
         if !t.data || lba < t.start || lba >= t.end {
+            dst.fill(0);
             return;
         }
         let raw = if t.sector == 2352 { 16 } else { 0 };
-        let pos = (t.offset + (lba - t.start) as u64 * t.sector as u64 + raw) as usize;
-        if let Some(src) = self.files[t.file].get(pos..pos + dst.len()) {
-            dst.copy_from_slice(src);
-        }
+        let pos = t.offset + (lba - t.start) as u64 * u64::from(t.sector) + raw;
+        self.files[t.file].read(pos, dst);
     }
 
     /// The raw 2352-byte CD-DA frame at `lba` of audio track `index`.
     pub(super) fn audio(&self, index: usize, lba: i32, dst: &mut [u8]) {
-        dst.fill(0);
         let t = &self.tracks[index];
         if t.data || t.sector != 2352 || lba < t.start || lba >= t.end {
+            dst.fill(0);
             return;
         }
-        let pos = (t.offset + (lba - t.start) as u64 * 2352) as usize;
-        if let Some(src) = self.files[t.file].get(pos..pos + 2352) {
-            dst.copy_from_slice(src);
-        }
+        let pos = t.offset + (lba - t.start) as u64 * 2352;
+        self.files[t.file].read(pos, dst);
     }
 
     /// Region letter (`J`, `U`, `E`) from the disc's system header.

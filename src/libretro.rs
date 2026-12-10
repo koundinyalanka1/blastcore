@@ -548,6 +548,21 @@ pub extern "C" fn retro_set_environment(callback: Option<Environment>) {
             core().callbacks.environment = callback;
             environment(callback, SET_SUPPORT_NO_GAME, &mut false);
             environment(callback, SET_SUPPORT_ACHIEVEMENTS, &mut true);
+            // The core opens disc images itself and reads them a sector at a
+            // time, so the frontend should pass only their path.
+            let mut discs = [
+                ContentInfoOverride {
+                    extensions: c"cue|iso".as_ptr(),
+                    need_fullpath: true,
+                    persistent_data: false,
+                },
+                ContentInfoOverride {
+                    extensions: ptr::null(),
+                    need_fullpath: false,
+                    persistent_data: false,
+                },
+            ];
+            environment(callback, SET_CONTENT_INFO_OVERRIDE, &mut discs);
             options::declare(callback);
         })
     });

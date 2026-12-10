@@ -13,8 +13,10 @@ extension; Pico cartridges are detected from the header (pen on the RetroPad
 pointer). Sega CD hardware (sub-CPU, gate array, PRG/word RAM, PCM) runs
 from the user's BIOS (`bios_CD_U.bin`, `_E` or `_J` in the frontend system
 directory, chosen by disc region) and reads data tracks from `.cue` or `.iso`
-images, with CD-DA audio tracks and the graphics ASIC. CHD is not supported
-(see the roadmap).
+images, with CD-DA audio tracks and the graphics ASIC. Disc images are read a
+sector at a time from their files rather than loaded whole, and libretro
+frontends are asked to pass them by path. CHD is not supported (see the
+roadmap).
 Genesis ports take 6- or 3-button pads, the Mega Mouse, a Sega Team Player or
 the EA 4-Way Play, a Sega Activator or an XE-1AP, and port B also takes a Menacer or Justifiers light gun,
 selected as libretro port devices. Master System ports also take the Paddle
@@ -86,7 +88,8 @@ and save states. `scripts/check-rcheevos.sh` builds rcheevos from
 `local-media/rcheevos` (it skips if that is absent), maps memory with
 `rc_libretro` and triggers a local achievement on Mega Drive, Master System,
 Game Gear, SG-1000 and a synthetic Sega CD disc. `scripts/check-retroarch.sh`
-runs the core in RetroArch headless on every system and saves/loads a state.
+runs the core in RetroArch headless on every system (Sega CD from a cue sheet
+and from a bare ISO) and saves/loads a state.
 RetroPad mapping: Y/B/A map to
 A/B/C, L/X/R to X/Y/Z, Start to Start and Select to Mode. Artifacts are in
 `target/libretro-check/`; the core is `blastcore_libretro.so` on Linux and

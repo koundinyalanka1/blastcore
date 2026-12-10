@@ -17,6 +17,7 @@ pub const SET_SUPPORT_NO_GAME: c_uint = 18;
 pub const SET_INPUT_DESCRIPTORS: c_uint = 11;
 pub const SET_SUPPORT_ACHIEVEMENTS: c_uint = 0x1002a;
 pub const SET_MEMORY_MAPS: c_uint = 0x10024;
+pub const SET_CONTENT_INFO_OVERRIDE: c_uint = 65;
 pub const MEMDESC_SYSTEM_RAM: u64 = 1 << 2;
 pub const DEVICE_NONE: c_uint = 0;
 pub const DEVICE_JOYPAD: c_uint = 1;
@@ -102,6 +103,15 @@ pub struct MemoryDescriptor {
 pub struct MemoryMap {
     pub descriptors: *const MemoryDescriptor,
     pub num_descriptors: c_uint,
+}
+
+/// One entry of the `SET_CONTENT_INFO_OVERRIDE` array, which ends with a
+/// null `extensions`.
+#[repr(C)]
+pub struct ContentInfoOverride {
+    pub extensions: *const c_char,
+    pub need_fullpath: bool,
+    pub persistent_data: bool,
 }
 
 #[repr(C)]

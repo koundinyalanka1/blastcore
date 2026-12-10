@@ -7,7 +7,7 @@ use crate::genesis::{
     io::{Tap, button},
     vdp::MAX_W,
 };
-use crate::scd::cd::Disc;
+use crate::scd::cd::{Disc, Image};
 use crate::sms::{self, Console, Device, Model, Sms};
 use std::path::Path;
 
@@ -15,11 +15,11 @@ use std::path::Path;
 pub(crate) const SYSTEM_RAM: u32 = 2;
 pub(crate) const SAVE_RAM: u32 = 0;
 
-/// A CUE sheet and the files it names, read from beside it.
+/// A CUE sheet and the files it names, opened beside it.
 fn read_cue(path: &Path) -> Option<Disc> {
     let text = std::fs::read_to_string(path).ok()?;
     let dir = path.parent()?;
-    Disc::cue(&text, |name| std::fs::read(dir.join(name)).ok())
+    Disc::cue(&text, |name| Image::open(&dir.join(name)))
 }
 
 pub(crate) fn is_cd_image(path: &str) -> bool {
@@ -430,7 +430,7 @@ impl Machine {
         let disc = if path.extension()?.eq_ignore_ascii_case("cue") {
             read_cue(path)?
         } else {
-            Disc::iso(std::fs::read(path).ok()?)?
+            Disc::iso(Image::open(path)?)?
         };
         let names = match (setup.japan, setup.pal, disc.region()) {
             (Some(true), _, _) => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
@@ -489,7 +489,7 @@ impl Machine {
         if disc.is_none() && !wants {
             return;
         }
-        let disc = disc.or_else(|| Disc::iso(std::fs::read(path?.with_extension("iso")).ok()?));
+        let disc = disc.or_else(|| Disc::iso(Image::open(&path?.with_extension("iso"))?));
         let names = match (g.hw.io.export, g.pal()) {
             (false, _) => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
             (true, true) => ["bios_CD_E.bin", "bios_CD_U.bin", "bios_CD_J.bin"],

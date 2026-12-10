@@ -23,6 +23,9 @@ struct Observed {
     pressed: Option<c_uint>,
     queries: usize,
     maps: Vec<(usize, usize, usize)>,
+    /// `SET_CONTENT_INFO_OVERRIDE` entries: extensions, need_fullpath,
+    /// persistent_data.
+    overrides: Vec<(String, bool, bool)>,
     /// Options API version the frontend reports (`GET_CORE_OPTIONS_VERSION`).
     version: c_uint,
     /// Options the core declared: key and `default|value|...`.
@@ -65,6 +68,7 @@ impl Observed {
             pressed: None,
             queries: 0,
             maps: Vec::new(),
+            overrides: Vec::new(),
             version: 0,
             declared: Vec::new(),
             variables: Vec::new(),
@@ -121,10 +125,16 @@ fn load(bytes: &[u8]) -> bool {
     load_path(bytes, None)
 }
 
+/// Load `bytes` as content at `path`; empty bytes pass no data, as a
+/// frontend does for content it was told to pass by path.
 fn load_path(bytes: &[u8], path: Option<&std::ffi::CStr>) -> bool {
     let info = GameInfo {
         path: path.map_or(ptr::null(), |p| p.as_ptr()),
-        data: bytes.as_ptr().cast(),
+        data: if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr().cast()
+        },
         size: bytes.len(),
         meta: ptr::null(),
     };
@@ -144,6 +154,18 @@ unsafe extern "C" fn env(command: c_uint, data: *mut c_void) -> bool {
                 let map = &*data.cast::<MemoryMap>();
                 let d = std::slice::from_raw_parts(map.descriptors, map.num_descriptors as usize);
                 observed().maps = d.iter().map(|d| (d.start, d.len, d.ptr as usize)).collect();
+            }
+            SET_CONTENT_INFO_OVERRIDE => {
+                let mut o = data.cast::<ContentInfoOverride>();
+                while !(*o).extensions.is_null() {
+                    let entry = (
+                        text((*o).extensions),
+                        (*o).need_fullpath,
+                        (*o).persistent_data,
+                    );
+                    observed().overrides.push(entry);
+                    o = o.add(1);
+                }
             }
             GET_SYSTEM_DIRECTORY => *data.cast::<*const std::ffi::c_char>() = SYSTEM_DIR.as_ptr(),
             SET_PIXEL_FORMAT => {
@@ -469,6 +491,11 @@ fn master_system_game_gear_and_sg1000_load_by_extension() {
 fn sega_cd_image_boots_bios_from_system_directory() {
     let _t = Test::new();
     callbacks();
+    assert_eq!(
+        observed().overrides,
+        [("cue|iso".to_owned(), true, false)],
+        "disc images are passed by path"
+    );
     retro_init();
     let dir = SYSTEM_DIR.to_str().unwrap();
     let _ = std::fs::remove_dir_all(dir);
@@ -491,6 +518,10 @@ fn sega_cd_image_boots_bios_from_system_directory() {
         "FILE \"game.iso\" BINARY\n TRACK 01 MODE1/2048\n  INDEX 01 00:00:00\n",
     )
     .unwrap();
+    // A frontend that honours the override passes the path alone.
+    let iso_path = std::ffi::CString::new(format!("{dir}/game.iso")).unwrap();
+    assert!(load_path(&[], Some(&iso_path)), "ISO by path");
+    retro_unload_game();
     assert!(load_path(&[0; 0x200], Some(&cue)));
     for _ in 0..60 {
         retro_run();

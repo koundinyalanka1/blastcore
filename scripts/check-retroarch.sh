@@ -22,6 +22,7 @@ cp tests/roms/genesis_smoke.bin "$out/content/genesis.md"
 cp tests/roms/pico_smoke.bin "$out/content/pico.md"
 for sys in sms gg sg; do cp tests/roms/${sys}_smoke.bin "$out/content/$sys.$sys"; done
 bash scripts/make-scd-disc.sh "$out/system"
+cp "$out/system/game.iso" "$out/content/disc.iso"
 port=$((55400 + RANDOM % 500))
 cfg="$out/retroarch.cfg"
 cat > "$cfg" <<EOF
@@ -60,8 +61,11 @@ for c in "$out"/content/* "$out/system/game.cue"; do
     send QUIT
     wait $pid || true
     state="$out/states/$stem.state"
+    # RetroArch reads a cartridge for the core, which asks to open discs itself.
+    loaded="Loading content file"
+    [[ $c == *.cue || $c == *.iso ]] && loaded="Content loading skipped"
     if grep -qi "failed to load content\|core does not support" "$log" || [[ ! -s $state ]] \
-        || ! grep -q "Loading content file" "$log" \
+        || ! grep -q "$loaded" "$log" \
         || ! grep -Fq -e "Loading state: \"$state\"" -e "Loading state \"$state\"" "$log"; then
         echo "FAIL: $stem (log $log)"
         fail=1
