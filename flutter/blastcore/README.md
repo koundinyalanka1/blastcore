@@ -27,6 +27,10 @@ ra.events.listen(showToast);
 final port = host.hostNetplay(devices: 2, delay: 2);   // UDP 7845 by default
 guest.joinNetplay('192.168.1.20:$port');
 await guest.bindControllers(firstUser: guest.netplay.firstUser);
+
+// Close detaches the views still showing the player and unloads its
+// RetroAchievements game first, then writes battery saves.
+await player.close();
 ```
 
 ## Building native code
@@ -36,7 +40,7 @@ await guest.bindControllers(firstUser: guest.netplay.firstUser);
 
 ## Tests
 
-`bash scripts/check-flutter.sh` (from the repository root) builds host (Linux or macOS) copies of the native libraries and runs `flutter analyze` plus the Dart tests. The tests cover the player over FFI, multiplayer routing, and RetroAchievements against a local mock HTTP server. `--android` also builds the Rust library for every Android ABI and checks that the JNI glue exports every Kotlin `external fun`; `--ios` (macOS) builds the xcframework. App builds and on-device runs happen in the host app (RetroPal), which depends on this plugin.
+`bash scripts/check-flutter.sh` (from the repository root) builds host (Linux or macOS) copies of the native libraries and runs `flutter analyze` plus the Dart tests. The tests cover the player over FFI, multiplayer routing, teardown order (views and RetroAchievements against a closing player), and RetroAchievements against a local mock HTTP server. The Android audio glue also runs on the host against a fake AAudio under AddressSanitizer (`test/native`). `--android` also builds the Rust library for every Android ABI and checks that the JNI glue exports every Kotlin `external fun`; `--ios` (macOS) builds the xcframework. App builds and on-device runs happen in an app that depends on this plugin. RetroPal does not: it loads the `blastcore_libretro` core through its own frontend.
 
 ## License
 

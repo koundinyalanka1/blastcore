@@ -41,43 +41,49 @@ const patch = {
   ],
 };
 
+/// A mock RetroAchievements server; [requests] collects each request's `r`.
+Future<HttpServer> mockServer(List<String> requests, {void Function(String? agent)? onAgent}) async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  server.listen((req) async {
+    final body = await utf8.decoder.bind(req).join();
+    onAgent?.call(req.headers.value(HttpHeaders.userAgentHeader));
+    final r = Uri.splitQueryString(body)['r'];
+    requests.add(r ?? '');
+    final Object res = switch (r) {
+      'login2' => {
+        'Success': true,
+        'User': 'Tester',
+        'Token': 'T0K3N',
+        'Score': 10,
+        'SoftcoreScore': 5,
+        'Messages': 0,
+        'Permissions': 1,
+        'AccountType': 'Registered',
+      },
+      'achievementsets' => patch,
+      'startsession' => {'Success': true, 'Unlocks': [], 'HardcoreUnlocks': [], 'ServerNow': 1700000000},
+      'awardachievement' => {
+        'Success': true,
+        'Score': 10,
+        'SoftcoreScore': 10,
+        'AchievementID': 5501,
+        'AchievementsRemaining': 0,
+      },
+      _ => {'Success': true},
+    };
+    req.response
+      ..headers.contentType = ContentType.json
+      ..write(jsonEncode(res));
+    await req.response.close();
+  });
+  return server;
+}
+
 void main() {
   test('login, identify, unlock and award through the Dart HTTP bridge', () async {
     final requests = <String>[];
     String? agent;
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((req) async {
-      final body = await utf8.decoder.bind(req).join();
-      agent = req.headers.value(HttpHeaders.userAgentHeader);
-      final r = Uri.splitQueryString(body)['r'];
-      requests.add(r ?? '');
-      final Object res = switch (r) {
-        'login2' => {
-          'Success': true,
-          'User': 'Tester',
-          'Token': 'T0K3N',
-          'Score': 10,
-          'SoftcoreScore': 5,
-          'Messages': 0,
-          'Permissions': 1,
-          'AccountType': 'Registered',
-        },
-        'achievementsets' => patch,
-        'startsession' => {'Success': true, 'Unlocks': [], 'HardcoreUnlocks': [], 'ServerNow': 1700000000},
-        'awardachievement' => {
-          'Success': true,
-          'Score': 10,
-          'SoftcoreScore': 10,
-          'AchievementID': 5501,
-          'AchievementsRemaining': 0,
-        },
-        _ => {'Success': true},
-      };
-      req.response
-        ..headers.contentType = ContentType.json
-        ..write(jsonEncode(res));
-      await req.response.close();
-    });
+    final server = await mockServer(requests, onAgent: (a) => agent = a);
 
     final ra = RetroAchievements(userAgent: 'BlastcoreTest/1.0', host: 'http://127.0.0.1:${server.port}');
     ra.hardcore = false;
@@ -104,6 +110,26 @@ void main() {
     expect(ra.saveProgress(), isNotEmpty);
     ra.unloadGame();
     await p.close();
+    ra.dispose();
+    await server.close(force: true);
+    dir.deleteSync(recursive: true);
+  });
+
+  test('closing the player unloads its game first', () async {
+    final server = await mockServer([]);
+    final ra = RetroAchievements(userAgent: 'BlastcoreTest/1.0', host: 'http://127.0.0.1:${server.port}');
+    ra.hardcore = false;
+    await ra.loginWithPassword('Tester', 'secret');
+    final dir = Directory.systemTemp.createTempSync('sega_ra');
+    final p = SegaPlayer.open(rom, systemDir: dir.path)!;
+    await ra.loadGame(p, rom);
+    p.fastForward = true;
+    p.start();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    // No unloadGame: the frame callback must be gone before the player is freed.
+    await p.close();
+    expect(ra.game, isNull);
+    expect(() => ra.loadGame(p, rom), throwsStateError);
     ra.dispose();
     await server.close(force: true);
     dir.deleteSync(recursive: true);

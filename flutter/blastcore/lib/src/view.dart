@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'buttons.dart';
+import 'lifecycle.dart';
 import 'player.dart';
 
 /// Shows a [SegaPlayer]'s video in a GPU-composited [Texture], keeps the
@@ -42,6 +43,9 @@ class SegaView extends StatefulWidget {
 class _SegaViewState extends State<SegaView> with SingleTickerProviderStateMixin {
   static const _channel = MethodChannel('blastcore');
   int? _texture;
+
+  /// The player [_texture] is attached to.
+  late final SegaPlayer _player = widget.player;
   (int, int) _size = (0, 0);
   late final Ticker _ticker = createTicker(_tick);
   final _held = <LogicalKeyboardKey>{};
@@ -53,14 +57,13 @@ class _SegaViewState extends State<SegaView> with SingleTickerProviderStateMixin
   }
 
   Future<void> _attach() async {
-    final (w, h) = widget.player.videoSize;
-    final id = await _channel.invokeMethod<int>('attach', {
-      'player': widget.player.handle.address,
-      'width': w == 0 ? 320 : w,
-      'height': h == 0 ? 224 : h,
-    });
-    if (!mounted) {
-      await _channel.invokeMethod('detach', {'texture': id});
+    final links = PlayerLinks.of(_player);
+    if (_player.isClosed || links.closing) return;
+    final (w, h) = _player.videoSize;
+    final id = await links.attach(_player, w == 0 ? 320 : w, h == 0 ? 224 : h);
+    if (id == null) return;
+    if (!mounted || links.closing) {
+      await links.detach(id);
       return;
     }
     setState(() => _texture = id);
@@ -85,7 +88,9 @@ class _SegaViewState extends State<SegaView> with SingleTickerProviderStateMixin
   @override
   void dispose() {
     _ticker.dispose();
-    if (_texture != null) _channel.invokeMethod('detach', {'texture': _texture});
+    final id = _texture;
+    // The player's close waits for this detach.
+    if (id != null) PlayerLinks.of(_player).detach(id);
     super.dispose();
   }
 

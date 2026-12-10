@@ -1,7 +1,10 @@
 // Runs against desktop builds of the native libraries:
 //   bash scripts/check-flutter.sh   (sets BLASTCORE_LIB_DIR)
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:blastcore/blastcore.dart';
 
@@ -38,6 +41,44 @@ void main() {
     expect(p.readAudio(256, rate: 48000).length, 512);
     await p.close();
     expect(p.isClosed, isTrue);
+  });
+
+  // Platform code runs channel calls later, on its own thread: a detach
+  // processed after the native player is freed would use freed memory.
+  const channel = MethodChannel('blastcore');
+
+  testWidgets('close waits for a view that is still detaching', (tester) async {
+    final p = SegaPlayer.open(rom, systemDir: dir.path)!;
+    final calls = <String>[];
+    final busy = Completer<void>(); // the platform thread is busy until this completes
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'detach') await busy.future;
+      calls.add(p.isClosed ? '${call.method} after close' : call.method);
+      return call.method == 'attach' ? 7 : null;
+    });
+    await tester.pumpWidget(SegaView(player: p));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+    final closing = p.close();
+    await tester.pump();
+    busy.complete();
+    await closing;
+    expect(calls, ['attach', 'detach']);
+    expect(p.isClosed, isTrue);
+  });
+
+  testWidgets('close detaches a view still showing the player', (tester) async {
+    final p = SegaPlayer.open(rom, systemDir: dir.path)!;
+    final calls = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(p.isClosed ? '${call.method} after close' : call.method);
+      return call.method == 'attach' ? 7 : null;
+    });
+    await tester.pumpWidget(SegaView(player: p));
+    await tester.pump();
+    await p.close();
+    await tester.pumpWidget(const SizedBox());
+    expect(calls, ['attach', 'detach']);
   });
 
   test('local multiplayer: Team Player gives four players', () async {

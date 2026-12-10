@@ -8,8 +8,10 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "blastcore", __VA_ARGS__)
 
@@ -85,7 +87,11 @@ typedef struct {
     smp_player* player;
     AAudioStream* stream;
     pthread_mutex_t lock;
+    pthread_cond_t idle;
     int stopped;
+    /* Reopen threads started by on_error that have not finished; stop waits
+     * for them before freeing this struct. */
+    atomic_int reopening;
 } audio;
 
 static aaudio_data_callback_result_t pull(AAudioStream* s, void* user, void* data, int32_t frames) {
@@ -102,17 +108,26 @@ static void* reopen(void* user) {
     if (a->stream) AAudioStream_close(a->stream);
     a->stream = NULL;
     if (!a->stopped) open_stream(a);
+    atomic_fetch_sub(&a->reopening, 1);
+    pthread_cond_broadcast(&a->idle);
     pthread_mutex_unlock(&a->lock);
     return NULL;
 }
 
 /* Device changes (headphones, HDMI on TVs) disconnect the stream; reopen it
- * off the callback thread as AAudio requires. */
+ * off the callback thread as AAudio requires. The count is raised before the
+ * thread exists, so nativeAudioStop cannot free `a` under it. */
 static void on_error(AAudioStream* s, void* user, aaudio_result_t error) {
     (void)s;
+    audio* a = user;
     LOG("audio stream error %d, reopening", error);
+    atomic_fetch_add(&a->reopening, 1);
     pthread_t t;
-    if (pthread_create(&t, NULL, reopen, user) == 0) pthread_detach(t);
+    if (pthread_create(&t, NULL, reopen, a) == 0) {
+        pthread_detach(t);
+    } else {
+        atomic_fetch_sub(&a->reopening, 1);
+    }
 }
 
 static int open_stream(audio* a) {
@@ -139,6 +154,8 @@ JNIEXPORT jlong JNICALL JNI(nativeAudioStart)(JNIEnv* env, jclass c, jlong playe
     (void)c;
     audio* a = calloc(1, sizeof *a);
     pthread_mutex_init(&a->lock, NULL);
+    pthread_cond_init(&a->idle, NULL);
+    atomic_init(&a->reopening, 0);
     a->player = (smp_player*)(intptr_t)player;
     pthread_mutex_lock(&a->lock);
     int ok = open_stream(a);
@@ -159,7 +176,20 @@ JNIEXPORT void JNICALL JNI(nativeAudioStop)(JNIEnv* env, jclass c, jlong handle)
         a->stream = NULL;
     }
     smp_set_audio_rate(a->player, 0);
+    /* Wait for reopen threads (they see `stopped` and exit). The timeout
+     * covers on_error giving up on a thread it could not start. */
+    while (atomic_load(&a->reopening) > 0) {
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_nsec += 20 * 1000 * 1000;
+        if (t.tv_nsec >= 1000000000) {
+            t.tv_sec++;
+            t.tv_nsec -= 1000000000;
+        }
+        pthread_cond_timedwait(&a->idle, &a->lock, &t);
+    }
     pthread_mutex_unlock(&a->lock);
+    pthread_cond_destroy(&a->idle);
     pthread_mutex_destroy(&a->lock);
     free(a);
 }

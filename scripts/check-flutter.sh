@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Optional Flutter plugin check: builds host (Linux or macOS) copies of the
-# player and RetroAchievements glue, then runs `flutter analyze` and the
-# plugin's Dart tests (player over FFI, RA against a local mock HTTP server).
-# App builds happen in the host app that integrates the plugin (RetroPal).
+# player and RetroAchievements glue, runs the Android audio glue against a fake
+# AAudio under AddressSanitizer, then `flutter analyze` and the plugin's Dart
+# tests (player over FFI, RA against a local mock HTTP server).
+# App builds happen in an app that depends on the plugin (RetroPal uses the
+# libretro core instead).
 # --android builds the Rust library for every ABI into jniLibs, links the JNI
 #   glue for arm64 as the plugin's CMakeLists does, and checks that it exports
 #   every Kotlin `external fun` (needs the Android NDK and Rust Android targets).
@@ -24,6 +26,10 @@ lib="$CARGO_TARGET_DIR/release"
 cc -std=gnu11 -O2 -w -fPIC -shared -pthread -DRC_CLIENT_SUPPORTS_HASH -I"$plugin/src" -I"$rc/include" -I"$rc/src" \
     "$plugin/src/sega_ra.c" "$rc"/src/*/*.c -L"$lib" -lblastcore -Wl,-rpath,"$lib" -o "$lib/libsega_host.$DYLIB"
 cmp include/sega_player.h "$plugin/src/sega_player.h"
+# Android audio glue against a fake AAudio: an audio error racing stop.
+cc -std=gnu11 -g -fsanitize=address -fno-omit-frame-pointer -w -I"$plugin/test/native/stub" -I"$plugin/src" \
+    "$plugin/test/native/android_audio_race.c" "$plugin/src/sega_android.c" -pthread -o "$out/android_audio_race"
+"$out/android_audio_race"
 python3 "$plugin/tool/keep_symbols.py" --check
 unset CARGO_TARGET_DIR
 cd "$plugin"

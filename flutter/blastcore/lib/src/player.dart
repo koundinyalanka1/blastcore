@@ -5,6 +5,7 @@ import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
 
 import 'bindings.dart';
+import 'lifecycle.dart';
 
 /// Pixel formats for [SegaPlayer.copyFrame].
 enum SegaPixelFormat { rgba8888, bgra8888, rgb565 }
@@ -174,10 +175,16 @@ class SegaPlayer {
     await _channel.invokeMethod('audioStop', {'player': _handle.address});
   }
 
-  /// Stops emulation, writes battery saves and frees the player. Detach any
-  /// [SegaView] and RetroAchievements game first.
-  Future<void> close() async {
+  /// Stops emulation, writes battery saves and frees the player. A
+  /// RetroAchievements game on it is unloaded and [SegaView]s still showing
+  /// it are detached first; close waits for their platform calls.
+  Future<void> close() => _closed ??= _close();
+
+  Future<void>? _closed;
+
+  Future<void> _close() async {
     if (isClosed) return;
+    await PlayerLinks.of(this).drain();
     await stopAudio();
     await unbindControllers();
     final h = _handle;

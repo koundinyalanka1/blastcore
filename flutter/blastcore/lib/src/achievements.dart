@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 
 import 'bindings.dart';
+import 'lifecycle.dart';
 import 'player.dart';
 
 /// Event types from rcheevos (`RC_CLIENT_EVENT_*`).
@@ -151,15 +152,26 @@ class RetroAchievements {
 
   /// Identifies [content] by its RetroAchievements hash and starts tracking
   /// its achievements on [player]. Call before or after [SegaPlayer.start].
+  /// Closing the player unloads the game.
   Future<RaGame> loadGame(SegaPlayer player, String content) {
+    final links = PlayerLinks.of(player);
+    if (player.isClosed || links.closing) throw StateError('the player is closed');
     final done = _game = Completer<void>();
+    _forgetPlayer();
     _player = player;
+    links.onClose(unloadGame);
     Native.withStrings([content], (p) => _native.raLoadGame(_ra, player.handle, p[0]));
     return done.future.then((_) => game!);
   }
 
   void unloadGame() {
     _native.raUnloadGame(_ra);
+    _forgetPlayer();
+  }
+
+  void _forgetPlayer() {
+    final p = _player;
+    if (p != null) PlayerLinks.of(p).cancelOnClose(unloadGame);
     _player = null;
   }
 
