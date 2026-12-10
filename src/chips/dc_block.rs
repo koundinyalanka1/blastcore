@@ -40,9 +40,11 @@ impl DcBlock {
         let mut out = [l, r];
         if !self.bypass {
             for (i, x) in out.iter_mut().enumerate() {
+                // The arithmetic wraps, as a release build's does, so that a
+                // level from a damaged save state cannot panic a debug build.
                 let level = &mut self.level[i];
-                *level += ((*x - self.last[i]) as i64) << 16;
-                *level -= (*level * self.leak) >> 16;
+                *level = level.wrapping_add((x.wrapping_sub(self.last[i]) as i64) << 16);
+                *level = level.wrapping_sub(level.wrapping_mul(self.leak) >> 16);
                 self.last[i] = *x;
                 *x = (*level >> 16).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             }
@@ -112,5 +114,21 @@ mod tests {
         let mut f = DcBlock::new(rate);
         f.bypass = true;
         assert_eq!(f.output(40_000, -5), (32767, -5));
+    }
+
+    #[test]
+    fn a_damaged_state_cannot_overflow() {
+        let mut w = StateWriter::new();
+        for (last, level) in [(i32::MIN, i64::MAX), (i32::MAX, i64::MIN)] {
+            w.i32(last);
+            w.u64(level as u64);
+        }
+        let mut f = DcBlock::new(44_100);
+        let mut r = StateReader::new(&w.buf);
+        f.load(&mut r);
+        assert!(!r.bad && r.at_end());
+        for _ in 0..64 {
+            f.output(8000, -8000);
+        }
     }
 }
