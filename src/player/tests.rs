@@ -264,6 +264,26 @@ fn sram_persists_across_sessions() {
 }
 
 #[test]
+fn battery_saves_are_replaced_whole() {
+    let d = dir("atomic");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let (srm, tmp) = (d.join("game.srm"), d.join("game.srm.tmp"));
+    let p = Player::open(&path, &d, Some(&d)).unwrap();
+    let sram =
+        |data: &[u8; 4]| p.with_machine(|m| m.memory(SAVE_RAM).unwrap()[..4].copy_from_slice(data));
+    sram(b"NEW!");
+    assert!(p.save_sram());
+    assert_eq!(&std::fs::read(&srm).unwrap()[..4], b"NEW!");
+    assert!(!tmp.exists());
+    // A save that cannot be completed leaves the previous file whole.
+    std::fs::create_dir(&tmp).unwrap();
+    sram(b"LOST");
+    assert!(!p.save_sram());
+    assert_eq!(&std::fs::read(&srm).unwrap()[..4], b"NEW!");
+    std::fs::remove_dir(&tmp).unwrap();
+}
+
+#[test]
 fn ra_address_spaces_follow_rcheevos() {
     let d = dir("ra");
     for (src, ext, id, end) in [

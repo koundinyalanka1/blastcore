@@ -33,6 +33,8 @@ await guest.bindControllers(firstUser: guest.netplay.firstUser);
 await player.close();
 ```
 
+Battery saves are written when the player closes, and by `saveSram()`. While a `SegaView` shows a player it also writes them when the app is paused, because Android and iOS can end a backgrounded app without closing the player; without a view, call `saveSram()` on `AppLifecycleState.paused` yourself. Saves go through a temporary file and a rename, so an interrupted write keeps the previous save.
+
 ## Building native code
 
 - **Android:** Gradle runs `tool/build_android.sh` (cargo + NDK r27) when `jniLibs` is missing, then CMake builds the rcheevos glue.

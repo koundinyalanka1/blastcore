@@ -81,6 +81,24 @@ void main() {
     expect(calls, ['attach', 'detach']);
   });
 
+  testWidgets('a view writes battery saves when the app is paused', (tester) async {
+    final p = SegaPlayer.open(rom, systemDir: dir.path, saveDir: dir.path)!;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      channel,
+      (call) async => call.method == 'attach' ? 7 : null,
+    );
+    await tester.pumpWidget(SegaView(player: p));
+    await tester.pump();
+    final srm = File('${dir.path}/genesis_smoke.srm');
+    expect(srm.existsSync(), isFalse);
+    const away = [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused];
+    away.forEach(tester.binding.handleAppLifecycleStateChanged);
+    expect(srm.existsSync(), isTrue);
+    away.reversed.skip(1).followedBy([AppLifecycleState.resumed]).forEach(tester.binding.handleAppLifecycleStateChanged);
+    await tester.pumpWidget(const SizedBox());
+    await p.close();
+  });
+
   test('local multiplayer: Team Player gives four players', () async {
     final p = SegaPlayer.open(rom, systemDir: dir.path)!;
     expect(p.userCount, 2);

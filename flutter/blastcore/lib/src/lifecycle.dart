@@ -3,6 +3,7 @@
 library;
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import 'player.dart';
 
@@ -21,6 +22,7 @@ class PlayerLinks {
   final _pending = <Future<void>>{};
   final _textures = <int>{};
   final _beforeClose = <void Function()>{};
+  AppLifecycleListener? _lifecycle;
 
   /// Set when [SegaPlayer.close] starts; nothing new may attach afterwards.
   bool closing = false;
@@ -33,8 +35,15 @@ class PlayerLinks {
     return call;
   }
 
-  /// Attaches a GPU texture to [player]; returns its id.
+  /// Attaches a GPU texture to [player]; returns its id. While a view is
+  /// attached, battery saves are written when the app is paused: mobile
+  /// systems can end a backgrounded app without it closing the player.
   Future<int?> attach(SegaPlayer player, int width, int height) {
+    _lifecycle ??= AppLifecycleListener(
+      onPause: () {
+        if (!player.isClosed && !closing) player.saveSram();
+      },
+    );
     final args = {'player': player.handle.address, 'width': width, 'height': height};
     return track(
       _channel.invokeMethod<int>('attach', args).then((id) {
@@ -58,6 +67,8 @@ class PlayerLinks {
   /// every platform call in flight.
   Future<void> drain() async {
     closing = true;
+    _lifecycle?.dispose();
+    _lifecycle = null;
     for (final f in _beforeClose.toList()) {
       f();
     }

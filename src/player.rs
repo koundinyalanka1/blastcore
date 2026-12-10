@@ -606,15 +606,14 @@ impl Player {
         let Some(path) = &self.sram_path else {
             return true;
         };
-        self.with_machine(|m| {
+        // Copy under the lock; write without holding up the emulation thread.
+        let ram = self.with_machine(|m| {
             if self.shared.sram_borrowed.load(Relaxed) {
-                return true;
+                return None;
             }
-            match m.memory(SAVE_RAM) {
-                Some(ram) => std::fs::write(path, &ram[..]).is_ok(),
-                None => true,
-            }
-        })
+            m.memory(SAVE_RAM).map(|ram| ram.to_vec())
+        });
+        ram.is_none_or(|ram| write_atomic(path, &ram))
     }
 }
 
@@ -637,6 +636,33 @@ impl Drop for Player {
         }
         self.save_sram();
     }
+}
+
+/// Write through `<path>.tmp` and a rename, so a crash or power loss while
+/// saving leaves the previous file rather than a truncated one.
+fn write_atomic(path: &Path, data: &[u8]) -> bool {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    // Make the rename itself durable where directories can be synced.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    true
 }
 
 /// FNV-1a of the first MiB of the content file (0 if unreadable).
@@ -960,7 +986,7 @@ api!(fn smp_set_present_callback(cb: Option<PresentCallback>, user: *mut c_void)
 });
 api!(fn smp_save_state(file: *const c_char) -> bool = false, |p| {
     // SAFETY: caller contract.
-    unsafe { path(file) }.is_some_and(|f| std::fs::write(f, p.save_state()).is_ok())
+    unsafe { path(file) }.is_some_and(|f| write_atomic(f, &p.save_state()))
 });
 api!(fn smp_load_state(file: *const c_char) -> bool = false, |p| {
     // SAFETY: caller contract.
