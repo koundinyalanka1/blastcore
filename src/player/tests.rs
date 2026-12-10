@@ -1,5 +1,6 @@
 use super::*;
 use crate::genesis::io::button;
+use std::sync::atomic::Ordering::SeqCst;
 
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("smp-{name}-{}", std::process::id()));
@@ -108,6 +109,109 @@ fn frame_callback_reads_memory_on_emulation_thread() {
     assert_eq!(frames, (1..=60).collect::<Vec<_>>());
     // The smoke ROM counts VBlanks at RA $0000 (GPGX byte order: low byte first).
     assert!(ctx.1[59].1 > ctx.1[29].1);
+}
+
+/// Callback user data for the unregistration tests.
+#[derive(Default)]
+struct Probe {
+    player: usize,
+    calls: AtomicU32,
+    active: AtomicU32,
+}
+
+impl Probe {
+    /// # Safety
+    /// `user` is a live `Probe`.
+    unsafe fn enter<'a>(user: *mut c_void) -> &'a Probe {
+        // SAFETY: caller contract.
+        let probe = unsafe { &*(user as *const Probe) };
+        probe.active.fetch_add(1, SeqCst);
+        probe.calls.fetch_add(1, SeqCst);
+        // Long enough that a setter racing this call would return first.
+        std::thread::sleep(Duration::from_millis(20));
+        probe
+    }
+
+    fn leave(&self) {
+        self.active.fetch_sub(1, SeqCst);
+    }
+
+    fn user(&self) -> *mut c_void {
+        (self as *const Probe).cast_mut().cast()
+    }
+
+    /// Wait until the callback is inside a call.
+    fn wait_active(&self) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.active.load(SeqCst) == 0 {
+            assert!(Instant::now() < end, "callback never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+unsafe extern "C" fn slow_frame(user: *mut c_void, _: u64) {
+    // SAFETY: the tests pass a live `Probe`.
+    unsafe { Probe::enter(user) }.leave();
+}
+
+unsafe extern "C" fn slow_present(user: *mut c_void, _: u32, _: u32) {
+    // SAFETY: the tests pass a live `Probe`.
+    unsafe { Probe::enter(user) }.leave();
+}
+
+unsafe extern "C" fn clear_self(user: *mut c_void, _: u64) {
+    // SAFETY: the test passes a live `Probe`.
+    let probe = unsafe { Probe::enter(user) };
+    // SAFETY: the probe's player outlives its callbacks.
+    unsafe { &*(probe.player as *const Player) }.set_frame_callback(None);
+    probe.leave();
+}
+
+#[test]
+fn clearing_a_callback_waits_for_the_call_in_progress() {
+    let d = dir("unhook");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut p = Player::open(&path, &d, None).unwrap();
+    p.set_fast_forward(true);
+    let (frame, present) = (Probe::default(), Probe::default());
+    p.set_frame_callback(Some((slow_frame, frame.user())));
+    p.set_present_callback(Some((slow_present, present.user())));
+    p.start();
+    let clears: [(&Probe, fn(&Player)); 2] = [
+        (&frame, |p| p.set_frame_callback(None)),
+        (&present, |p| p.set_present_callback(None)),
+    ];
+    for (probe, clear) in clears {
+        probe.wait_active();
+        clear(&p);
+        // The call that was running has returned, and no new one starts.
+        assert_eq!(probe.active.load(SeqCst), 0);
+        let calls = probe.calls.load(SeqCst);
+        let n = p.frame_count();
+        assert!(p.wait_frames(n + 5, Duration::from_secs(30)));
+        assert_eq!(probe.calls.load(SeqCst), calls);
+    }
+}
+
+#[test]
+fn a_frame_callback_can_clear_itself() {
+    let d = dir("unhook-self");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let mut p = Player::open(&path, &d, None).unwrap();
+    p.set_fast_forward(true);
+    let probe = Probe {
+        player: &p as *const Player as usize,
+        ..Probe::default()
+    };
+    p.set_frame_callback(Some((clear_self, probe.user())));
+    p.stop_at(Some(10));
+    p.start();
+    if !p.wait_frames(10, Duration::from_secs(30)) {
+        std::mem::forget(p); // the emulation thread is stuck: do not join it
+        panic!("the callback deadlocked clearing itself");
+    }
+    assert_eq!(probe.calls.load(SeqCst), 1);
 }
 
 #[test]

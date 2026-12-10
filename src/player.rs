@@ -47,6 +47,47 @@ struct Hook<F> {
     user: usize,
 }
 
+/// A host callback. `calling` is held while it runs, so a setter can wait
+/// for a call that may still be using the previous `user` pointer.
+struct Slot<F> {
+    hook: Mutex<Option<Hook<F>>>,
+    calling: Mutex<()>,
+}
+
+impl<F: Copy> Slot<F> {
+    fn new() -> Self {
+        Self {
+            hook: Mutex::new(None),
+            calling: Mutex::new(()),
+        }
+    }
+
+    /// Replace the callback. Once this returns the previous one is neither
+    /// running nor called again, unless this thread is inside that call
+    /// (a callback clearing itself), which then finishes normally.
+    fn set(&self, hook: Option<Hook<F>>) {
+        *lock(&self.hook) = hook;
+        if CALLING.with(Cell::get) != self.id() {
+            drop(lock(&self.calling));
+        }
+    }
+
+    /// Run `f` with the current callback, if there is one.
+    fn call(&self, f: impl FnOnce(Hook<F>)) {
+        let _calling = lock(&self.calling);
+        let Some(hook) = *lock(&self.hook) else {
+            return;
+        };
+        let outer = CALLING.with(|c| c.replace(self.id()));
+        f(hook);
+        CALLING.with(|c| c.set(outer));
+    }
+
+    fn id(&self) -> *const () {
+        (self as *const Self).cast()
+    }
+}
+
 #[derive(Default)]
 struct Run {
     started: bool,
@@ -138,8 +179,8 @@ struct Shared {
     frameskip: AtomicU32,
     busy_ns: AtomicU64,
     fps: f64,
-    frame_hook: Mutex<Option<Hook<FrameCallback>>>,
-    present_hook: Mutex<Option<Hook<PresentCallback>>>,
+    frame_hook: Slot<FrameCallback>,
+    present_hook: Slot<PresentCallback>,
     net: Mutex<Option<Net>>,
     /// Content fingerprint netplay devices compare.
     game: u64,
@@ -156,6 +197,8 @@ thread_local! {
     /// Machine owned by the emulation thread while a frame callback runs, so
     /// callbacks can read memory without re-locking.
     static IN_FRAME: Cell<*const Machine> = const { Cell::new(std::ptr::null()) };
+    /// The [`Slot`] whose callback this thread is running.
+    static CALLING: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -215,8 +258,8 @@ impl Player {
             frameskip: AtomicU32::new(0),
             busy_ns: AtomicU64::new(0),
             fps,
-            frame_hook: Mutex::new(None),
-            present_hook: Mutex::new(None),
+            frame_hook: Slot::new(),
+            present_hook: Slot::new(),
             net: Mutex::new(None),
             game: fingerprint(path),
         });
@@ -367,18 +410,21 @@ impl Player {
         n
     }
 
+    /// Set or clear the frame callback. Waits for a call of the previous one
+    /// running on another thread, so its `user` data can be freed afterwards.
     pub fn set_frame_callback(&self, hook: Option<(FrameCallback, *mut c_void)>) {
-        *lock(&self.shared.frame_hook) = hook.map(|(f, u)| Hook {
+        self.shared.frame_hook.set(hook.map(|(f, u)| Hook {
             f,
             user: u as usize,
-        });
+        }));
     }
 
+    /// Set or clear the present callback; waits like [`Self::set_frame_callback`].
     pub fn set_present_callback(&self, hook: Option<(PresentCallback, *mut c_void)>) {
-        *lock(&self.shared.present_hook) = hook.map(|(f, u)| Hook {
+        self.shared.present_hook.set(hook.map(|(f, u)| Hook {
             f,
             user: u as usize,
-        });
+        }));
     }
 
     fn net_active(&self) -> bool {
@@ -680,8 +726,7 @@ fn emulate(sh: &Shared) {
                 }
             }
             sh.frames.store(n, Relaxed);
-            let hook = *lock(&sh.frame_hook);
-            if let Some(hook) = hook {
+            sh.frame_hook.call(|hook| {
                 IN_FRAME.with(|c| c.set(&*m));
                 // SAFETY: host-registered callback; the pointer it reads is
                 // valid while the guard is held.
@@ -689,7 +734,7 @@ fn emulate(sh: &Shared) {
                     (hook.f)(hook.user as *mut c_void, n)
                 }));
                 IN_FRAME.with(|c| c.set(std::ptr::null()));
-            }
+            });
             (audio, w, h)
         };
         {
@@ -749,13 +794,12 @@ fn present(sh: &Shared) {
             seen = v.seq;
             (v.w as u32, v.h as u32)
         };
-        let hook = *lock(&sh.present_hook);
-        if let Some(hook) = hook {
-            // SAFETY: host-registered callback, called without locks held.
+        sh.present_hook.call(|hook| {
+            // SAFETY: host-registered callback; only its own slot is locked.
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
                 (hook.f)(hook.user as *mut c_void, w, h)
             }));
-        }
+        });
     }
 }
 

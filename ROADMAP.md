@@ -393,6 +393,12 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-10 · Review fixes: player callbacks, netplay saves, toolchain
+
+A repository review found memory-safety and save-data bugs on the threaded player and Flutter plugin path, plus build and documentation drift. RetroPal is not on the player path: it loads `blastcore_libretro` through its own C frontend (`native/yage_*.c`), so the player and plugin fixes do not change RetroPal's build.
+
+- **Callback unregistration (player C API):** `smp_set_frame_callback` and `smp_set_present_callback` returned while a call of the old callback was still running, so callers that free the user data afterwards (`sega_ra_unload_game` and `sega_ra_destroy`, Android `nativeDetach`, iOS `detach`) could use freed memory. A scratch program saw the setter return mid-call in 100 of 100 attempts per callback, and 0 of 100 after the fix. Each callback now runs under its own lock (`Slot` in `src/player.rs`); a setter takes that lock before returning unless its thread is inside that callback, so a callback can still clear itself. `include/sega_player.h` (and its identical plugin copy) documents the guarantee and that the frame callback runs with the machine locked. The header change is comment-only, so the iOS symbol list is unchanged. Regressions: `player::tests::clearing_a_callback_waits_for_the_call_in_progress` (fails on the previous code) and `player::tests::a_frame_callback_can_clear_itself`.
+
 ### 2026-12-06 · RetroPal quality plan (Steps 1–4) and T5 Android/iOS qualification
 
 Completed all four implementation and simulator/emulator qualification slices of the RetroPal graphics, gameplay, and audio quality plan across Blastcore and RetroPal (`blastcore-integration`).

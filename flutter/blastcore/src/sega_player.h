@@ -25,10 +25,17 @@ enum { SMP_FORMAT_RGBA8888 = 0, SMP_FORMAT_BGRA8888 = 1, SMP_FORMAT_RGB565 = 2 }
 enum { SMP_DEVICE_PAD = 0, SMP_DEVICE_PAD3 = 1, SMP_DEVICE_TEAM_PLAYER = 2,
        SMP_DEVICE_WAYPLAY = 3, SMP_DEVICE_MASTER_TAP = 4 };
 
-/* Called on the emulation thread after every frame (run rc_client_do_frame here). */
+/* Called on the emulation thread after every frame (run rc_client_do_frame
+ * here). The machine stays locked during the call: smp_read_memory works, but
+ * smp_close and the functions that use the machine (states, SRAM, reset, port
+ * devices, user count, console ID) would deadlock. */
 typedef void (*smp_frame_cb)(void* user, uint64_t frame);
 /* Called on the presenter thread when a new frame is ready. */
 typedef void (*smp_present_cb)(void* user, uint32_t width, uint32_t height);
+/* Setting or clearing a callback waits until a call of the previous one on
+ * another thread has returned, so its `user` data can be freed afterwards. Do
+ * not call a setter while holding a lock that the callback takes. A callback
+ * may clear or replace itself. */
 
 smp_player* smp_open(const char* content, const char* system_dir, const char* save_dir);
 void smp_close(smp_player* p);
