@@ -391,7 +391,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - **M14l:** Sega CD CHD/`m3u`/BRAM/MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
-   - Bump the Blastcore revision in RetroPal's `scripts/libretro_cores.json`: RetroPal `main` (`f241b0f`) pins Blastcore `main` at `4ca94e6`, from before the 2026-12-10 and 2026-12-11 entries. Then rebuild release Android jniLibs and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
+   - Rebuild RetroPal's Blastcore libraries. RetroPal's `main` pins Blastcore `a824acc` since `37b7756` (2026-12-11), but its committed Android jniLibs are still the `4ca94e6` build. Rebuild release Android jniLibs (`python3 scripts/core_builder.py build --platform android --core blastcore`, which also rewrites RetroPal's notices) and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
@@ -424,6 +424,7 @@ Rust 1.97.0, GPGX built by `scripts/setup-local-media.sh gpgx`.
   Limitations:
   - 36,212 address-error cases still differ from the microcode: the stacked PC (2 or 4 bytes off for most addressing modes), flags and post-increments applied before the fault, the `JSR` and `BSR` frames, and `CLR` and `Scc`, which here skip the read the 68000 makes before writing (as GPGX does). The time can still be 14 cycles off. This matters only to a program that recovers from an address error; the homebrew ROMs that take one only crash.
   - The default build still differs from GPGX on both ROMs' crash screens, by design.
+- **RetroPal pin:** RetroPal's `main` pins Blastcore `a824acc` since `37b7756`, moved with RetroPal's own `libretro_manifest.py --update`. Its Android notices were regenerated for the pin with `native_notices.py`'s functions on a clean `a824acc` checkout and Rust 1.100.1. Only Blastcore's revision and source link changed; the NDK's libc++ notice was carried over. RetroPal's `docs/IMPLEMENTATION_PROGRESS.md` ("Blastcore pin · 11 December 2026") lists what the pin changes there. Limitation: RetroPal's committed Android libraries are still the `4ca94e6` build (the `arm64-v8a` one reports `0.2.0 4ca94e6`). There is no Android NDK or Xcode here to rebuild them or the iOS frameworks.
 
 | Check | Observed result |
 | --- | --- |
@@ -442,6 +443,9 @@ Rust 1.97.0, GPGX built by `scripts/setup-local-media.sh gpgx`.
 | `cargo test --lib --all-features` with the first parity version | Hung: four test threads waited on the `OnceLock` of `base_cycles`, which a trial branch to an odd address had re-entered. Passes with the trial CPUs marked. |
 | `bash scripts/check.sh` (Rust 1.97.0, Linux), address-error change; Clippy with warnings denied on 1.100.1 (all targets and features) and for `x86_64-pc-windows-gnu`; `cargo +1.88 check --all-targets --all-features`; `cargo check --target wasm32-unknown-unknown --lib` | Passed: 223 default + 283 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
 | `scripts/check-mobile.sh`, `scripts/check-flutter.sh` | **not run**: no build, export, option or C ABI change. |
+| `BASE=4ca94e6 bash scripts/check-exact.sh local-media/roms 10000` at `a824acc`, for the RetroPal pin | 125 of 127 identical. `pingouinbleu` (`video@1190 memory@1181`) and `returntogenesis` (`video@5424 memory@5415`) differ: the address-error change. |
+| RetroPal at `37b7756`: `python3 scripts/libretro_manifest.py --validate` and `--check-buildable`, `python3 -m unittest scripts/test_libretro_manifest.py`, `python3 scripts/license_audit.py --core blastcore --tree <a824acc checkout>`, `python3 -m unittest discover -s scripts` | Manifest valid and pinned, 27 manifest tests passed, license audit passed. The script suite ran 150 tests with 8 errors, all in tests that read other cores' Android libraries (Git LFS pointers here); the same 8 fail without the change. |
+| RetroPal's Android and iOS core builds, `native_notices.py android --check`, `flutter test`, device runs | **not run**: no Android NDK or Xcode here. |
 
 ### 2026-12-10 · Review follow-ups
 
