@@ -413,6 +413,9 @@ Open items from the review entry below, one slice at a time.
   - The TMS9918 modes (the SG-1000's, and the Master System's older modes) still decode pixel by pixel; only their colours use the new table.
   - No Game Gear or SG-1000 ROM was at hand. Master System ROMs run as a Game Gear use its Master System mode, so only the unit test covers the Game Gear's own 12-bit colours. They come from the unchanged colour function, which runs again when the kind changes.
 - **Z80 timing table:** `cpu::z80::base_cycles` builds its table the first time a Z80 runs, from 5,120 trial runs of single instructions. Each trial ran on a newly allocated, zeroed 64 KiB bus, so the build zero-filled 320 MiB during the first frame. All trials now share one bus. It drops writes, so clearing the instruction's bytes after its trials leaves it zeroed for the next. The first call took 5.8 ms and now takes about 0.12 ms (release build, Linux x86-64). Regression: `cpu::z80::tests::base_cycles_match_trials_on_fresh_memory` checks every entry `base_cycles` can return against the same four trials, each on fresh memory, as the table was built before; the previous code passes it too.
+- **Evaluated, not changed:**
+  - Mega Drive memory reads take 12.4% of a Mega Drive run's instructions (`MainBus::read16` 10.0%, `read8` 2.4%; callgrind on `tests/core_bench.c` with `cavestory.bin`, 300 frames per phase). A ROM word costs about 86 instructions, through checks for the Pico, the SVP, database boards, the board type, the SRAM window, mapper remaps, the multi-game page and banks. A page table for plain ROM would skip them. But it would have to be rebuilt at the 22 places where `cart.rs` changes a page, bank, remap or SRAM enable, and on the Pico, SVP, Sega CD and database-board paths. The homebrew ROMs here use none of those mappers, so a stale table could not be ruled out here; that needs the commercial sweeps in `docs/DIAGNOSTICS.md`.
+  - Per-frame allocations. `Machine::run` hands each frame's audio to the caller and starts the next frame from an empty buffer. Growing it costs under 0.3% of a Master System run's instructions and 0.04% of a Mega Drive run's. A Mega Drive save state (208,277 bytes) takes 9 µs to write and 20 µs to load; a Master System one takes 3 µs and 11 µs. Against frames of about 1 ms and 0.17 ms, a frontend that saves every frame for rewind, or netplay saving for rollback, spends about 1% of a Mega Drive frame on it, allocation included. Reusing these buffers would change the `run` and `save_state` interfaces for well under 1%.
 
 | Check | Observed result |
 | --- | --- |
@@ -438,6 +441,8 @@ Open items from the review entry below, one slice at a time.
 | First `base_cycles` call (temporary release-mode test, three runs) | Before: 5.84, 5.84 and 5.82 ms. After: 0.11, 0.13 and 0.11 ms. |
 | `bash scripts/check-exact.sh local-media/roms/sms 3000` and `local-media/roms/md 3000` against `38152df` (Z80 timing table) | 65 of 65 and 62 of 62 identical. |
 | `bash scripts/check.sh` (Rust 1.97.0, Linux), Z80 timing table | Passed: 221 default + 279 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. Clippy with warnings denied on 1.100.1 also passes. |
+| CI `baseline` workflow on `1ea1c80` (Z80 timing table) | Passed: `check` on `ubuntu-latest` and `macos-latest`, `msrv` and both `flutter` jobs. |
+| Mega Drive read and allocation profiles (callgrind on `tests/core_bench.c`: `cavestory.bin` and `astroforce.sms`) | Figures in the "Evaluated, not changed" item above; no code change. |
 
 ### 2026-12-10 · Review fixes: player callbacks, saves, plugin teardown, toolchain, damaged input, metadata
 
