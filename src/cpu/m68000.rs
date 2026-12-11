@@ -1278,11 +1278,20 @@ impl M68000 {
         if v == 0 {
             self.sr |= Z;
         }
-        if v < 0 {
-            self.sr |= N;
-            self.trap(bus, 6, 30);
-        } else if v > bound {
-            self.trap(bus, 6, 30);
+        if v < 0 || v > bound {
+            if v < 0 {
+                self.sr |= N;
+            }
+            // A trap takes 38 cycles plus the operand's, or 40. MAME's
+            // microcoded 68000 compares Dn with the bound first and takes the
+            // 2 more only for a negative Dn that passed that comparison, where
+            // bound - Dn does not overflow. GPGX takes them for any negative Dn.
+            let late = if cfg!(feature = "gpgx-parity") {
+                v < 0
+            } else {
+                bound.checked_sub(v).is_some_and(|d| d >= 0)
+            };
+            self.trap(bus, 6, if late { 30 } else { 28 });
         }
         Ok(())
     }

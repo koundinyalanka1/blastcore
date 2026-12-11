@@ -101,7 +101,7 @@ Maintain one evidence row per model/region/frontend/platform and media revision:
 
 | Claim | Current status | Evidence required for release |
 | --- | --- | --- |
-| Headless Genesis bus and 68000 | Implemented; 99.5% SingleStepTests | Exact signatures, pointer/IRQ regressions and clock-chunk equivalence on Linux. |
+| Headless Genesis bus and 68000 | Implemented; every ordinary SingleStepTests case | Exact signatures, pointer/IRQ regressions and clock-chunk equivalence on Linux. |
 | Libretro ABI | Implemented; playable | All mandatory symbols loaded and called from C, lifecycle/reentry and memory-lifetime regressions. |
 | Genesis video/audio/input | Implemented; GPGX homebrew sweep (M8) | M3–M6 chip diagnostics and a permitted interactive fixture. |
 | Playable libretro Genesis | RetroArch headless pass; second frontend not run | RetroArch plus a second frontend, synchronized video/audio/input, battery save and 120-frame state replay. |
@@ -264,7 +264,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 
 | State | Milestones | Status (2026-12-03) |
 | --- | --- | --- |
-| Complete | M0–M2 | 68000 core: 260,664/261,894 SingleStepTests cases (`SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored`). Remaining gaps: STOP, address-error frames, trace exceptions. |
+| Complete | M0–M2 | 68000 core: all 261,894 ordinary SingleStepTests cases in state and cycles, and 19,394 of the 55,606 address-error cases (`SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored`). Remaining gaps: address-error frames, trace exceptions. |
 | Complete | M3–M6 | Genesis VDP, Z80, PSG, YM2612, controllers, cartridge mappers/SRAM. |
 | Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). Video, audio and RAM are compared over 10,000 frames of scripted play (M8r), and the audio output matches GPGX's levels, filter, PSG and sound-chip timing (M8s–M8t). |
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
@@ -395,13 +395,36 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
-   - Deliberate hardware differences from GPGX `51348f6` (10 documented entries, including Lethal Enforcers II level-2 EXT IRQ ACK preserving pending H-INT, the Master System line interrupt that a status read on the line boundary cancels, and the 68000 address-error status word and time) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6). A `gpgx-parity` build reproduces most of them, with other GPGX artifacts, for sweeps ([Parity builds](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)).
+   - Deliberate hardware differences from GPGX `51348f6` (11 documented entries, including Lethal Enforcers II level-2 EXT IRQ ACK preserving pending H-INT, the Master System line interrupt that a status read on the line boundary cancels, the 68000 address-error status word and time, and the `CHK` trap time) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6). A `gpgx-parity` build reproduces most of them, with other GPGX artifacts, for sweeps ([Parity builds](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)).
    - Rebuild the Android library and APK after any C ABI change (see `AGENTS.md`).
 
 **Historical verification:** the earlier M2d handoff passed 29 tests on Ubuntu.
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-11 · 68000 `CHK` trap time and the `STOP` vectors
+
+Outside the address-error cases, two instructions still failed SingleStepTests/m68000
+`64b2531`: `STOP` in 1,230 cases, and `CHK` in time only, in 924. Host: Linux
+x86-64 with 4 CPUs, Rust 1.97.0.
+
+- **`CHK` trap time:** every trap took 40 cycles plus the operand's. In the vectors (MAME's microcoded 68000) a trap takes 38 plus the operand's when Dn is above the bound, and 40 for a negative Dn within it, except where the bound less Dn overflows 16 bits, which takes 38 too. That rule fits all 1,523 `CHK` cases. The microcode apparently compares Dn with the bound first and tests its sign only when that comparison passes. GPGX takes 38 plus 2 for any negative Dn (`core/m68k/m68kops.h:5594-5599`, `m68kcpu.h:598`). Blastcore now takes the microcode's time; a `gpgx-parity` build takes GPGX's ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6)). Regressions:
+  - `cpu::m68000::tests::a_chk_trap_takes_38_or_40_cycles_by_how_it_compared`: no trap, a trap above the bound, a negative Dn above a negative bound, a negative Dn within the bound, and one where the subtraction overflows, in both builds.
+  - `rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault` asserted 40 cycles for a trap above the bound; it now asserts 38.
+- **`STOP` vectors:** every failing `STOP` case is one where the CPU stops; those that raise a privilege violation passed. In each, the vector's PC and prefetch words are the initial ones: `STOP` loads SR from the immediate already in the prefetch queue and refills nothing. The harness subtracts 4 from a vector's PC because after other instructions the queue holds the next two words, so for a stopped CPU it expected the PC of the `STOP` itself. Blastcore's PC is the next instruction, which is what it stacks when an interrupt ends the stop. The harness now compares a stopped CPU's PC unadjusted; `STOP` itself is unchanged.
+- All 261,894 ordinary cases now match in state and in cycles (260,664 and 259,740 before). The address-error cases are unchanged: 19,394 of 55,606.
+
+Limitation: nothing here traps on `CHK` outside the vectors and unit tests, so the change is checked against those alone.
+
+| Check | Observed result |
+| --- | --- |
+| `SST_M68000=local-media/m68000-tests/v1 cargo test --release --lib m68000_vectors -- --ignored --nocapture` | 261,894 of 261,894 ordinary cases in state and in cycles; `STOP` 2,500 of 2,500, `CHK` 1,523 of 1,523 in time. Address-error cases 19,394 of 55,606, as before. |
+| The `CHK` vectors grouped by a scratch parser (`python3 -I`) | No trap: 10 cycles plus the operand's. A trap above the bound: 38 plus the operand's in every addressing mode. A negative Dn within the bound: 38 or 40. With a register operand, the overflow rule gives each of the 376 cases its time. |
+| `a_chk_trap_takes_38_or_40_cycles_by_how_it_compared`, default and `--features gpgx-parity` | Passes in both builds. Fails with every trap at 40, without the overflow clause, and with GPGX's rule in the default build. |
+| `bash scripts/check.sh` (Rust 1.97.0, Linux); `cargo +1.100.1 clippy --all-targets --all-features -- -D warnings`; `cargo +1.88 check --all-targets --all-features` | Passed: 224 default + 284 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
+| `BASE=fa5e005 bash scripts/check-exact.sh local-media/roms 10000` | 127 of 127 identical over 10,000 frames. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh` | **not run**: no build, export, option or C ABI change. |
 
 ### 2026-12-11 · Homebrew sweep against GPGX
 

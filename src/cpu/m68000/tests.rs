@@ -132,12 +132,16 @@ fn run_file(path: &PathBuf, bus: &mut TestBus) -> (usize, usize, usize, usize, u
         if u32::from(cpu.sr()) != f[17] {
             errs.push(format!("sr={:04x} want {:04x}", cpu.sr(), f[17]));
         }
-        if cpu.pc != f[18].wrapping_sub(4) {
-            errs.push(format!(
-                "pc={:08x} want {:08x}",
-                cpu.pc,
-                f[18].wrapping_sub(4)
-            ));
+        // The vector's PC is two words past the next instruction, which the
+        // prefetch queue holds. STOP stops without refilling it, so its PC is
+        // the next instruction itself.
+        let want_pc = if cpu.stopped {
+            f[18]
+        } else {
+            f[18].wrapping_sub(4)
+        };
+        if cpu.pc != want_pc {
+            errs.push(format!("pc={:08x} want {want_pc:08x}", cpu.pc));
         }
         for &(a, v) in &fin.ram {
             let got = bus.read16(a);
@@ -371,6 +375,35 @@ fn trace_clears_stop_takes_34_cycles_and_is_suppressed_by_aborted_traps() {
 }
 
 #[test]
+fn a_chk_trap_takes_38_or_40_cycles_by_how_it_compared() {
+    let mut bus = WriteLogBus::new();
+    bus.put32(6 * 4, 0x3200); // CHK
+    bus.put16(0x1010, 0x4181); // CHK.W D1, D0
+    let parity = cfg!(feature = "gpgx-parity");
+    // (D0, bound in D1, cycles), as MAME's microcoded 68000 takes them; a
+    // parity build takes GPGX's 40 for every negative D0.
+    let cases: [(u16, u16, u32); 5] = [
+        (5, 10, 10),                                    // within the bound
+        (11, 10, 38),                                   // above it
+        (0xfffb, 0xfff6, if parity { 40 } else { 38 }), // -5: negative and above -10
+        (0xfffb, 10, 40),                               // -5: negative within the bound
+        // -30000: negative within 30000, but the bound less D0 overflows 16 bits.
+        (0x8ad0, 0x7530, if parity { 40 } else { 38 }),
+    ];
+    for (dn, bound, cycles) in cases {
+        let mut cpu = M68000::new();
+        cpu.set_state(0x2700, 0x4000, 0x5000);
+        cpu.pc = 0x1010;
+        cpu.d[0] = u32::from(dn);
+        cpu.d[1] = u32::from(bound);
+        assert_eq!(cpu.step(&mut bus), cycles, "D0 {dn:04x}, bound {bound:04x}");
+        let trapped = cycles != 10;
+        assert_eq!(cpu.pc, if trapped { 0x3200 } else { 0x1012 });
+        assert_eq!(cpu.sr() & 8 != 0, trapped && dn & 0x8000 != 0, "N");
+    }
+}
+
+#[test]
 fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     let mut bus = WriteLogBus::new();
     bus.put32(4 * 4, 0x3100); // Illegal
@@ -387,7 +420,7 @@ fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
         assert_eq!(cpu.pc, 0x3100, "opcode {op:04x} must trap Illegal");
     }
 
-    // CHK.W D1, D0: 10 cycles no trap, 40 cycles trap.
+    // CHK.W D1, D0: 10 cycles no trap, 38 for a trap above the bound.
     bus.put16(0x1010, 0x4181);
     cpu.set_state(0x2700, 0x4000, 0x5000);
     cpu.pc = 0x1010;
@@ -396,7 +429,7 @@ fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     assert_eq!(cpu.step(&mut bus), 10);
     cpu.pc = 0x1010;
     cpu.d[0] = 11;
-    assert_eq!(cpu.step(&mut bus), 40);
+    assert_eq!(cpu.step(&mut bus), 38);
     assert_eq!(cpu.pc, 0x3200);
 
     // MOVEM.L (A0)+, D0/A0 (0x4cd8, mask 0x0101) loads D0, then A0 ends with
