@@ -71,6 +71,10 @@ pub struct Vdp {
     spr_col: u16,
     /// Palette indices of the most recently rendered line (for HBlank `remap_line`).
     last_idx: [u8; 256],
+    /// `remap_line`'s colour for each palette index, and the CRAM, register
+    /// 7, mode and kind it was built from: rebuilt when one of them changes.
+    remap_key: Option<([u16; 32], u8, bool, Kind)>,
+    remap_lut: [u32; 256],
     /// Active height latched at the start of the frame, as GPGX does.
     height: u16,
     pub frame: Vec<u32>,
@@ -130,6 +134,8 @@ impl Vdp {
             spr_ovr: false,
             spr_col: 0,
             last_idx: [0x40; 256],
+            remap_key: None,
+            remap_lut: [0; 256],
             height: 192,
             frame: vec![0; MAX_W * 240],
             #[cfg(feature = "gpgx-parity")]
@@ -444,8 +450,21 @@ impl Vdp {
         if self.skip_render {
             return;
         }
-        // Index 0x40 is the backdrop; Mode 4 indexes the 32 CRAM entries,
-        // the TMS9918 modes the 16 fixed colours (colour 0 shows the backdrop).
+        let key = (self.cram, self.regs[7], self.mode4(), self.kind);
+        if self.remap_key != Some(key) {
+            self.remap_lut = self.colours();
+            self.remap_key = Some(key);
+        }
+        let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
+        for (o, &px) in line.iter_mut().zip(&self.last_idx) {
+            *o = self.remap_lut[px as usize];
+        }
+    }
+
+    /// The RGB colour of each palette index. Index 0x40 is the backdrop;
+    /// Mode 4 indexes the 32 CRAM entries, the TMS9918 modes the 16 fixed
+    /// colours (colour 0 shows the backdrop).
+    fn colours(&self) -> [u32; 256] {
         let (pal, mask, transparent0) = if self.mode4() {
             let pal: [u32; 32] = std::array::from_fn(|i| self.color(i));
             let mut lut = [pal[16 + (self.regs[7] as usize & 15)]; 33];
@@ -459,14 +478,13 @@ impl Vdp {
             (lut, 15, true)
         };
         let backdrop = pal[32];
-        let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
-        for (o, &px) in line.iter_mut().zip(self.last_idx.iter()) {
-            *o = if px == 0x40 || (transparent0 && px & 15 == 0) {
+        std::array::from_fn(|px| {
+            if px == 0x40 || (transparent0 && px & 15 == 0) {
                 backdrop
             } else {
-                pal[px as usize & mask]
-            };
-        }
+                pal[px & mask]
+            }
+        })
     }
 
     fn mode4_line(&mut self, y: usize) {
@@ -503,8 +521,11 @@ impl Vdp {
         } else {
             (!0, 0x1ff, 0x1ff)
         };
-        let mut idx = [0u8; 256];
-        let mut prio = [false; 256];
+        // Fine scrolling pushes the last column up to 8 pixels past the
+        // right edge, into the spare bytes. `prio`: 1 where a high-priority
+        // tile pixel with a colour other than 0 hides the sprites.
+        let mut idx = [0u8; 256 + 8];
+        let mut prio = [0u8; 256 + 8];
         let mut col_idx = (0x100 - hscroll) >> 3;
         // Fine HScroll shifts tiles right; the leftmost `shift` pixels are palette 0,
         // low priority, and tile fetching advances by one column (GPGX `render_bg_m4`).
@@ -530,27 +551,26 @@ impl Vdp {
             };
             let tile = entry & 0x1ff;
             let (t01, t23) = (tile & tile01, tile & tile23);
-            let pal_bit = ((entry >> 7) & 0x10) as u8;
-            let hi_prio = entry & 0x1000 != 0;
+            // Bit 4 of each pixel's palette index: the tile's palette.
+            let palette = ((entry >> 7) & 0x10) as u64 * BYTE_ONES;
             let x0 = shift + column * 8;
             // Bitplanes 0-1 come from `t01`, 2-3 from `t23`.
             let (a01, a23) = (t01 * 32 + py * 4, t23 * 32 + py * 4);
-            let planes = [
+            let mut pixels = row_pixels([
                 self.vram[a01],
                 self.vram[a01 + 1],
                 self.vram[a23 + 2],
                 self.vram[a23 + 3],
-            ];
-            for px in 0..8usize {
-                let x = x0 + px;
-                if x >= 256 {
-                    break;
-                }
-                let bit = if entry & 0x200 != 0 { px } else { 7 - px };
-                let c = planes_pixel(planes, bit);
-                idx[x] = c | pal_bit;
-                prio[x] = hi_prio && c != 0;
+            ]);
+            if entry & 0x200 != 0 {
+                pixels = pixels.swap_bytes();
             }
+            // 1 in the byte of each pixel whose colour is not 0; the shifts
+            // stay within each byte's low bit, since colours are below 16.
+            let opaque = (pixels | pixels >> 1 | pixels >> 2 | pixels >> 3) & BYTE_ONES;
+            let hides = if entry & 0x1000 != 0 { opaque } else { 0 };
+            idx[x0..x0 + 8].copy_from_slice(&(pixels | palette).to_le_bytes());
+            prio[x0..x0 + 8].copy_from_slice(&hides.to_le_bytes());
         }
         let zoom = 1 + (r[1] & 1) as usize;
         let mut drawn = [false; 256];
@@ -587,13 +607,18 @@ impl Vdp {
             };
             let row = row as usize;
             let a = (n + (row >> 3)) * 32 + (row & 7) * 4;
-            let planes: [u8; 4] = std::array::from_fn(|p| self.vram[(a + p) & 0x3fff]);
+            let pixels = row_pixels(std::array::from_fn(|p| self.vram[(a + p) & 0x3fff]));
+            // Colour 0 neither shows nor collides.
+            if pixels == 0 {
+                continue;
+            }
+            let pixels = pixels.to_le_bytes();
             for px in 0..8 * zoom {
                 let sx = x + px as i32;
                 if !(0..256).contains(&sx) {
                     continue;
                 }
-                let c = planes_pixel(planes, 7 - px / zoom);
+                let c = pixels[px / zoom];
                 let sx = sx as usize;
                 if c == 0 {
                     continue;
@@ -607,7 +632,7 @@ impl Vdp {
                     continue;
                 }
                 drawn[sx] = true;
-                if !prio[sx] {
+                if prio[sx] == 0 {
                     idx[sx] = 16 | c;
                 }
             }
@@ -619,7 +644,7 @@ impl Vdp {
         if (y as u16) + 1 < self.height {
             self.parse_sprites(y as i32);
         }
-        self.last_idx = idx;
+        self.last_idx.copy_from_slice(&idx[..256]);
     }
 
     /// GPGX `parse_satb_m4` / `parse_satb_tms`: find up to 8 (Mode 4) or 4 (TMS)
@@ -962,13 +987,34 @@ impl Vdp {
     }
 }
 
-/// Colour of the pixel at bit `bit` of a Mode 4 row's four bitplanes.
+/// 1 in each byte of a `u64`.
+const BYTE_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// A bitplane byte spread to one bit per byte: byte `k`, in little-endian
+/// order, holds bit `7 - k`, the plane's bit for pixel `k` of a tile row.
+const SPREAD: [u64; 256] = {
+    let mut t = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut k = 0;
+        while k < 8 {
+            t[b] |= ((b as u64 >> (7 - k)) & 1) << (8 * k);
+            k += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// The colours of a Mode 4 tile row's eight pixels from its four bitplanes,
+/// one per byte, leftmost pixel in the low byte (`to_le_bytes` gives them
+/// left to right).
 #[inline(always)]
-fn planes_pixel(planes: [u8; 4], bit: usize) -> u8 {
-    (planes[0] >> bit & 1)
-        | (planes[1] >> bit & 1) << 1
-        | (planes[2] >> bit & 1) << 2
-        | (planes[3] >> bit & 1) << 3
+fn row_pixels(planes: [u8; 4]) -> u64 {
+    SPREAD[planes[0] as usize]
+        | SPREAD[planes[1] as usize] << 1
+        | SPREAD[planes[2] as usize] << 2
+        | SPREAD[planes[3] as usize] << 3
 }
 
 #[cfg(test)]
@@ -1068,6 +1114,131 @@ mod sprite_limit_tests {
                 untouched.iter().all(|&p| p == 0x808080),
                 "mode 4 {mode4}: nothing drawn"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    /// Line 0 in Mode 4 decoded one pixel at a time, as `mode4_line` did
+    /// before it decoded eight at a time: the background (name table at
+    /// $3800, no masks) and eight side-by-side sprites of eight pixels whose
+    /// first row is on this line. Returns the palette indices and the number of
+    /// sprite pixels that high-priority tiles hide.
+    fn reference_line(v: &Vdp) -> ([u8; 256], usize) {
+        let hscroll = v.regs[8] as usize;
+        let shift = hscroll & 7;
+        let row = v.vscroll as usize % 224;
+        let pixel =
+            |a: usize, bit: usize| (0..4).fold(0u8, |c, p| c | (v.vram[a + p] >> bit & 1) << p);
+        let mut idx = [0u8; 256];
+        let mut prio = [false; 256];
+        let mut col = (0x100 - hscroll) >> 3;
+        if shift != 0 {
+            col += 1;
+        }
+        for column in 0..32 {
+            let e = 0x3800 + (row >> 3) * 64 + (col & 0x1f) * 2;
+            col += 1;
+            let entry = v.vram[e] as usize | (v.vram[e + 1] as usize) << 8;
+            let py = if entry & 0x400 != 0 {
+                7 - (row & 7)
+            } else {
+                row & 7
+            };
+            for px in 0..8 {
+                let x = shift + column * 8 + px;
+                if x >= 256 {
+                    break;
+                }
+                let bit = if entry & 0x200 != 0 { px } else { 7 - px };
+                let c = pixel((entry & 0x1ff) * 32 + py * 4, bit);
+                idx[x] = c | ((entry >> 7) & 0x10) as u8;
+                prio[x] = entry & 0x1000 != 0 && c != 0;
+            }
+        }
+        let mut hidden = 0;
+        for i in 0..8 {
+            let x = v.vram[0x3f80 + i * 2] as usize;
+            let n = v.vram[0x3f81 + i * 2] as usize;
+            for px in 0..8 {
+                let c = pixel(n * 32, 7 - px);
+                if c != 0 {
+                    if prio[x + px] {
+                        hidden += 1;
+                    } else {
+                        idx[x + px] = 16 | c;
+                    }
+                }
+            }
+        }
+        (idx, hidden)
+    }
+
+    #[test]
+    fn mode4_rows_match_a_pixel_by_pixel_decode() {
+        let mut v = Vdp::new(Kind::Sms, false);
+        v.regs[0] = 0x04;
+        v.regs[1] = 0x40;
+        v.regs[5] = 0x7f;
+        v.regs[6] = 0x00;
+        // Random tiles, flips, palettes and priorities (xorshift32).
+        let mut seed = 0x1234_5678u32;
+        for b in v.vram.iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+        for i in 0..8 {
+            v.vram[0x3f00 + i] = 0xff;
+            v.vram[0x3f80 + i * 2] = (i * 32 + i * 3) as u8;
+            v.vram[0x3f81 + i * 2] = (i * 17 + 5) as u8;
+        }
+        v.vram[0x3f08] = 0xd0;
+        let mut hidden = 0;
+        for (hscroll, vscroll) in [(0, 0), (3, 5), (8, 77), (13, 130), (255, 223), (100, 15)] {
+            v.regs[8] = hscroll;
+            v.vscroll = vscroll;
+            v.parse_sprites(-1);
+            v.render_line(0);
+            let (idx, h) = reference_line(&v);
+            assert_eq!(v.last_idx, idx, "scroll {hscroll}, {vscroll}");
+            hidden += h;
+        }
+        assert!(hidden > 0, "some sprite pixels are behind tiles");
+    }
+
+    /// `remap_line` keeps its colour table while CRAM, register 7, the mode
+    /// and the kind stay the same; after a change to any of them a line
+    /// remaps as on a VDP that built no table yet.
+    #[test]
+    fn the_remap_table_follows_its_inputs() {
+        let mut v = Vdp::new(Kind::Sms, false);
+        // Mode 4 with the left column blank (backdrop); tile 0 row 0 is
+        // colour 1, so the rest of the line shows CRAM entry 1.
+        v.regs[0] = 0x24;
+        v.regs[1] = 0x40;
+        v.vram[0] = 0xff;
+        v.render_line(0);
+        let changes: [fn(&mut Vdp); 5] = [
+            |v| v.cram[1] = 0x0c,
+            |v| v.cram[16] = 0x30,
+            |v| v.regs[7] = 0x02,
+            |v| v.kind = Kind::Gg,
+            |v| v.regs[0] = 0x20,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let before = v.frame[..256].to_vec();
+            change(&mut v);
+            v.remap_line(0);
+            let mut fresh = v.clone();
+            fresh.remap_key = None;
+            fresh.remap_line(0);
+            assert_eq!(v.frame[..256], fresh.frame[..256], "change {i}");
+            assert_ne!(v.frame[..256], before[..], "change {i} shows");
         }
     }
 }

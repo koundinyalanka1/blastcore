@@ -522,6 +522,9 @@ impl Z80 {
         t
     }
 
+    // Always inlined: left to LLVM, a change to the Master System VDP moved
+    // this out of `step` and made frames without video about 7% slower.
+    #[inline(always)]
     fn step_inner<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
         // `EI` holds back only the maskable interrupt (Zilog UM0080; GPGX
         // and MAME take an NMI right after it).
