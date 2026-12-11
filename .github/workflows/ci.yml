@@ -41,6 +41,7 @@ jobs:
             archive: macos/flutter_macos_arm64_3.50.1-stable.zip
             sha256: 872883d49965e0cc1d8e477d2d87f2f45930d13f94b34889e53783586f04c715
             flags: --ios
+    name: flutter (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:
       CI: "true"

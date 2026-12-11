@@ -18,7 +18,7 @@ build() { # triple sdk clang-target
             -c "$f" -o "$objs/$(basename "$(dirname "$f")")_$(basename "${f%.c}").o"
     done
     mkdir -p "$out/lib/$1"
-    libtool -static -o "$out/lib/$1/libblastcore.a" "$CARGO_TARGET_DIR/$1/release/libblastcore.a" "$objs"/*.o
+    libtool -static -no_warning_for_no_symbols -o "$out/lib/$1/libblastcore.a" "$CARGO_TARGET_DIR/$1/release/libblastcore.a" "$objs"/*.o
 }
 build aarch64-apple-ios iphoneos arm64-apple-ios13.0
 build aarch64-apple-ios-sim iphonesimulator arm64-apple-ios13.0-simulator
