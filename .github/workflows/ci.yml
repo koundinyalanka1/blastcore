@@ -28,8 +28,10 @@ jobs:
         run: bash scripts/check.sh
   flutter:
     # The Flutter plugin (scripts/check-flutter.sh): Dart analysis and tests
-    # over FFI, the Android audio glue under AddressSanitizer and, on macOS,
-    # the iOS xcframework and a type check of the plugin's Swift.
+    # over FFI and the Android audio glue under AddressSanitizer; on Linux,
+    # the Android libraries and JNI exports with the NDK the plugin's Gradle
+    # build pins; on macOS, the iOS xcframework and a type check of the
+    # plugin's Swift.
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +39,7 @@ jobs:
           - os: ubuntu-latest
             archive: linux/flutter_linux_3.50.1-stable.tar.xz
             sha256: 4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678
+            flags: --android
           - os: macos-latest
             archive: macos/flutter_macos_arm64_3.50.1-stable.zip
             sha256: 872883d49965e0cc1d8e477d2d87f2f45930d13f94b34889e53783586f04c715
@@ -55,6 +58,16 @@ jobs:
       - name: Rust iOS targets
         if: runner.os == 'macOS'
         run: rustup target add --toolchain stable aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Rust Android targets
+        if: runner.os == 'Linux'
+        run: rustup target add --toolchain stable aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Android NDK 27.2.12479018 (ndkVersion in flutter/blastcore/android/build.gradle.kts)
+        if: runner.os == 'Linux'
+        run: |
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          [ -d "$ndk" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
       - name: Flutter 3.50.1
         run: |
           archive="$RUNNER_TEMP/${{ matrix.archive }}"
@@ -69,6 +82,45 @@ jobs:
           "$RUNNER_TEMP/flutter/bin/flutter" --disable-analytics
       - name: Flutter plugin check
         run: FLUTTER="$RUNNER_TEMP/flutter/bin/flutter" bash scripts/check-flutter.sh ${{ matrix.flags }}
+  mobile:
+    # RetroPal's libretro artifacts (scripts/check-mobile.sh): the Android
+    # core for every ABI, built with the NDK RetroPal's Gradle build pins, and
+    # the iOS core for device and simulator, each checked as RetroPal's
+    # verifiers do, plus a host build through Makefile.libretro.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            targets: android host
+            rust: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          - os: macos-latest
+            targets: ios host
+            rust: aarch64-apple-ios aarch64-apple-ios-sim
+    name: mobile (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable ${{ matrix.rust }}
+      - name: timeout(1) on macOS
+        if: runner.os == 'macOS'
+        run: command -v timeout || command -v gtimeout || brew install coreutils
+      - name: Android NDK 30.0.16248370 (RetroPal's ndkVersion)
+        if: runner.os == 'Linux'
+        run: |
+          ndk="$ANDROID_HOME/ndk/30.0.16248370"
+          [ -d "$ndk" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;30.0.16248370" >/dev/null
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: RetroPal artifacts
+        shell: bash
+        run: |
+          bash scripts/check-mobile.sh ${{ matrix.targets }} | tee "$RUNNER_TEMP/mobile.log"
+          # Locally a missing toolchain is skipped; here it fails the job.
+          if grep '^SKIP' "$RUNNER_TEMP/mobile.log"; then exit 1; fi
   msrv:
     # Keep in step with rust-version in Cargo.toml.
     runs-on: ubuntu-latest

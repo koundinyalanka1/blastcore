@@ -69,6 +69,12 @@ Then follow [DIAGNOSTICS.md](DIAGNOSTICS.md).
 builds the libretro core the way RetroPal's core builder does and checks each
 binary as RetroPal's verifier does; see [RETROPAL.md](RETROPAL.md).
 
+CI (`.github/workflows/ci.yml`) runs these on every push: `check-mobile.sh
+android host` on Linux with the NDK RetroPal's Gradle build pins
+(30.0.16248370), `check-mobile.sh ios host` on macOS, and `check-flutter.sh`
+with `--android` on Linux (NDK 27.2.12479018, the plugin's `ndkVersion`) and
+`--ios` on macOS. There a skipped platform fails the job.
+
 ## Media, credentials and licensing
 
 - Never commit ROMs, BIOS images, discs, saves or personal media. `local-media/`
