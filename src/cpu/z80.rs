@@ -40,6 +40,9 @@ pub fn base_cycles(code: [u8; 4]) -> u32 {
     // Groups: plain, CB, ED, DD/FD, DD/FD CB (opcode after the offset).
     static TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
     let t = TABLE.get_or_init(|| {
+        // One bus for every trial run: it drops writes, so clearing the
+        // instruction's bytes afterwards leaves it all zeros again.
+        let mut bus = Flat(vec![0; 0x10000].into_boxed_slice());
         (0..5 * 256)
             .map(|i| {
                 let op = (i & 0xff) as u8;
@@ -50,16 +53,16 @@ pub fn base_cycles(code: [u8; 4]) -> u32 {
                     3 => &[0xdd, op],
                     _ => &[0xdd, 0xcb, 0, op],
                 };
+                bus.0[..bytes.len()].copy_from_slice(bytes);
                 let mut min = u32::MAX;
                 for (bc, f) in [(1, 0), (1, 0xff), (0x100, 0), (0x100, 0xff)] {
-                    let mut mem = vec![0; 0x10000].into_boxed_slice();
-                    mem[..bytes.len()].copy_from_slice(bytes);
                     let mut z = Z80::new();
                     z.set_bc(bc);
                     z.f = f;
                     // `step_inner`: without the time GPGX adds after the accesses.
-                    min = min.min(z.step_inner(&mut Flat(mem)));
+                    min = min.min(z.step_inner(&mut bus));
                 }
+                bus.0[..bytes.len()].fill(0);
                 min as u8
             })
             .collect()

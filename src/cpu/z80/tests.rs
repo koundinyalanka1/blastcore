@@ -237,3 +237,47 @@ fn base_cycles_exclude_taken_extras() {
         assert_eq!(super::base_cycles(code), t, "{code:02x?}");
     }
 }
+
+/// `base_cycles` builds its table with trial runs on one bus that drops
+/// writes. Every entry it can return equals the shortest of the same four
+/// trials, each on fresh memory holding only the instruction's bytes.
+#[test]
+fn base_cycles_match_trials_on_fresh_memory() {
+    struct Fresh(Vec<u8>);
+    impl Z80Bus for Fresh {
+        fn read(&mut self, a: u16) -> u8 {
+            self.0[a as usize]
+        }
+        fn write(&mut self, _: u16, _: u8) {}
+        fn input(&mut self, _: u16) -> u8 {
+            0
+        }
+        fn output(&mut self, _: u16, _: u8) {}
+    }
+    let trials = |bytes: &[u8]| {
+        [(1, 0), (1, 0xff), (0x100, 0), (0x100, 0xff)]
+            .into_iter()
+            .map(|(bc, f)| {
+                let mut mem = vec![0; 0x10000];
+                mem[..bytes.len()].copy_from_slice(bytes);
+                let mut z = Z80::new();
+                z.set_bc(bc);
+                z.f = f;
+                z.step_inner(&mut Fresh(mem))
+            })
+            .min()
+            .unwrap()
+    };
+    for op in 0..=255u8 {
+        let mut codes = vec![vec![0xcb, op], vec![0xed, op], vec![0xdd, 0xcb, 0, op]];
+        // Prefixes start the other groups.
+        if !matches!(op, 0xcb | 0xed | 0xdd | 0xfd) {
+            codes.extend([vec![op], vec![0xdd, op]]);
+        }
+        for bytes in codes {
+            let mut code = [0; 4];
+            code[..bytes.len()].copy_from_slice(&bytes);
+            assert_eq!(base_cycles(code), trials(&bytes), "{code:02x?}");
+        }
+    }
+}
