@@ -335,7 +335,8 @@ RetroPal qualification titles (from [docs/HANDOFF.md](docs/HANDOFF.md)) in `tset
 
 Homebrew over 10,000 frames with scripted controls (`bash
 scripts/check-homebrew.sh`; the M8r baseline is tag `homebrew`, the current
-state tag `hb_s5`):
+state tag `hb_s5` on the macOS host; the `hb_rf` rows come from a Linux cloud
+container, whose TSV was not kept):
 
 | System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM | Gain (ours − GPGX) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -349,8 +350,13 @@ state tag `hb_s5`):
 | Master System, M8u | 65 | 10 | 14 | 46 | 30 | +0.1 dB |
 | Mega Drive, audit Phases 1–5 (`hb_p5`) | 62 | 35 | 54 | 40 | 51 | +0.2 dB |
 | Master System, audit Phases 1–5 (`hb_p5`) | 65 | 43 | 46 | 50 | 45 | +0.2 dB |
-| Mega Drive, triage Slices 1–5 + M14h (`hb_s5`) | 62 | **46** | **54** | **52** | **51** | +0.2 dB |
-| Master System, triage Slices 1–5 + M14h (`hb_s5`) | 65 | **43** | **46** | **51** | **45** | +0.1 dB |
+| Mega Drive, triage Slices 1–5 + M14h (`hb_s5`) | 62 | 46 | 54 | 52 | 51 | +0.2 dB |
+| Master System, triage Slices 1–5 + M14h (`hb_s5`) | 65 | 43 | 46 | 51 | 45 | +0.1 dB |
+| Mega Drive, review follow-ups (`hb_rf`, 2026-12-11) | 62 | **47** | **55** | **53** | **52** | +0.2 dB |
+| Master System, review follow-ups (`hb_rf`, 2026-12-11) | 65 | **43** | **46** | **51** | **45** | +0.1 dB |
+
+With a `gpgx-parity` build ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)),
+118 of the 127 match GPGX on every frame (`hb_par`, 2026-12-11).
 
 ### Next steps for later sessions (ordered)
 
@@ -377,7 +383,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: the Mega Drive is still about 2.2× GPGX per frame and the Master System family about 5× (see the 2026-12-05 log entries). Both figures predate the change that stopped the Master System family's Z80 reading every instruction's opcode bytes again to time port accesses: `Sms::access` now works the time out only when a port is accessed. They also predate the Mode 4 renderer that decodes tile rows eight pixels at a time (2026-12-10 review follow-ups), after which Master System frames with video take 28-33% less time; the ratio to GPGX has not been measured again.
+   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with homebrew ROMs (2026-12-11), a Mega Drive frame takes 3.3 to 3.5 times GPGX's and a Master System frame 2.4 to 2.6 times. The 2026-12-05 figures, about 2.2 and 5 times, came from Apple silicon and commercial games, before the Master System's `Sms::access` change and Mode 4 renderer (2026-12-10 review follow-ups), so compare ratios only on one host.
    - **M14l:** Sega CD CHD/`m3u`/BRAM/MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -385,13 +391,40 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
-   - Deliberate hardware differences from GPGX `51348f6` (8 documented entries, including Lethal Enforcers II level-2 EXT IRQ ACK preserving pending H-INT) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6).
+   - Deliberate hardware differences from GPGX `51348f6` (9 documented entries, including Lethal Enforcers II level-2 EXT IRQ ACK preserving pending H-INT and the Master System line interrupt that a status read on the line boundary cancels) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6). A `gpgx-parity` build reproduces most of them, with other GPGX artifacts, for sweeps ([Parity builds](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)).
    - Rebuild the Android library and APK after any C ABI change (see `AGENTS.md`).
 
 **Historical verification:** the earlier M2d handoff passed 29 tests on Ubuntu.
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-11 · Homebrew sweep against GPGX
+
+The review follow-ups below change no output on the homebrew set. This entry
+compares the branch with GPGX `51348f6` on that set, sorts out what still
+differs, and measures the speed ratio again. Host: Linux x86-64 with 4 CPUs,
+Rust 1.97.0, GPGX built by `scripts/setup-local-media.sh gpgx`.
+
+- **Sweep (`hb_rf`):** the 127 retrobrews ROMs at `73c8a65`, 10,000 frames each: 90 identical in video, audio and RAM (47 of 62 Mega Drive, 43 of 65 Master System), 101 identical in video, 104 in audio and 97 in RAM, no failures, gain +0.1 dB. That is one more Mega Drive ROM than `hb_s5` in each measure. `hb_s5` was recorded on the macOS host and its TSV is not here, so the ROM is not identified. `check-exact.sh` against `main` (`4ca94e6`) found the 127 ROMs identical on every frame, so the branch's changes since `main` alter nothing in this set.
+- **A parity build sorts the 37 ROMs that differ.** The `gpgx-parity` feature reproduces GPGX behaviours that Blastcore deliberately does not share. [DIAGNOSTICS.md](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity) now lists its 12 cases and gives the commands for a parity sweep. That sweep (`hb_par`) found 118 of 127 identical (57 Mega Drive, 61 Master System; 123 in video, 122 in audio, 123 in RAM). The 28 ROMs it made identical are the `LD A,R` titles except `blockquest`, then `gemitas`, `genpoker`, `porkpolis` (next item) and 14 more: `bombonbasiccity`, `dragonscastle`, `fixitfelixjr`, `megaflappysis`, `miniplanets`, `msa`, `ohmummy`, `papicommandotennis`, `vilqadventure`, `2048grz`, `breadandbutterworld`, `scope`, `shootingstars` and `swordstrike`. The documented behaviours therefore account for those 14; the sweep does not say which behaviour accounts for each ROM. Nine ROMs still differ:
+  - `scorpionilluminati` and `io.sms`: deliberate differences that the feature does not reproduce.
+  - `pingouinbleu` and `returntogenesis`: both crash into a 68000 address-error screen in both cores, which print slightly different frames.
+  - Five differ in audio only: `projectmd` (63 frames, the hi-hat at the 3 dB threshold), `asciiwar` (31), `nanowars8k` (35), `blockquest` (7) and `gotris` (4).
+- **Master System line interrupt on a line boundary (`porkpolis`):** RAM differs from frame 24, in a return address on the stack at `$DFEE`. The game's interrupt handler starts with `IN A,($BF)`, and in frame 24 that instruction begins exactly on the boundary of line 182, where a line interrupt is raised. GPGX runs the instruction, then asserts the IRQ whatever it did (`core/system.c:1204-1208`). The status read has just cleared the interrupt, so GPGX runs the handler a second time after its `EI; RETI`. Blastcore takes the interrupt only if the VDP still requests it after that instruction, because the Z80 samples its interrupt input on the instruction's last cycle and the read clears the request before then. The parity build already reproduced GPGX (its `sticky` flag). The case is now the ninth deliberate difference in DIAGNOSTICS.md. Regression: `sms::tests::a_status_read_on_the_line_boundary_cancels_the_line_interrupt` checks that a status read on the boundary takes no interrupt (a parity build takes one) and that a `NOP` there does. With the latch forced off (`hold = false`), the interrupt comes before the status read and the test fails.
+- **Speed against GPGX:** `tests/core_bench.c` on this host, the median of 5 runs alternating with GPGX, 3,000 frames each. A Mega Drive frame takes 3.3 to 3.5 times GPGX's: `cavestory.bin` 1.049 ms against 0.315, `bottled.md` 0.923 against 0.272, `xump2.bin` 1.285 against 0.363. A Master System frame takes 2.4 to 2.6 times: `astroforce.sms` 0.159 against 0.065, `silvervalley.sms` 0.173 against 0.067, `swordstrike.sms` 0.171 against 0.071, `waimanu.sms` 0.184 against 0.071. The figures of 2026-12-05 (about 2.2 and 5 times) came from Apple silicon and commercial games, before the Master System's two speed-ups (`Sms::access` and the Mode 4 renderer), so the two sets do not compare directly. Compare ratios on one host.
+- **Evaluated, not changed:** a Mega Drive state load zero-fills three new buffers: `calloc` under `Genesis::load_state_inner` costs 69.7 M instructions over 500 loads, about 139,000 per load, against about 573,000 for its copies (callgrind on `tests/core_bench.c` with `cavestory.bin`). A whole load takes about 20 µs (the allocation item of the review follow-ups), under 2% of a Mega Drive frame even if a state were loaded every frame.
+
+| Check | Observed result |
+| --- | --- |
+| `QUIET=1 bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_rf` (`73c8a65`) | 90/127 identical (Mega Drive 47/62, Master System 43/65), video 101, audio 104, RAM 97, 0 failed, +0.1 dB (Mega Drive +0.2 dB). |
+| `BASE=4ca94e6 bash scripts/check-exact.sh local-media/roms 10000` | 127 of 127 identical over 10,000 frames. |
+| `gpgx-parity` sweep: `cargo build --release --offline --features libretro,gpgx-parity --lib --target-dir target/parity`, then `sweep-gpgx.sh local-media/roms 10000 hb_par <that library>` | 118/127 identical (57/62, 61/65), video 123, audio 122, RAM 123, 0 failed. |
+| `core_diff` with `SMS_ZTRACE` (`--features libretro,trace`) on `porkpolis.sms`, against GPGX with a temporary trace hook in `z80_run` (removed; the in-place GPGX build was rebuilt and matches `local-media/gpgx_ref.so`) | Both cores reach the handler's `IN A,($BF)` at master clock 861,840 of frame 24, a line boundary. GPGX keeps the IRQ asserted after it and runs the handler again at 864,270; Blastcore returns to `$00AB`. |
+| `sms::tests::a_status_read_on_the_line_boundary_cancels_the_line_interrupt`, default and `--features gpgx-parity` | Passes in both builds; fails with `hold = false` (the handler runs: `1` against `0`). |
+| `target/exact/core_bench <library> <rom> 3000` ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)), 5 runs per ROM alternating GPGX (`local-media/gpgx_ref.so`) and a release libretro build of this tree; medians | With video, GPGX → Blastcore, ms per frame: `cavestory.bin` 0.315 → 1.049, `bottled.md` 0.272 → 0.923, `xump2.bin` 0.363 → 1.285, `astroforce.sms` 0.065 → 0.159, `silvervalley.sms` 0.067 → 0.173, `swordstrike.sms` 0.071 → 0.171, `waimanu.sms` 0.071 → 0.184. Without video: 0.229 → 0.728, 0.195 → 0.641, 0.278 → 1.011, 0.034 → 0.102, 0.040 → 0.120, 0.046 → 0.116, 0.038 → 0.133. |
+| `bash scripts/check.sh` (Rust 1.97.0, Linux); `cargo +1.100.1 clippy --all-targets --all-features -- -D warnings`; `cargo +1.88 check --all-targets --all-features` | Passed: 222 default + 282 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh` | **not run**: only a test and documentation changed. |
 
 ### 2026-12-10 · Review follow-ups
 

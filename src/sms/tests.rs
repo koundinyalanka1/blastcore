@@ -1474,3 +1474,38 @@ fn a_224_line_mode_starts_with_the_next_frame() {
     };
     assert_eq!(v.begin_frame(), next);
 }
+
+/// A line interrupt raised exactly on a line boundary is taken after the
+/// next instruction: the Z80 samples its interrupt input on an instruction's
+/// last cycle. If that instruction reads the VDP status, the read clears the
+/// pending interrupt first and none is taken. GPGX asserts the IRQ line after
+/// that instruction whatever it did (`gpgx-parity`), so its handler runs.
+#[test]
+fn a_status_read_on_the_line_boundary_cancels_the_line_interrupt() {
+    for (first, taken) in [
+        (&[0xdb, 0xbf][..], cfg!(feature = "gpgx-parity")), // IN A,($BF)
+        (&[0x00], true),                                    // NOP
+    ] {
+        let mut rom = vec![0u8; 0x8000];
+        // $0038: LD HL,$C000; INC (HL); IN A,($BF); EI; RETI
+        rom[0x38..0x41].copy_from_slice(&[0x21, 0x00, 0xc0, 0x34, 0xdb, 0xbf, 0xfb, 0xed, 0x4d]);
+        let spin = 0x100 + first.len();
+        rom[0x100..spin].copy_from_slice(first);
+        rom[spin..spin + 2].copy_from_slice(&[0x18, 0xfe]); // JR $
+        let mut m = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+        let v = &mut m.hw.vdp;
+        // Line interrupts on, frame interrupts off; the counter is 0, so it
+        // underflows at the start of the frame's first line.
+        (v.regs[0], v.regs[1], v.regs[10]) = (0x14, 0x40, 0);
+        let total = v.total_lines();
+        v.start_line(total - 1, false);
+        v.regs[10] = 0xff;
+        // The last instruction ended exactly on the boundary.
+        m.debt = 0;
+        (m.z80.pc, m.z80.sp, m.z80.im) = (0x100, 0xdff0, 1);
+        (m.z80.iff1, m.z80.iff2) = (true, true);
+        m.hw.ram[0] = 0;
+        m.run_frame();
+        assert_eq!(m.hw.ram[0], taken as u8, "first instruction {first:02x?}");
+    }
+}

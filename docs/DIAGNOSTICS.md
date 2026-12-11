@@ -317,7 +317,8 @@ target/exact/core_bench "$GPGX_CORE" rom.bin 3000
 ## Typical workflow
 
 1. Sweep, then pick the ROM whose first differing frame is earliest, in RAM
-   first, then video, then audio. A RAM divergence soon after an input change
+   first, then video, then audio. A sweep of a parity build (below) leaves
+   out the differences already explained. A RAM divergence soon after an input change
    points to input or timing; a video-only difference points to the VDP; an
    audio-only one points to the sound chips or the mixer.
 2. Dump that frame (`DUMP`), write the audio (`WAV_DIR`), or trace it
@@ -342,3 +343,36 @@ records the case here so sweeps do not treat it as a regression:
 | Z80 `INI`/`IND`/`INIR`/`INDR` +4 T-state double-count | `King's Quest - Quest for the Crown (USA).sms` (`ram@240` on Button 2) | Real Z80 takes 16 T-states for `INI`/`IND` and 21/16 for repeating/final `INIR`/`INDR`. GPGX `core/z80/z80.c:281,356,1279,1342` sets `cc_ed[0xa2/0xaa/0xb2/0xba]` to `16*15` MCLK and also adds `CC(ex, 0xa2/0xaa)` (`+4*15`), charging 20/25 T-states. | `cpu::z80::tests::z80_zex` (`zexall` 67/67) |
 | 68000 odd-PC address error | Broken translations jumping to odd PCs (e.g. `Translations/Prince of Persia (U) [T+Rus].bin` at `$057E4B`) | Real 68000 traps vector 3 (Address Error) on an odd instruction fetch. GPGX `core/m68k/m68kconf.h:73` compiles Musashi with `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` and continues executing at an odd PC. | `tests::misaligned_and_unmapped_fetches_do_not_advance_pc` |
 | Level-2 EXT IRQ ack preserves pending H-INT | `Lethal Enforcers II - Gun Fighters (UJ) [!].bin` (`ram@803` when sweeping gun aim hits line 204) | On real VDP hardware, acknowledging a level-2 external (light-gun) interrupt clears only EXT and leaves a pending H-INT latched. GPGX `core/vdp_ctrl.c:1531-1569` (`vdp_68k_irq_ack(int int_level)`) ignores `int_level`, so a level-2 ack falls into its `else` branch and clears `hint_pending = 0`, dropping the next frame's line-261 H-INT. | `genesis::tests::level2_ext_ack_preserves_pending_hint` |
+| Master System line interrupt raised on a line boundary, cancelled by a status read in the next instruction | `sms/porkpolis.sms` (`ram@24`: a return address on the stack at `$DFEE`) | When the line counter underflows with the Z80 exactly on the line boundary, GPGX `core/system.c:1204-1208` and `:1404-1408` (`system_frame_sms`) runs one more instruction (`z80_run(Z80.cycles + 1)`), then sets `Z80.irq_state = ASSERT_LINE` whatever that instruction did. If it read the status port, `vdp_z80_ctrl_r` (`core/vdp_ctrl.c:1438-1441`) has just cleared `hint_pending` and the IRQ, so GPGX takes an interrupt with none pending: Pork Polis's handler starts with `IN A,($BF)` on the boundary of line 182 and runs a second time after its `EI; RETI`. On the hardware the read, in that instruction's I/O cycle, clears the pending interrupt before the Z80 samples its interrupt input on the last cycle. | `sms::tests::a_status_read_on_the_line_boundary_cancels_the_line_interrupt` |
+
+### Parity builds (`gpgx-parity`)
+
+The `gpgx-parity` Cargo feature makes a diagnostic build reproduce GPGX
+behaviours that Blastcore deliberately does not share, so that a sweep shows
+only the divergences nobody has explained yet. Never ship a core built with
+it. Sweep with it by passing the library as `sweep-gpgx.sh`'s fourth argument:
+
+```sh
+cargo build --release --offline --features libretro,gpgx-parity --lib --target-dir target/parity
+cp target/parity/release/libblastcore.so target/sweep_par.so
+bash scripts/sweep-gpgx.sh local-media/roms 10000 par target/sweep_par.so
+```
+
+| GPGX behaviour the feature reproduces | Code |
+| --- | --- |
+| Z80: no `R` increment on interrupt or NMI acknowledge (table above) | `src/cpu/z80.rs` (`step_inner`) |
+| Z80: `INI` and `IND` take 4 more T-states, after the read (table above) | `src/cpu/z80.rs` (`gpgx_extra`) |
+| Master System: the IRQ line stays high after the instruction that follows a line interrupt raised on a line boundary, until a status read or an interrupt-enable change recomputes it (table above) | `src/sms/mod.rs` (`sticky`) |
+| Master System: a 224-line mode change is dropped when register 0 also changed during the frame (`gemitas`, table above) | `src/sms/vdp.rs` (`gpgx_end_frame`) |
+| Master System and SG-1000: a status read clears bit 1 of the TMS fifth-sprite number (GPGX's Mega Drive DMA check) | `src/sms/vdp.rs` (`read_status_inner`) |
+| SG-1000: sprites collide where a sprite's box covers a pixel an earlier sprite shows, not where their 1 bits meet | `src/sms/vdp.rs` (`tms_line`) |
+| 68000: divide by zero clears only C (the 68000 also clears V, sets Z and, for `DIVU`, copies bit 31 of the dividend into N); `DIVS` of `$80000000` by −1 gives a zero quotient instead of an overflow | `src/cpu/m68000.rs` |
+| Mega Drive: Musashi checks for an interrupt right after an SR write with the level from before a VDP write inside that instruction | `src/genesis/mod.rs` (`writes_sr`) |
+| Mega Drive: simultaneous VDP interrupt levels are ORed (2 and 4 make 6) instead of giving the higher | `src/genesis/mod.rs` (`irq_event`) |
+| Mega Drive: the YM2612 frame-boundary sample slip (table above) | `src/genesis/mod.rs` (`gpgx_slip`) |
+| Mega Drive: sprite pixels off the screen edges collide with stale `linebuf[0]` markers (Madou Monogatari I) | `src/genesis/vdp.rs` (`gpgx_lb`) |
+| Sega CD: the CD clocks per line are truncated to an integer (796 sub-CPU cycles on NTSC, 803.5 on PAL) | `src/scd/mod.rs` (`rate`) |
+
+The other entries in the table above (the trace exception, SMS ROM mirroring,
+the odd-PC address error and the level-2 EXT acknowledge) are not reproduced,
+so ROMs that depend on them still differ in a parity build.
