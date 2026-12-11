@@ -418,7 +418,15 @@ fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     cpu.pc = 0x1030;
     cpu.a[0] = 0x2001; // odd -> address error -> vector 3 is 0x3301 (odd) -> halt
     let cyc = cpu.step(&mut bus);
-    assert_eq!(cyc, 50);
+    // The opcode's 4 cycles, then 50; GPGX takes 50 less the 8 in its table.
+    assert_eq!(
+        cyc,
+        if cfg!(feature = "gpgx-parity") {
+            42
+        } else {
+            54
+        }
+    );
     assert!(cpu.halted);
 
     // Save/load preserves trace_pending and ir.
@@ -432,4 +440,47 @@ fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     assert!(!r.bad && r.at_end());
     assert!(back.trace_pending);
     assert_eq!(back.ir, 0x1234);
+}
+
+#[test]
+fn an_address_error_stacks_the_whole_address_and_the_opcode_bits() {
+    // ADDQ.W #3, (A0) and ADD.W ($B173).W, D5 read, and MOVE.W D0, (A0)
+    // writes, odd addresses whose top byte the bus does not see
+    // (SingleStepTests ADD.w cases 001 and 002, MOVE.w case 004). The frame
+    // keeps all 32 bits, as MAME's microcoded 68000 and GPGX stack them.
+    // Bits 15-5 of its status word repeat the opcode's, which GPGX leaves
+    // clear: Pingouin Bleu and Return to Genesis print both fields.
+    let parity = cfg!(feature = "gpgx-parity");
+    for (code, a0, addr, read) in [
+        (&[0x5650u16][..], 0x83e3_b751u32, 0x83e3_b751u32, 0x10),
+        (&[0xda78, 0xb173], 0, 0xffff_b173, 0x10),
+        (&[0x3080], 0x8000_1235, 0x8000_1235, 0),
+    ] {
+        let mut bus = WriteLogBus::new();
+        bus.put32(3 * 4, 0x3000);
+        for (i, &w) in code.iter().enumerate() {
+            bus.put16(0x1000 + 2 * i as u32, w);
+        }
+        let mut cpu = M68000::new();
+        cpu.set_state(0x2700, 0x4000, 0x5000);
+        cpu.pc = 0x1000;
+        cpu.a[0] = a0;
+        cpu.step(&mut bus);
+        let sp = 0x5000 - 14;
+        assert_eq!((cpu.pc, cpu.ssp()), (0x3000, sp), "{:04x}", code[0]);
+        let word = |i: usize| {
+            u32::from(u16::from_be_bytes([
+                bus.mem[sp as usize + 2 * i],
+                bus.mem[sp as usize + 2 * i + 1],
+            ]))
+        };
+        let opcode = u32::from(code[0]);
+        // Data access in supervisor mode: I/N 0, function code 5.
+        let status = if parity { 0 } else { opcode & 0xffe0 } | read | 5;
+        assert_eq!(
+            [word(0), word(1) << 16 | word(2), word(3)],
+            [status, addr, opcode],
+            "{opcode:04x}"
+        );
+    }
 }

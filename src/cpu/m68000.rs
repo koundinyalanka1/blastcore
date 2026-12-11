@@ -46,7 +46,10 @@ pub fn base_cycles(op: u16) -> u32 {
     let t = TABLE.get_or_init(|| {
         (0..=u16::MAX)
             .map(|op| {
-                let mut cpu = M68000::new();
+                let mut cpu = M68000 {
+                    trial: true,
+                    ..M68000::new()
+                };
                 cpu.pc = 0x1000;
                 cpu.step(&mut Zero(op)) as u16
             })
@@ -99,6 +102,9 @@ pub struct M68000 {
     cycles: u32,
     /// Total CPU cycles executed since power-on.
     pub total_cycles: u64,
+    /// A `base_cycles` trial: in a `gpgx-parity` build its address errors
+    /// (branches to odd addresses) must not ask for the table being built.
+    trial: bool,
 }
 
 fn sext8(v: u32) -> u32 {
@@ -193,17 +199,18 @@ impl M68000 {
 
     // ---------------------------------------------------------------- bus
 
+    /// Word and long accesses check alignment on the whole 32-bit address,
+    /// which an address error stacks, before the bus sees its low 24 bits.
     fn rd<B: M68kBus>(&mut self, bus: &mut B, addr: u32, sz: u32) -> R<u32> {
-        let addr = addr & 0xff_ffff;
         bus.data_pc(self.pc);
+        if sz > 1 {
+            self.align(addr, false)?;
+        }
+        let addr = addr & 0xff_ffff;
         match sz {
             1 => Ok(u32::from(bus.read8(addr))),
-            2 => {
-                self.align(addr, false)?;
-                Ok(u32::from(bus.read16(addr)))
-            }
+            2 => Ok(u32::from(bus.read16(addr))),
             _ => {
-                self.align(addr, false)?;
                 let hi = u32::from(bus.read16(addr));
                 let lo = u32::from(bus.read16((addr + 2) & 0xff_ffff));
                 Ok(hi << 16 | lo)
@@ -212,15 +219,14 @@ impl M68000 {
     }
 
     fn wr<B: M68kBus>(&mut self, bus: &mut B, addr: u32, sz: u32, v: u32) -> R<()> {
+        if sz > 1 {
+            self.align(addr, true)?;
+        }
         let addr = addr & 0xff_ffff;
         match sz {
             1 => bus.write8(addr, v as u8),
-            2 => {
-                self.align(addr, true)?;
-                bus.write16(addr, v as u16);
-            }
+            2 => bus.write16(addr, v as u16),
             _ => {
-                self.align(addr, true)?;
                 bus.write16(addr, (v >> 16) as u16);
                 bus.write16((addr + 2) & 0xff_ffff, v as u16);
             }
@@ -511,14 +517,27 @@ impl M68000 {
 
     fn address_error<B: M68kBus>(&mut self, bus: &mut B, e: AddressError) {
         self.trace_pending = false;
-        self.cycles = 50;
+        // 50 cycles after those the instruction used before the access that
+        // faulted (MAME's microcoded 68000 takes 58 to 80 in all). GPGX takes
+        // 50 less the instruction's table time: it undoes a charge that its
+        // longjmp out of the instruction has already skipped.
+        self.cycles = if cfg!(feature = "gpgx-parity") && !self.trial {
+            50u32.saturating_sub(base_cycles(self.ir))
+        } else {
+            self.cycles + 50
+        };
         let old = self.sr;
         self.set_sr((old | 0x2000) & !0x8000);
         let fc = if old & 0x2000 != 0 { 4 } else { 0 } | if e.program { 2 } else { 1 };
-        let status = (self.ir & 0xffe0)
-            | if e.write { 0 } else { 0x10 }
-            | if e.not_inst { 0x08 } else { 0 }
-            | fc;
+        // Bits 15-5 of the status word repeat the opcode's (MAME's microcoded
+        // 68000, in SingleStepTests); Musashi, and so GPGX, leaves them clear.
+        let opcode = if cfg!(feature = "gpgx-parity") {
+            0
+        } else {
+            self.ir & 0xffe0
+        };
+        let status =
+            opcode | if e.write { 0 } else { 0x10 } | if e.not_inst { 0x08 } else { 0 } | fc;
         let frame = (|| -> R<()> {
             self.push(bus, 4, self.pc)?;
             self.push(bus, 2, u32::from(old))?;
