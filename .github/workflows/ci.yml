@@ -26,6 +26,48 @@ jobs:
         run: bash scripts/setup-local-media.sh rcheevos lrcommon
       - name: Baseline
         run: bash scripts/check.sh
+  flutter:
+    # The Flutter plugin (scripts/check-flutter.sh): Dart analysis and tests
+    # over FFI, the Android audio glue under AddressSanitizer and, on macOS,
+    # the iOS xcframework and a type check of the plugin's Swift.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: linux/flutter_linux_3.50.1-stable.tar.xz
+            sha256: 4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678
+          - os: macos-latest
+            archive: macos/flutter_macos_arm64_3.50.1-stable.zip
+            sha256: 872883d49965e0cc1d8e477d2d87f2f45930d13f94b34889e53783586f04c715
+            flags: --ios
+    runs-on: ${{ matrix.os }}
+    env:
+      CI: "true"
+      BOT: "true"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      PUB_ENVIRONMENT: bot
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Rust iOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add --toolchain stable aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Flutter 3.50.1
+        run: |
+          archive="$RUNNER_TEMP/${{ matrix.archive }}"
+          mkdir -p "$(dirname "$archive")"
+          curl -sSfL --retry 3 -o "$archive" \
+            "https://storage.googleapis.com/flutter_infra_release/releases/stable/${{ matrix.archive }}"
+          echo "${{ matrix.sha256 }}  $archive" | shasum -a 256 -c -
+          case $archive in
+            *.zip) unzip -q "$archive" -d "$RUNNER_TEMP" ;;
+            *) tar -xJf "$archive" -C "$RUNNER_TEMP" ;;
+          esac
+          "$RUNNER_TEMP/flutter/bin/flutter" --disable-analytics
+      - name: Flutter plugin check
+        run: FLUTTER="$RUNNER_TEMP/flutter/bin/flutter" bash scripts/check-flutter.sh ${{ matrix.flags }}
   msrv:
     # Keep in step with rust-version in Cargo.toml.
     runs-on: ubuntu-latest

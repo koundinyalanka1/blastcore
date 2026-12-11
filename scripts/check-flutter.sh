@@ -9,7 +9,8 @@
 #   glue for arm64 as the plugin's CMakeLists does, and checks that it exports
 #   every Kotlin `external fun` (needs the Android NDK and Rust Android targets).
 # --ios (macOS only) builds ios/Frameworks/Blastcore.xcframework (needs Xcode
-#   and the Rust iOS targets).
+#   and the Rust iOS targets), then type-checks the plugin's Swift against the
+#   iOS simulator SDK and the Flutter engine (fetched by `flutter precache`).
 set -euo pipefail
 . scripts/env.sh
 flutter=${FLUTTER:-$(command -v flutter || echo "$HOME/flutter/bin/flutter")}
@@ -53,10 +54,21 @@ android_check() {
     echo "PASS: Android libraries built; the JNI glue exports every Kotlin external fun"
 }
 
+ios_check() {
+    bash tool/build_ios.sh
+    "$flutter" precache --ios >/dev/null
+    local root sim
+    root=$("$flutter" --version --machine | python3 -c 'import json, sys; print(json.load(sys.stdin)["flutterRoot"])')
+    sim=$(ls -d "$root"/bin/cache/artifacts/engine/ios/Flutter.xcframework/ios-*simulator | head -1)
+    xcrun --sdk iphonesimulator swiftc -typecheck -target "$(uname -m)-apple-ios13.0-simulator" \
+        -F "$sim" ios/Classes/*.swift
+    echo "PASS: iOS xcframework built; the plugin's Swift type-checks"
+}
+
 for arg in "$@"; do
     case $arg in
         --android) android_check ;;
-        --ios) bash tool/build_ios.sh ;;
+        --ios) ios_check ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
