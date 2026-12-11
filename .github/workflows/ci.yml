@@ -12,6 +12,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # The UDP netplay test also joins over IPv6 loopback: fail, not skip.
+      BLASTCORE_REQUIRE_IPV6: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain

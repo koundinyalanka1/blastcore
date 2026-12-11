@@ -368,6 +368,39 @@ impl Machine {
         }
     }
 
+    /// A fingerprint of the content as loaded, which netplay devices
+    /// compare: the console, the cartridge ROM (or Sega CD boot ROM), and for
+    /// Sega CD the boot ROM and a sample of the disc ([`Disc::fingerprint`]).
+    /// A copier header or SMD interleaving does not change it. Never 0, which
+    /// netplay reads as "do not check".
+    #[cfg_attr(not(feature = "player"), allow(dead_code))]
+    pub(crate) fn content_hash(&self) -> u64 {
+        // FNV-1a: the same on every device and Rust release.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        match self {
+            Self::Md(g) => {
+                feed(b"md");
+                feed(&g.hw.cart.rom);
+                if let Some(scd) = &g.hw.scd {
+                    feed(&scd.hw.bios);
+                    if let Some(disc) = &scd.hw.cd.disc {
+                        disc.fingerprint(&mut feed);
+                    }
+                }
+            }
+            Self::Ms(m) => {
+                feed(&[b'm', b's', m.hw.model as u8]);
+                feed(m.rom());
+            }
+        }
+        h.max(1)
+    }
+
     pub(crate) fn save_state(&self) -> Vec<u8> {
         match self {
             Self::Md(g) => g.save_state(),

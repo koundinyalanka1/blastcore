@@ -72,7 +72,9 @@ void smp_set_frame_callback(smp_player* p, smp_frame_cb cb, void* user);
  * the frame callback sees only real (not re-simulated) frames, and the game
  * keeps running locally when the session ends. A guest saves its battery RAM
  * when it joins, then plays on the host's and does not write that to its own
- * save (smp_save_sram and smp_close skip it) until it loads a local state. */
+ * save (smp_save_sram and smp_close skip it) until it loads a local state.
+ * The host rejects a guest of another protocol version or game, compared as
+ * loaded: the whole ROM, or a Sega CD's boot ROM and a sample of its disc. */
 enum { SMP_NET_IDLE = 0, SMP_NET_CONNECTING = 1, SMP_NET_SYNCING = 2, SMP_NET_RUNNING = 3,
        SMP_NET_ENDED = 4 };
 enum { SMP_NET_REASON_NONE = 0, SMP_NET_REASON_TIMEOUT = 1, SMP_NET_REASON_LEFT = 2,
@@ -83,9 +85,10 @@ typedef struct {
     uint64_t frame, rollbacks, rollback_frames, stalls;
     uint32_t syncs, desyncs, rtt_ms, port;
 } smp_net_info;
-/* UDP host on `port` (0 = any); returns the bound port, 0 on failure. */
+/* UDP host on `port` (0 = any), over IPv6 and IPv4; returns the bound port,
+ * 0 on failure. */
 uint32_t smp_net_host(smp_player* p, uint16_t port, uint32_t devices, uint32_t users, uint32_t delay);
-/* Join "host[:port]" over UDP. */
+/* Join "host[:port]" or "[ipv6]:port" over UDP. */
 bool smp_net_join(smp_player* p, const char* address, uint32_t users);
 /* App-carried packets (relay servers): send what smp_net_next_packet returns
  * to its endpoint and pass received packets to smp_net_receive. A guest's

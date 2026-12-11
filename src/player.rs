@@ -182,8 +182,6 @@ struct Shared {
     frame_hook: Slot<FrameCallback>,
     present_hook: Slot<PresentCallback>,
     net: Mutex<Option<Net>>,
-    /// Content fingerprint netplay devices compare.
-    game: u64,
     /// Battery RAM came from a netplay host, so it is not written over this
     /// device's save until a local state replaces it.
     sram_borrowed: AtomicBool,
@@ -264,7 +262,6 @@ impl Player {
             frame_hook: Slot::new(),
             present_hook: Slot::new(),
             net: Mutex::new(None),
-            game: fingerprint(path),
             sram_borrowed: AtomicBool::new(false),
         });
         Some(Self {
@@ -519,7 +516,7 @@ impl Player {
     pub fn net_host(&self, port: u16, devices: u8, users: u8, delay: u8) -> Option<u16> {
         let t = Udp::listen(port).ok()?;
         let port = netplay::Transport::port(&t);
-        let s = Session::host(Box::new(t), devices, users, delay, self.shared.game);
+        let s = Session::host(Box::new(t), devices, users, delay, self.game());
         self.start_net(s, None);
         Some(port)
     }
@@ -531,8 +528,14 @@ impl Player {
             return false;
         };
         self.save_sram_before_joining();
-        self.start_net(Session::join(Box::new(t), users, self.shared.game), None);
+        self.start_net(Session::join(Box::new(t), users, self.game()), None);
         true
+    }
+
+    /// The content fingerprint devices compare when they connect
+    /// ([`Machine::content_hash`]).
+    fn game(&self) -> u64 {
+        lock(&self.shared.machine).content_hash()
     }
 
     /// A guest runs on the host's battery RAM and stops writing its own, so
@@ -548,10 +551,10 @@ impl Player {
         let relay = Arc::new(Mutex::new(Relay::default()));
         let t = Box::new(RelayTransport(relay.clone()));
         let s = if host {
-            Session::host(t, devices, users, delay, self.shared.game)
+            Session::host(t, devices, users, delay, self.game())
         } else {
             self.save_sram_before_joining();
-            Session::join(t, users, self.shared.game)
+            Session::join(t, users, self.game())
         };
         self.start_net(s, Some(relay));
     }
@@ -666,18 +669,6 @@ fn write_atomic(path: &Path, data: &[u8]) -> bool {
 }
 
 /// FNV-1a of the first MiB of the content file (0 if unreadable).
-fn fingerprint(path: &Path) -> u64 {
-    use std::io::Read;
-    let mut data = Vec::new();
-    let Ok(f) = std::fs::File::open(path) else {
-        return 0;
-    };
-    let _ = f.take(1 << 20).read_to_end(&mut data);
-    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
-    })
-}
-
 enum NetRun {
     Offline,
     Ran(Vec<i16>),

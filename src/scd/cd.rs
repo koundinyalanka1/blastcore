@@ -356,6 +356,35 @@ impl Disc {
         self.files[t.file].read(pos, dst);
     }
 
+    /// Feed what tells discs apart to `feed`: the track table, the data
+    /// track's system area (sectors 0-15) and 16 sectors spread over it, and
+    /// a CD-DA frame from the middle of each audio track. The bytes do not
+    /// depend on the image format (raw or 2048-byte sectors, BIN or WAVE).
+    pub fn fingerprint(&self, feed: &mut impl FnMut(&[u8])) {
+        for t in &self.tracks {
+            feed(&[u8::from(t.data)]);
+            feed(&t.start.to_le_bytes());
+            feed(&t.end.to_le_bytes());
+        }
+        // Between a track's start and end, so back in i32 range.
+        let at = |t: &Track, k: i64| {
+            (i64::from(t.start) + (i64::from(t.end) - i64::from(t.start)) * k / 16) as i32
+        };
+        let mut sector = [0; 2048];
+        if let Some(t) = self.tracks.first().filter(|t| t.data) {
+            let spread = (0..16).map(|k| at(t, k));
+            for lba in (t.start..t.start.saturating_add(16)).chain(spread) {
+                self.read(lba, &mut sector);
+                feed(&sector);
+            }
+        }
+        let mut frame = [0; 2352];
+        for (i, t) in self.tracks.iter().enumerate().filter(|(_, t)| !t.data) {
+            self.audio(i, at(t, 8), &mut frame);
+            feed(&frame);
+        }
+    }
+
     /// Region letter (`J`, `U`, `E`) from the disc's system header.
     pub fn region(&self) -> Option<u8> {
         let mut s = [0u8; 2048];

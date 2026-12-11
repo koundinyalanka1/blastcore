@@ -300,3 +300,70 @@ fn netplay_rejects_malformed_welcome_and_spoofed_guest_origin() {
     overflow.u8(2);
     assert!(host.s.handle(1, &overflow, &mut host.m).is_none());
 }
+
+/// The next packet `t` receives, waiting up to 5 seconds.
+fn receive(t: &mut Udp) -> Option<(u32, Vec<u8>)> {
+    let mut buf = [0; MAX_PACKET];
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if let Some((ep, n)) = t.recv(&mut buf) {
+            return Some((ep, buf[..n].to_vec()));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+#[test]
+fn a_udp_host_answers_guests_over_ipv4_and_ipv6() {
+    let mut host = Udp::listen(0).unwrap();
+    let port = host.port();
+    let mut guests = vec![Udp::connect(&format!("127.0.0.1:{port}")).unwrap()];
+    // Some containers have no IPv6; CI sets BLASTCORE_REQUIRE_IPV6.
+    match Udp::connect(&format!("[::1]:{port}")) {
+        Ok(g) => guests.push(g),
+        Err(e) if std::env::var_os("BLASTCORE_REQUIRE_IPV6").is_some() => panic!("IPv6: {e}"),
+        Err(e) => eprintln!("no IPv6 here ({e}); IPv4 only"),
+    }
+    for (i, g) in guests.iter_mut().enumerate() {
+        g.send(0, &[i as u8; 3]);
+        let (ep, data) = receive(&mut host).expect("host receives");
+        assert_eq!((ep, data), (i as u32, vec![i as u8; 3]), "guest {i}");
+    }
+    for (i, g) in guests.iter_mut().enumerate() {
+        host.send(i as u32, &[0x80 | i as u8]);
+        assert_eq!(
+            receive(g),
+            Some((0, vec![0x80 | i as u8])),
+            "reply to guest {i}"
+        );
+    }
+}
+
+#[test]
+fn the_game_check_hashes_the_console_rom_and_disc() {
+    let rom = std::fs::read("tests/roms/sms_smoke.bin").unwrap();
+    let load = |rom: &[u8], name| Machine::load(rom, Some(name)).unwrap().content_hash();
+    assert_eq!(load(&rom, "a.sms"), load(&rom, "b.sms"));
+    assert_ne!(load(&rom, "a.sms"), load(&rom, "a.gg"));
+    let mut late = rom.clone();
+    *late.last_mut().unwrap() ^= 1;
+    assert_ne!(load(&rom, "a.sms"), load(&late, "a.sms"));
+    // A Sega CD's boot ROM and disc ([`Disc::fingerprint`] covers the disc).
+    let cd = |bios: &[u8], iso: &[u8]| {
+        let mut g = crate::genesis::Genesis::new_cd(bios, None).unwrap();
+        let disc = crate::scd::cd::Disc::iso(iso.to_vec());
+        g.hw.scd.as_mut().unwrap().insert(disc);
+        Machine::Md(Box::new(g)).content_hash()
+    };
+    let bios = include_bytes!("../../tests/roms/scd_boot.bin");
+    let mut iso = vec![0u8; 16 * 2048];
+    iso[..14].copy_from_slice(b"SEGADISCSYSTEM");
+    let base = cd(bios, &iso);
+    let mut other = bios.to_vec();
+    other[0x1000] ^= 1;
+    assert_ne!(base, cd(&other, &iso), "boot ROM");
+    let mut other = iso.clone();
+    other[5 * 2048] ^= 1;
+    assert_ne!(base, cd(bios, &other), "disc");
+}

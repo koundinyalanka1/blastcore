@@ -63,12 +63,16 @@ class SegaNetStatus {
 /// sends its state (including SRAM and port devices) before the first frame.
 /// A guest saves its own SRAM when it joins and does not write the host's
 /// over it afterwards ([SegaPlayer.saveSram] and [SegaPlayer.close] skip the
-/// write until a local state is loaded).
+/// write until a local state is loaded). The host rejects a guest
+/// ([SegaNetEndReason.rejected]) whose game differs, compared as loaded (the
+/// whole ROM, or a Sega CD's BIOS and a sample of its disc), or whose
+/// Blastcore build speaks another netplay protocol version.
 /// RetroAchievements hardcore mode is switched off while connected.
 extension SegaNetplay on SegaPlayer {
   static const defaultPort = 7845;
 
-  /// Hosts over UDP for [devices] devices on [port] (0 picks a free port).
+  /// Hosts over UDP (IPv6 and IPv4) for [devices] devices on [port] (0 picks
+  /// a free port).
   /// [users] is the host's player mask (0 = player 1). [delay] frames of
   /// input delay (0-8) trade latency for fewer rollbacks. Returns the bound
   /// port, or null if the socket could not be opened.
@@ -77,7 +81,8 @@ extension SegaNetplay on SegaPlayer {
     return p == 0 ? null : p;
   }
 
-  /// Joins `host` or `host:port` over UDP, as [users] (0 = next free player).
+  /// Joins `host`, `host:port` or `[ipv6]:port` over UDP, as [users] (0 =
+  /// next free player).
   bool joinNetplay(String address, {int users = 0}) =>
       Native.withStrings([address], (s) => Native.instance.netJoin(handle, s[0], users));
 

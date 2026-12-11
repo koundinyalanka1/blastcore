@@ -432,6 +432,14 @@ fn udp_netplay_matches_offline_run() {
 /// Carry relay packets between a host and one guest until both have run
 /// `frames` frames of the session.
 fn relay_until_running(host: &Player, guest: &Player, frames: u64) {
+    relay_until(host, guest, |h, g| {
+        h.state == 3 && g.state == 3 && g.frame >= frames
+    });
+}
+
+/// Carry relay packets between a host and one guest until `done` holds for
+/// their statuses.
+fn relay_until(host: &Player, guest: &Player, done: impl Fn(&Status, &Status) -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     let mut buf = [0u8; 2048];
     loop {
@@ -442,11 +450,53 @@ fn relay_until_running(host: &Player, guest: &Player, frames: u64) {
             host.net_receive(1, &buf[..n]);
         }
         let (h, g) = (host.net_status(), guest.net_status());
-        if h.state == 3 && g.state == 3 && g.frame >= frames {
+        if done(&h, &g) {
             return;
         }
         assert!(Instant::now() < end, "host {h:?} guest {g:?}");
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn netplay_compares_the_game_as_loaded() {
+    let d = dir("net-game");
+    // A 2 MiB game, a revision that differs only past the first MiB, and the
+    // game as an SMD copier dump (512-byte header, 16 KiB blocks of odd then
+    // even bytes).
+    let mut game = std::fs::read("tests/roms/genesis_smoke.bin").unwrap();
+    game.resize(2 << 20, 0xff);
+    let mut revision = game.clone();
+    revision[0x18_0000] ^= 1;
+    let mut smd = vec![0; 512];
+    smd[8..10].copy_from_slice(&[0xaa, 0xbb]);
+    for block in game.chunks(0x4000) {
+        smd.extend(block.iter().skip(1).step_by(2));
+        smd.extend(block.iter().step_by(2));
+    }
+    let file = |name: &str, data: &[u8]| {
+        let p = d.join(name);
+        std::fs::write(&p, data).unwrap();
+        p
+    };
+    let host_path = file("game.md", &game);
+    for (path, joins) in [
+        (file("revision.md", &revision), false),
+        (file("copy.smd", &smd), true),
+    ] {
+        let mut host = Player::open(&host_path, &d, None).unwrap();
+        let mut guest = Player::open(&path, &d, None).unwrap();
+        host.net_relay(true, 2, 0, 1);
+        guest.net_relay(false, 2, 0, 1);
+        host.start();
+        guest.start();
+        if joins {
+            relay_until_running(&host, &guest, 1);
+        } else {
+            relay_until(&host, &guest, |_, g| g.state == 4);
+            assert_eq!(guest.net_status().reason, netplay::REASON_REJECTED);
+            assert_eq!(host.net_status().state, 1, "host still waits");
+        }
     }
 }
 

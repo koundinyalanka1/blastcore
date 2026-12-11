@@ -1190,6 +1190,12 @@ pub struct Overrides {
 }
 
 impl Sms {
+    /// The cartridge ROM as loaded.
+    #[cfg_attr(not(feature = "player"), allow(dead_code))]
+    pub(crate) fn rom(&self) -> &[u8] {
+        &self.hw.rom
+    }
+
     pub fn new(model: Model, rom: &[u8], pal: bool) -> Result<Self, &'static str> {
         let force = Overrides {
             pal: Some(pal),

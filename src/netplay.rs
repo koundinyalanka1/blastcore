@@ -35,7 +35,8 @@ const RESEND: Duration = Duration::from_millis(40);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAGIC: [u8; 4] = *b"SMN1";
-const VERSION: u8 = 1;
+/// 2: the game check compares the loaded content, not the file's first MiB.
+const VERSION: u8 = 2;
 
 const HELLO: u8 = 1;
 const WELCOME: u8 = 2;
@@ -116,19 +117,35 @@ pub trait Transport: Send {
 }
 
 /// Non-blocking UDP; endpoints index the addresses packets came from (a
-/// guest's endpoint 0 is the host).
+/// guest's endpoint 0 is the host), each with the socket that reaches it.
 pub struct Udp {
-    sock: UdpSocket,
-    peers: Vec<SocketAddr>,
+    socks: Vec<UdpSocket>,
+    peers: Vec<(usize, SocketAddr)>,
 }
 
 impl Udp {
+    /// Listen on `port` (0 picks one) over IPv6 and IPv4, so guests on
+    /// IPv6-only networks can join. The IPv6 socket also takes IPv4 where the
+    /// system makes it dual-stack (the default on Linux, Android, macOS and
+    /// iOS); an IPv4 socket is added on the same port where one can still be
+    /// bound (Windows makes IPv6 sockets IPv6-only). Without IPv6, IPv4 alone.
     pub fn listen(port: u16) -> io::Result<Self> {
-        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
-            .or_else(|_| UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)))?;
-        sock.set_nonblocking(true)?;
+        let mut socks = Vec::new();
+        match UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)) {
+            Ok(v6) => {
+                let port = v6.local_addr()?.port();
+                socks.push(v6);
+                if let Ok(v4) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                    socks.push(v4);
+                }
+            }
+            Err(_) => socks.push(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?),
+        }
+        for s in &socks {
+            s.set_nonblocking(true)?;
+        }
         Ok(Self {
-            sock,
+            socks,
             peers: Vec::new(),
         })
     }
@@ -148,43 +165,52 @@ impl Udp {
         let sock = UdpSocket::bind(any)?;
         sock.set_nonblocking(true)?;
         Ok(Self {
-            sock,
-            peers: vec![target],
+            socks: vec![sock],
+            peers: vec![(0, target)],
         })
     }
 }
 
 impl Transport for Udp {
     fn send(&mut self, endpoint: u32, data: &[u8]) {
-        if let Some(a) = self.peers.get(endpoint as usize) {
-            let _ = self.sock.send_to(data, a);
+        if let Some(&(s, a)) = self.peers.get(endpoint as usize) {
+            let _ = self.socks[s].send_to(data, a);
         }
     }
 
     fn recv(&mut self, buf: &mut [u8; MAX_PACKET]) -> Option<(u32, usize)> {
         for _ in 0..16 {
-            match self.sock.recv_from(buf) {
-                Ok((n, a)) => {
-                    let ep = match self.peers.iter().position(|&p| p == a) {
-                        Some(i) => i,
-                        None if self.peers.len() < 64 => {
-                            self.peers.push(a);
-                            self.peers.len() - 1
-                        }
-                        None => continue,
-                    };
-                    return Some((ep as u32, n));
+            let mut idle = true;
+            for (s, sock) in self.socks.iter().enumerate() {
+                match sock.recv_from(buf) {
+                    Ok((n, a)) => {
+                        let ep = match self.peers.iter().position(|&p| p == (s, a)) {
+                            Some(i) => i,
+                            None if self.peers.len() < 64 => {
+                                self.peers.push((s, a));
+                                self.peers.len() - 1
+                            }
+                            None => {
+                                idle = false;
+                                continue;
+                            }
+                        };
+                        return Some((ep as u32, n));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    // ICMP port-unreachable surfaces as ConnectionReset on some OSes.
+                    Err(_) => idle = false,
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
-                // ICMP port-unreachable surfaces as ConnectionReset on some OSes.
-                Err(_) => {}
+            }
+            if idle {
+                return None;
             }
         }
         None
     }
 
     fn port(&self) -> u16 {
-        self.sock.local_addr().map_or(0, |a| a.port())
+        self.socks[0].local_addr().map_or(0, |a| a.port())
     }
 }
 

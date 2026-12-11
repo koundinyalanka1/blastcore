@@ -536,6 +536,61 @@ fn a_wave_track_in_a_cue_plays_its_data_chunk() {
 }
 
 #[test]
+fn a_disc_fingerprint_follows_its_tracks_and_sampled_data() {
+    let print = |d: &Disc| {
+        let mut v = Vec::new();
+        d.fingerprint(&mut |b: &[u8]| v.extend_from_slice(b));
+        v
+    };
+    let data = iso();
+    let audio: Vec<u8> = (0..10 * 2352u32).map(|i| (i * 3) as u8).collect();
+    let cue = |data: &[u8], audio: &[u8]| {
+        let cue = "FILE data.iso BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n\
+                   FILE a.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n";
+        let (data, audio) = (data.to_vec(), audio.to_vec());
+        Disc::cue(cue, |n| {
+            Some(if n == "a.bin" {
+                audio.clone()
+            } else {
+                data.clone()
+            })
+        })
+        .unwrap()
+    };
+    let base = print(&cue(&data, &audio));
+    // The same disc as raw sectors and a WAVE file.
+    let mut raw = Vec::new();
+    for s in data.chunks(2048) {
+        raw.extend([
+            0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 2, 0, 1,
+        ]);
+        raw.extend(s);
+        raw.extend([0; 288]);
+    }
+    let mut wav = b"RIFF\0\0\0\0WAVEdata".to_vec();
+    wav.extend((audio.len() as u32).to_le_bytes());
+    wav.extend(&audio);
+    let raw_cue = "FILE data.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n\
+                   FILE a.wav WAVE\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n";
+    let raw_disc = Disc::cue(raw_cue, |n| {
+        Some(if n == "a.wav" {
+            wav.clone()
+        } else {
+            raw.clone()
+        })
+    });
+    assert_eq!(print(&raw_disc.unwrap()), base);
+    // A sampled data sector, the middle CD-DA frame, or the track table.
+    let mut other = data.clone();
+    other[20 * 2048 + 7] ^= 1;
+    assert_ne!(print(&cue(&other, &audio)), base, "data");
+    let mut other = audio.clone();
+    other[5 * 2352 + 9] ^= 1;
+    assert_ne!(print(&cue(&data, &other)), base, "audio");
+    assert_ne!(print(&cue(&data[..39 * 2048], &audio)), base, "tracks");
+}
+
+#[test]
 fn an_opened_disc_reads_as_it_would_from_memory() {
     let dir = std::env::temp_dir().join(format!("blastcore-stream-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
