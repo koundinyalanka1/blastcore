@@ -363,9 +363,10 @@ match too (each run alone).
 ### Next steps for later sessions (ordered)
 
 Work one accepted slice at a time, keep `BASE=hb_s5` (homebrew) and `BASE=tset2`
-(commercial) for regression checks, and record each slice in the log below. Note
-that the Phase 1–5 audit and the `tset1` triage (Slices 1–5 + M14h) are
-committed as `d261e77` on `main`. For changes that must not alter the output
+(commercial) for regression checks, and record each slice in the log below. The
+Phase 1–5 audit and the `tset1` triage (Slices 1–5 + M14h) reached `main` in
+`d261e77`; the 2026-12-10 and 2026-12-11 log entries were merged into `main`
+on 2026-12-11. For changes that must not alter the output
 (speed-ups, refactors), `bash scripts/check-exact.sh` compares every frame
 bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
 
@@ -383,13 +384,14 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - Also check the open M8u items (`2048 (grz)`, `Gau Dream`, `cix` audio@1374, SMS1 sprite zoom hardware rule) and rerun `scripts/check-controls.sh` (`SAMPLE=160`).
 4. **Mega Drive and 8-bit audio-only clusters (700 MD, 22 SMS, 9 GG, 1 SG):**
    - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
+   - Homebrew that still differs in audio with a `gpgx-parity` build (2026-12-11): Mega Drive `asciiwar` (`a=31@3647`) and `projectmd` (`a=63@568`, the hi-hat at the threshold); Master System `nanowars8k` (`a=35@972`), `blockquest` (`a=7@4547`) and `gotris` (`a=4@3871`).
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with homebrew ROMs (2026-12-11), a Mega Drive frame takes 3.3 to 3.5 times GPGX's and a Master System frame 2.4 to 2.6 times. The 2026-12-05 figures, about 2.2 and 5 times, came from Apple silicon and commercial games, before the Master System's `Sms::access` change and Mode 4 renderer (2026-12-10 review follow-ups), so compare ratios only on one host.
    - **M14l:** Sega CD CHD/`m3u`/BRAM/MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
-   - Commit/push Blastcore, bump RetroPal's pinned commit in `scripts/libretro_cores.json` on `blastcore-integration` (currently `0861e70`), rebuild release Android jniLibs and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
+   - Bump the Blastcore revision in RetroPal's `scripts/libretro_cores.json`: RetroPal `main` (`f241b0f`) pins Blastcore `main` at `4ca94e6`, from before the 2026-12-10 and 2026-12-11 entries. Then rebuild release Android jniLibs and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
