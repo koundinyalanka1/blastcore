@@ -405,6 +405,7 @@ Open items from the review entry below, one slice at a time.
   - Disc sectors outside the sample are not compared; a difference there shows up in the state hashes every 60 frames.
   - A refused guest sees only `REASON_REJECTED`, not whether the game, the version or a full session caused it.
   - This container has no IPv6 (an IPv6 socket fails with `EAFNOSUPPORT`), so here the UDP test ran its IPv4 half and `listen` took its IPv4-only path.
+- **iOS audio recovery:** `SegaAudio` started its `AVAudioEngine` once. The system stops the engine when another app interrupts the audio session (a call, Siri, an alarm), when the output route or its format changes (headphones, Bluetooth, AirPlay), and when the media services restart, so sound stayed off until the app reopened audio; Android already reopens its stream on a device change. The class now restarts the engine on `AVAudioEngineConfigurationChange` for its engine, on the end of an interruption that asks to resume (otherwise when the app is next active), and with a new engine after `mediaServicesWereResetNotification`. Each start connects a new source node at the output's current rate and passes that rate to `smp_set_audio_rate`. The render block filled at most 4,096 frames and left the rest of a longer buffer as it was; it now fills every frame, a scratch buffer at a time, with silence for what the player cannot supply (`smp_read_audio` returns 0 while the rate is unset). A failed start no longer drops the audio object, so a later event can start it. Limitations: it has not been built or run (no macOS or Xcode here), and has no automated test; Slice 10's macOS CI job type-checks it.
 
 | Check | Observed result |
 | --- | --- |
@@ -418,6 +419,8 @@ Open items from the review entry below, one slice at a time.
 | Clippy with warnings denied on 1.97 and 1.100.1 (all targets, with and without features) and for `x86_64-pc-windows-gnu`; `cargo +1.88 check --all-targets --all-features` | Passed. |
 | `bash scripts/check-flutter.sh` (Flutter 3.50.1, Linux host), netplay | Passed: 2,000 Android audio races, no analyzer issues, 10/10 Dart tests including UDP and relayed netplay. The header change is comment-only: both copies are identical and `keep_symbols.py` leaves the iOS symbol list unchanged. |
 | `player::tests::netplay_compares_the_game_as_loaded` with the previous `src/player.rs` | Fails: the revision joined (both devices running at frame 1,797) and the test timed out waiting for the rejection. |
+| CI `baseline` workflow on `0b3eb34` (Sega CD streaming) and `97cee81` (netplay) | Passed on both: `ubuntu-latest` (Ubuntu 26.04), `macos-latest` (macOS 26, arm64) and `msrv`. With `BLASTCORE_REQUIRE_IPV6` set, `a_udp_host_answers_guests_over_ipv4_and_ipv6` passed with its IPv6 half on both runners, so the dual-stack host takes IPv4 and IPv6 guests on Linux and macOS. |
+| iOS audio: Xcode build, device or simulator run | **not run**: no macOS or Xcode here. |
 
 ### 2026-12-10 · Review fixes: player callbacks, saves, plugin teardown, toolchain, damaged input, metadata
 

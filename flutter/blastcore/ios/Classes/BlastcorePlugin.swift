@@ -72,37 +72,109 @@ final class SegaTexture: NSObject, FlutterTexture {
   }
 }
 
-/// AVAudioEngine source node pulling resampled PCM from the player.
+/// AVAudioEngine source node pulling resampled PCM from the player. The
+/// system stops the engine when another app interrupts the audio session (a
+/// call, Siri, an alarm), when the output route or its format changes
+/// (headphones, Bluetooth, AirPlay) and when the media services restart; the
+/// engine then starts again at the output's current rate, as Android reopens
+/// its stream. After an interruption the system does not ask to resume from,
+/// it starts when the app is next active.
 final class SegaAudio {
-  let engine = AVAudioEngine()
   let player: UnsafeMutableRawPointer
+  private var engine = AVAudioEngine()
+  private var source: AVAudioSourceNode?
   private var scratch = [Int16](repeating: 0, count: 8192)
+  private var observers: [NSObjectProtocol] = []
+  private var stopped = false
 
-  init?(player: UnsafeMutableRawPointer) {
+  init(player: UnsafeMutableRawPointer) {
     self.player = player
-    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-    try? AVAudioSession.sharedInstance().setActive(true)
+    let nc = NotificationCenter.default
+    let session = AVAudioSession.sharedInstance()
+    observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] n in
+      guard let info = n.userInfo,
+        let type = (info[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:)),
+        type == .ended
+      else { return }
+      let options = AVAudioSession.InterruptionOptions(rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+      if options.contains(.shouldResume) { self?.resume() }
+    })
+    observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      self?.resume()
+    })
+    observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] n in
+      guard let self = self, (n.object as? AVAudioEngine) === self.engine else { return }
+      self.start()
+    })
+    observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
+      // Every audio object is invalid now: start over with a new engine.
+      guard let self = self, !self.stopped else { return }
+      self.source = nil
+      self.engine = AVAudioEngine()
+      self.start()
+    })
+    start()
+  }
+
+  /// Start the engine if the system stopped it.
+  private func resume() {
+    if !stopped && !engine.isRunning { start() }
+  }
+
+  /// Connect a source node at the output's current rate and start the engine.
+  @discardableResult
+  private func start() -> Bool {
+    guard !stopped else { return false }
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playback, mode: .default)
+    try? session.setActive(true)
+    engine.stop()
+    if let old = source {
+      engine.detach(old)
+      source = nil
+    }
     let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-    guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2) else { return nil }
+    guard rate > 0, let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2) else { return false }
     smp_set_audio_rate(player, UInt32(rate))
     let node = AVAudioSourceNode(format: format) { [unowned self] _, _, frameCount, list -> OSStatus in
-      let frames = min(Int(frameCount), self.scratch.count / 2)
-      self.scratch.withUnsafeMutableBufferPointer { s in
-        _ = smp_read_audio(self.player, s.baseAddress, frames)
-        let bufs = UnsafeMutableAudioBufferListPointer(list)
-        for (ch, b) in bufs.enumerated() where ch < 2 {
-          let out = b.mData!.assumingMemoryBound(to: Float.self)
-          for i in 0..<frames { out[i] = Float(s[i * 2 + ch]) / 32768 }
-        }
-      }
+      self.render(Int(frameCount), list)
       return noErr
     }
     engine.attach(node)
     engine.connect(node, to: engine.mainMixerNode, format: format)
-    do { try engine.start() } catch { return nil }
+    source = node
+    do {
+      try engine.start()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /// Fill all `frames`, a scratch buffer at a time; what the player cannot
+  /// supply is silence.
+  private func render(_ frames: Int, _ list: UnsafeMutablePointer<AudioBufferList>) {
+    let bufs = UnsafeMutableAudioBufferListPointer(list)
+    scratch.withUnsafeMutableBufferPointer { s in
+      var done = 0
+      while done < frames {
+        let n = min(frames - done, s.count / 2)
+        let got = max(0, min(smp_read_audio(player, s.baseAddress, n), n))
+        for i in (got * 2)..<(n * 2) { s[i] = 0 }
+        for (ch, b) in bufs.enumerated() where ch < 2 {
+          guard let data = b.mData else { continue }
+          let out = data.assumingMemoryBound(to: Float.self)
+          for i in 0..<n { out[done + i] = Float(s[i * 2 + ch]) / 32768 }
+        }
+        done += n
+      }
+    }
   }
 
   func stop() {
+    stopped = true
+    observers.forEach(NotificationCenter.default.removeObserver)
+    observers.removeAll()
     engine.stop()
     smp_set_audio_rate(player, 0)
   }
