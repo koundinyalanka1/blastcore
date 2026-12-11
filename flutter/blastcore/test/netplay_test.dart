@@ -43,6 +43,28 @@ void main() {
     await guest.close();
   });
 
+  test('a rejected guest learns why', () async {
+    final sms = '${Directory.current.path}/../../tests/roms/sms_smoke.bin';
+    for (final (game, users, why) in [
+      (sms, 0, SegaNetRejection.game),
+      (rom, 1, SegaNetRejection.players),
+    ]) {
+      final host = SegaPlayer.open(rom, systemDir: dir.path)!;
+      final guest = SegaPlayer.open(game, systemDir: dir.path)!;
+      final port = host.hostNetplay(port: 0)!;
+      expect(guest.joinNetplay('127.0.0.1:$port', users: users), isTrue);
+      host.start();
+      guest.start();
+      await until(() => guest.netplay.state == SegaNetState.ended);
+      final g = guest.netplay;
+      expect((g.endReason, g.rejection), (SegaNetEndReason.rejected, why), reason: '$g');
+      expect(host.netplay.state, SegaNetState.connecting);
+      expect(host.netplay.rejection, isNull);
+      await host.close();
+      await guest.close();
+    }
+  });
+
   test('relayed packets carry a session', () async {
     final host = SegaPlayer.open(rom, systemDir: dir.path)!;
     final guest = SegaPlayer.open(rom, systemDir: dir.path)!;

@@ -495,6 +495,7 @@ fn netplay_compares_the_game_as_loaded() {
         } else {
             relay_until(&host, &guest, |_, g| g.state == 4);
             assert_eq!(guest.net_status().reason, netplay::REASON_REJECTED);
+            assert_eq!(guest.net_status().reject, netplay::REJECT_GAME);
             assert_eq!(host.net_status().state, 1, "host still waits");
         }
     }

@@ -79,11 +79,20 @@ enum { SMP_NET_IDLE = 0, SMP_NET_CONNECTING = 1, SMP_NET_SYNCING = 2, SMP_NET_RU
        SMP_NET_ENDED = 4 };
 enum { SMP_NET_REASON_NONE = 0, SMP_NET_REASON_TIMEOUT = 1, SMP_NET_REASON_LEFT = 2,
        SMP_NET_REASON_REJECTED = 3, SMP_NET_REASON_STOPPED = 4 };
+/* Why a session ended with SMP_NET_REASON_REJECTED (smp_net_info.reject):
+ * the host's build speaks another protocol version; it plays another game
+ * (or console); its session already has all its devices; the players asked
+ * for are taken (or none is free); or a state did not load (the host's, when
+ * joining, or a saved frame that a rollback needed). A host from before this
+ * field gives no reason: UNKNOWN. */
+enum { SMP_NET_REJECT_UNKNOWN = 0, SMP_NET_REJECT_VERSION = 1, SMP_NET_REJECT_GAME = 2,
+       SMP_NET_REJECT_FULL = 3, SMP_NET_REJECT_PLAYERS = 4, SMP_NET_REJECT_STATE = 5 };
 #define SMP_NET_DEFAULT_PORT 7845
 typedef struct {
     uint32_t state, peer, peers, users, delay, reason;
     uint64_t frame, rollbacks, rollback_frames, stalls;
     uint32_t syncs, desyncs, rtt_ms, port;
+    uint32_t reject;
 } smp_net_info;
 /* UDP host on `port` (0 = any), over IPv6 and IPv4; returns the bound port,
  * 0 on failure. */

@@ -54,6 +54,23 @@ pub const REASON_LEFT: u32 = 2;
 pub const REASON_REJECTED: u32 = 3;
 pub const REASON_STOPPED: u32 = 4;
 
+/// Why a session ended with [`REASON_REJECTED`] ([`Status::reject`]). The
+/// host's REJECT packet carries [`REJECT_VERSION`], [`REJECT_GAME`],
+/// [`REJECT_FULL`] or [`REJECT_PLAYERS`]; one from an earlier build carries
+/// none, which reads as [`REJECT_UNKNOWN`].
+pub const REJECT_UNKNOWN: u32 = 0;
+/// The host's build speaks another netplay protocol version.
+pub const REJECT_VERSION: u32 = 1;
+/// The host plays another game (or the same game as another console).
+pub const REJECT_GAME: u32 = 2;
+/// The session already has all its devices.
+pub const REJECT_FULL: u32 = 3;
+/// The players asked for are taken, or no player is free.
+pub const REJECT_PLAYERS: u32 = 4;
+/// A state did not load: the host's, when joining, or a saved frame that a
+/// rollback needed.
+pub const REJECT_STATE: u32 = 5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
     Connecting = 1,
@@ -105,6 +122,8 @@ pub struct Status {
     pub rtt_ms: u32,
     /// Local UDP port (0 for relayed sessions).
     pub port: u32,
+    /// With [`REASON_REJECTED`], why: a `REJECT_*` value.
+    pub reject: u32,
 }
 
 pub trait Transport: Send {
@@ -328,6 +347,7 @@ pub struct Session {
     devices: [u8; 2],
     phase: Phase,
     reason: u32,
+    reject: u32,
     tracks: Vec<Track>,
     links: Vec<Link>,
     frame: u32,
@@ -447,6 +467,7 @@ impl Session {
             devices: [0; 2],
             phase: Phase::Connecting,
             reason: REASON_NONE,
+            reject: REJECT_UNKNOWN,
             tracks: Vec::new(),
             links: Vec::new(),
             frame: 0,
@@ -498,6 +519,7 @@ impl Session {
             frame: self.frame as u64,
             rtt_ms: self.links.iter().map(|l| l.rtt_ms).max().unwrap_or(0),
             port: self.t.port() as u32,
+            reject: self.reject,
             ..self.stats
         }
     }
@@ -544,6 +566,14 @@ impl Session {
         self.reason = reason;
     }
 
+    /// End the session as rejected, for `why` (a `REJECT_*` value).
+    fn rejected(&mut self, why: u32) {
+        if self.phase != Phase::Ended {
+            self.reject = why;
+            self.end(REASON_REJECTED);
+        }
+    }
+
     /// Receive packets and drive the handshake, state transfer, resends and
     /// timeouts. Call every frame and while stalled.
     pub fn poll(&mut self, m: &mut Machine) {
@@ -575,7 +605,12 @@ impl Session {
         match kind {
             WELCOME if !self.host => self.on_welcome(&mut r),
             REJECT if !self.host => {
-                self.end(REASON_REJECTED);
+                // A reason this build does not know reads as unknown.
+                let why = match r.u8().map(u32::from) {
+                    Some(why @ REJECT_VERSION..=REJECT_PLAYERS) => why,
+                    _ => REJECT_UNKNOWN,
+                };
+                self.rejected(why);
                 Some(())
             }
             STATE if !self.host => self.on_state(&mut r, m),
@@ -610,25 +645,37 @@ impl Session {
         r: &mut Reader,
         m: &mut Machine,
     ) -> Option<()> {
-        let (version, want, game) = (r.u8()?, r.u8()?, r.u64()?);
+        let version = r.u8()?;
         if let Some(li) = li {
             self.links[li].last_rx = Instant::now();
             return Some(());
         }
+        // Another version's HELLO may differ after its version byte.
+        let (want, game) = if version == VERSION {
+            (r.u8()?, r.u64()?)
+        } else {
+            (0, 0)
+        };
         let taken = self.users.iter().fold(0, |a, &u| a | u);
         let mask = if want == 0 {
             1u8.checked_shl((!taken).trailing_zeros()).unwrap_or(0)
         } else {
             want
         };
-        let mismatch = game != 0 && self.game != 0 && game != self.game;
-        if self.phase != Phase::Connecting
-            || version != VERSION
-            || mismatch
-            || mask == 0
-            || mask & taken != 0
-        {
-            let reject = header(REJECT, 0);
+        let refuse = if version != VERSION {
+            Some(REJECT_VERSION)
+        } else if game != 0 && self.game != 0 && game != self.game {
+            Some(REJECT_GAME)
+        } else if self.phase != Phase::Connecting {
+            Some(REJECT_FULL)
+        } else if mask == 0 || mask & taken != 0 {
+            Some(REJECT_PLAYERS)
+        } else {
+            None
+        };
+        if let Some(why) = refuse {
+            let mut reject = header(REJECT, 0);
+            reject.u8(why as u8);
             self.send(ep, &reject);
             return Some(());
         }
@@ -694,7 +741,7 @@ impl Session {
                     }
                 }
                 if !m.load_state(&self.blob) {
-                    self.end(REASON_REJECTED);
+                    self.rejected(REJECT_STATE);
                     return None;
                 }
                 self.adopted = true;
@@ -911,11 +958,11 @@ impl Session {
             return;
         }
         let Some(pos) = self.states.iter().position(|s| s.0 == g) else {
-            return self.end(REASON_REJECTED);
+            return self.rejected(REJECT_STATE);
         };
         let (_, state) = self.states.drain(pos..).next().expect("found");
         if !m.load_state(&state) {
-            return self.end(REASON_REJECTED);
+            return self.rejected(REJECT_STATE);
         }
         self.stats.rollbacks += 1;
         self.stats.rollback_frames += (self.frame - g) as u64;

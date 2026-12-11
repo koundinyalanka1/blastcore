@@ -272,5 +272,5 @@ final class NetStatusStruct extends Struct {
   @Uint64()
   external int frame, rollbacks, rollbackFrames, stalls;
   @Uint32()
-  external int syncs, desyncs, rttMs, port;
+  external int syncs, desyncs, rttMs, port, reject;
 }

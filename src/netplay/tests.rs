@@ -223,6 +223,7 @@ fn mismatched_game_is_rejected_and_bye_ends_the_host() {
         host.poll(&mut m);
     }
     assert_eq!(guest.status().reason, REASON_REJECTED);
+    assert_eq!(guest.status().reject, REJECT_GAME);
     assert_eq!(host.phase(), Phase::Connecting);
 
     let mut guest = Session::join(t(1), 0, 1);
@@ -234,6 +235,121 @@ fn mismatched_game_is_rejected_and_bye_ends_the_host() {
     guest.end(REASON_STOPPED);
     host.poll(&mut m);
     assert_eq!(host.status().reason, REASON_LEFT);
+}
+
+/// The reason in the REJECT that `host` sends a new endpoint `ep` for
+/// `hello`, or None if it sends nothing.
+fn refusal(
+    host: &mut Session,
+    relay: &Mutex<Relay>,
+    ep: u32,
+    hello: &[u8],
+    m: &mut Machine,
+) -> Option<u32> {
+    host.handle(ep, hello, m);
+    let (to, reply) = relay.lock().unwrap().outbox.pop_front()?;
+    assert_eq!(to, ep);
+    assert_eq!(reply.len(), 7, "{reply:?}");
+    assert_eq!(reply[..6], header(REJECT, 0)[..]);
+    Some(reply[6] as u32)
+}
+
+fn hello(version: u8, want: u8, game: u64) -> Vec<u8> {
+    let mut w = header(HELLO, 0);
+    w.u8(version);
+    w.u8(want);
+    w.u64(game);
+    w
+}
+
+#[test]
+fn a_refused_guest_learns_why() {
+    let mut m = machine();
+    let relay = Arc::new(Mutex::new(Relay::default()));
+    let mut host = Session::host(Box::new(RelayTransport(relay.clone())), 2, 0, 1, 42);
+    let mut ask =
+        |host: &mut Session, ep: u32, hello: &[u8]| refusal(host, &relay, ep, hello, &mut m);
+    // Another version's HELLO is refused by its version byte alone, as its
+    // layout may differ after it (it used to get no answer at all).
+    assert_eq!(
+        ask(&mut host, 1, &hello(VERSION - 1, 0, 42)),
+        Some(REJECT_VERSION)
+    );
+    let mut short = header(HELLO, 0);
+    short.u8(VERSION + 1);
+    assert_eq!(ask(&mut host, 1, &short), Some(REJECT_VERSION));
+    assert_eq!(ask(&mut host, 1, &hello(VERSION, 0, 7)), Some(REJECT_GAME));
+    assert_eq!(
+        ask(&mut host, 1, &hello(VERSION, 1, 42)),
+        Some(REJECT_PLAYERS),
+        "player 1 is the host's"
+    );
+    assert_eq!(ask(&mut host, 1, &hello(VERSION, 0, 42)), None, "accepted");
+    assert_eq!(host.phase(), Phase::Syncing);
+    assert_eq!(ask(&mut host, 2, &hello(VERSION, 0, 42)), Some(REJECT_FULL));
+    assert_eq!(
+        ask(&mut host, 2, &hello(VERSION, 0, 7)),
+        Some(REJECT_GAME),
+        "the game comes first"
+    );
+    let mut all = Session::host(Box::new(RelayTransport(relay.clone())), 2, 0xff, 1, 42);
+    assert_eq!(
+        ask(&mut all, 1, &hello(VERSION, 0, 42)),
+        Some(REJECT_PLAYERS),
+        "no player is free"
+    );
+
+    // A guest reports the host's reason; one it does not know, and none (from
+    // an earlier build), read as unknown. Hosts do not send REJECT_STATE.
+    for (why, reads) in [
+        (&[2u8][..], REJECT_GAME),
+        (&[3], REJECT_FULL),
+        (&[], REJECT_UNKNOWN),
+        (&[5], REJECT_UNKNOWN),
+        (&[200], REJECT_UNKNOWN),
+    ] {
+        let relay = Arc::new(Mutex::new(Relay::default()));
+        let mut guest = Session::join(Box::new(RelayTransport(relay.clone())), 0, 42);
+        let mut reject = header(REJECT, 0);
+        reject.extend_from_slice(why);
+        relay.lock().unwrap().inbox.push_back((0, reject));
+        guest.poll(&mut m);
+        let s = guest.status();
+        assert_eq!((s.reason, s.reject), (REASON_REJECTED, reads), "{why:?}");
+    }
+
+    // A guest whose copy of the host's state does not load.
+    let relay = Arc::new(Mutex::new(Relay::default()));
+    let mut guest = Session::join(Box::new(RelayTransport(relay.clone())), 0, 42);
+    let mut welcome = header(WELCOME, 0);
+    welcome.extend_from_slice(&[1, 2, 1]);
+    welcome.extend_from_slice(&[1, 2, 0, 0]); // MAX_PEERS player masks
+    welcome.extend_from_slice(&[0, 0]);
+    welcome.u32(16);
+    let mut state = header(STATE, 0);
+    state.u32(0);
+    state.extend_from_slice(&[0xa5; 16]);
+    relay
+        .lock()
+        .unwrap()
+        .inbox
+        .extend([(0, welcome), (0, state)]);
+    guest.poll(&mut m);
+    let s = guest.status();
+    assert_eq!((s.reason, s.reject), (REASON_REJECTED, REJECT_STATE));
+}
+
+/// `smp_net_info` in include/sega_player.h and `NetStatusStruct` in the
+/// plugin's lib/src/bindings.dart lay the fields out in this order.
+#[test]
+fn the_status_struct_keeps_the_c_layout() {
+    use std::mem::{offset_of, size_of};
+    assert_eq!(offset_of!(Status, reason), 20);
+    assert_eq!(offset_of!(Status, frame), 24);
+    assert_eq!(offset_of!(Status, stalls), 48);
+    assert_eq!(offset_of!(Status, port), 68);
+    assert_eq!(offset_of!(Status, reject), 72);
+    assert_eq!(size_of::<Status>(), 80);
 }
 
 #[test]
