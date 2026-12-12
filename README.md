@@ -25,7 +25,7 @@ frontend pointer.
 
 ## Run it
 
-Use stable Rust 1.88+ and a working native linker. No BIOS, external ROM, window system or audio hardware is needed for the built-in demo.
+Use the latest stable Rust (1.100 or newer) and a working native linker. No BIOS, external ROM, window system or audio hardware is needed for the built-in demo.
 
 ```sh
 cargo run --locked --offline --quiet

@@ -405,6 +405,27 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-12 · The latest stable Rust
+
+At the user's request, Blastcore now builds and is checked with the latest
+stable Rust only. Host: Linux x86-64 with 4 CPUs, Rust 1.100.1.
+
+- **Minimum:** `rust-version` in `Cargo.toml` named the oldest release that built the crate. It now names 1.100, the latest stable release (1.100.1 is its point release). The README and `docs/SETUP.md` ask for the latest stable Rust, 1.100 or newer; Cargo refuses to build the crate with an older one, and the setup command, `rustup toolchain install stable`, also updates an older install.
+- **CI:** the `msrv` job, which checked that oldest release, is removed. The `check`, `flutter` and `mobile` jobs already install the latest stable Rust.
+- **Clippy:** lints gated on `rust-version` may now suggest anything stabilized up to 1.100; none fires.
+- **This host:** stable Rust was updated from 1.97.0 to 1.100.1 (`rustup update stable`), so `scripts/check.sh` and the other scripts, which call `cargo +stable`, run on 1.100.1.
+- **RetroPal:** its build scripts pin no Rust release and use the build host's. Once RetroPal's pin moves past this change, its build hosts need Rust 1.100 or newer; the current pin, `a824acc`, is unaffected.
+
+Limitation: when CI's stable moves past 1.100, nothing checks that 1.100 itself
+still builds the crate. Raise `rust-version` when the code needs a newer release.
+
+| Check | Observed result |
+| --- | --- |
+| `cargo +stable clippy --locked --offline --all-targets --all-features -- -D warnings` (Rust 1.100.1, `rust-version = "1.100"`) | Passed with no new lint. |
+| `bash scripts/check.sh` (Rust 1.100.1, Linux) | Passed: 234 default + 294 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
+| `bash scripts/check-mobile.sh host` (the host core through `Makefile.libretro`) | Passed: 25 symbols and the C ABI smoke test; the artifacts match RetroPal's packaging checks. |
+| `scripts/check-mobile.sh android ios`, `scripts/check-flutter.sh` | **not run**: no Android NDK or Xcode here. CI's `mobile` and `flutter` jobs build them with the latest stable Rust. |
+
 ### 2026-12-12 · A damaged pad timeout in a save state
 
 The save-state fuzzer of 2026-12-10 (a scratch harness, not in the repository)

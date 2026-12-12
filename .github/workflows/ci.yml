@@ -121,12 +121,3 @@ jobs:
           bash scripts/check-mobile.sh ${{ matrix.targets }} | tee "$RUNNER_TEMP/mobile.log"
           # Locally a missing toolchain is skipped; here it fails the job.
           if grep '^SKIP' "$RUNNER_TEMP/mobile.log"; then exit 1; fi
-  msrv:
-    # Keep in step with rust-version in Cargo.toml.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Rust 1.88
-        run: rustup toolchain install 1.88 --profile minimal
-      - name: Build every target and feature
-        run: cargo +1.88 check --locked --offline --all-targets --all-features

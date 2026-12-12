@@ -7,8 +7,8 @@ the next task, read [AGENTS.md](../AGENTS.md) and the
 
 ## Baseline toolchain
 
-The baseline needs stable Rust 1.88 or newer (edition 2024) through rustup,
-with rustfmt and Clippy, plus a C compiler:
+The baseline needs the latest stable Rust, 1.100 or newer (edition 2024),
+through rustup, with rustfmt and Clippy, plus a C compiler:
 
 | Host | C compiler |
 | --- | --- |
@@ -19,6 +19,9 @@ with rustfmt and Clippy, plus a C compiler:
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
 bash scripts/check.sh
 ```
+
+The same `rustup` command updates an older stable install; Cargo refuses to
+build the crate with a Rust older than its `rust-version`.
 
 The crate has no third-party dependencies, so once the toolchain is installed
 the baseline runs offline. It needs no ROM, BIOS, account, display or audio
