@@ -179,24 +179,24 @@ impl Blip {
     }
 }
 
-/// Fixed `DELAY`-sample stereo delay line that aligns non-BLEP audio sources
-/// (FM, DAC, CD) with the group delay of [`Blip`].
+/// Fixed `N`-sample stereo delay line. The default, `DELAY`, aligns a source
+/// without band-limited steps (the FM) with the group delay of [`Blip`].
 #[derive(Clone, Debug)]
-pub struct Delay {
-    buf: [(i32, i32); DELAY],
+pub struct Delay<const N: usize = DELAY> {
+    buf: [(i32, i32); N],
     pos: usize,
 }
 
-impl Default for Delay {
+impl<const N: usize> Default for Delay<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Delay {
+impl<const N: usize> Delay<N> {
     pub fn new() -> Self {
         Self {
-            buf: [(0, 0); DELAY],
+            buf: [(0, 0); N],
             pos: 0,
         }
     }
@@ -208,7 +208,7 @@ impl Delay {
     pub fn push(&mut self, sample: (i32, i32)) -> (i32, i32) {
         let out = self.buf[self.pos];
         self.buf[self.pos] = sample;
-        self.pos = (self.pos + 1) % DELAY;
+        self.pos = (self.pos + 1) % N;
         out
     }
 
@@ -224,7 +224,7 @@ impl Delay {
         for slot in &mut self.buf {
             *slot = (r.i32(), r.i32());
         }
-        self.pos = (r.u8() as usize) % DELAY;
+        self.pos = (r.u8() as usize) % N;
     }
 }
 

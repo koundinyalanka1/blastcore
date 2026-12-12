@@ -462,6 +462,94 @@ fn audio_mix_has_gpgx_levels_and_no_dc() {
 }
 
 #[test]
+fn state_of_version_18_loads_without_the_treble_filter() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    for v in [0x8f, 0x3f, 0x90] {
+        g.hw.psg.write(v); // a tone, so the filter has a history
+    }
+    for _ in 0..3 {
+        g.run_frame();
+    }
+    let bytes = |g: &Genesis| {
+        let mut w = StateWriter::new();
+        g.treble.save(&mut w);
+        g.cd_delay.save(&mut w);
+        w.buf
+    };
+    let fresh = Genesis::new(SMOKE, None).unwrap();
+    assert_ne!(bytes(&g), bytes(&fresh));
+    let mut old = g.save_state();
+    // The filter's history and the CD delay sit just before the sound clock's
+    // state.
+    let mut snd = StateWriter::new();
+    g.hw.snd.save(&mut snd);
+    let len = bytes(&g).len();
+    let at = old.len() - snd.buf.len() - len;
+    old.drain(at..at + len);
+    let mut h = Genesis::new(SMOKE, None).unwrap();
+    assert!(!h.load_state(&old), "a version 19 state needs the filter");
+    old[7] = 0x12;
+    assert!(h.load_state(&old));
+    assert_eq!(h.hw.ram, g.hw.ram);
+    assert_eq!(bytes(&h), bytes(&fresh));
+}
+
+#[test]
+fn sega_cd_audio_keeps_time_with_the_filtered_fm() {
+    // The PCM and CD-DA skip the treble filter but are held back by the same
+    // delay, so a PCM step and a DAC step made together leave together.
+    let boot = include_bytes!("../../tests/roms/scd_boot.bin");
+    let mut g = Genesis::new_cd(boot, None).unwrap();
+    g.hp.bypass = true; // the filter's delay alone: exact levels
+    g.hw.snd = SoundClock::new();
+    g.audio.clear();
+    let ym = |g: &mut Genesis, t: u32, reg: u8, v: u8| {
+        g.hw.line_cycle = t;
+        g.hw.z80_area_write(0xa0_4000, reg, false);
+        g.hw.z80_area_write(0xa0_4001, v, false);
+    };
+    ym(&mut g, 0, 0x2b, 0x80); // DAC on
+    ym(&mut g, 0, 0x2a, 0x80);
+    g.mix_audio(10 * YM_DIV);
+    ym(&mut g, 10 * YM_DIV, 0x2a, 0xff); // from sample 10
+    g.hw.scd.as_mut().unwrap().hw.pcm.out = (3000, -3000);
+    g.mix_audio(40 * YM_DIV);
+    let left: Vec<i16> = g.audio.iter().step_by(2).copied().collect();
+    let right: Vec<i16> = g.audio.iter().skip(1).step_by(2).copied().collect();
+    let at = 10 + MIX_DELAY;
+    let dac = 32 * ((127 * 64) >> 5);
+    assert_eq!(left[at] - left[at - 1], dac + 3000, "{left:?}");
+    assert_eq!(right[at] - right[at - 1], dac - 3000, "{right:?}");
+    // Nothing else moves once the first sample is out of the delay.
+    for (i, w) in left.windows(2).enumerate().skip(MIX_DELAY) {
+        assert!(i + 1 == at || w[0] == w[1], "{left:?}");
+    }
+}
+
+#[test]
+fn psg_tones_have_gpgx_treble() {
+    use crate::chips::treble::{GPGX_PSG_TONES, tone_amplitude};
+    for (period, want) in GPGX_PSG_TONES[0] {
+        let mut g = Genesis::new(SMOKE, None).unwrap();
+        g.hw.psg.write(0x80 | (period & 15) as u8);
+        g.hw.psg.write((period >> 4) as u8);
+        g.hw.psg.write(0x90);
+        g.audio.clear();
+        g.mix_audio(YM_DIV * 12_000);
+        let left: Vec<f64> = g
+            .audio
+            .iter()
+            .step_by(2)
+            .skip(4_000)
+            .map(|&s| s as f64)
+            .collect();
+        let freq = 3_579_545.0 / 32.0 / period as f64;
+        let db = 20.0 * (tone_amplitude(&left, freq, g.sample_rate()) / want).log10();
+        assert!(db.abs() < 0.25, "period {period}: {db:.2} dB from GPGX");
+    }
+}
+
+#[test]
 fn states_round_trip_and_reject_trailing_bytes() {
     let mut g = Genesis::new(SMOKE, None).unwrap();
     for _ in 0..3 {
@@ -492,7 +580,7 @@ fn sound_chips_run_to_each_access() {
     ym(&mut g, 0, 0x2a, 0xff);
     ym(&mut g, 2 * YM_DIV + 5, 0x2a, 0x00); // during sample 2: from sample 3
     ym(&mut g, 4 * YM_DIV, 0x2a, 0xff); // at sample 4's start: from sample 4
-    let delay = crate::chips::blip::DELAY as u32;
+    let delay = MIX_DELAY as u32;
     g.mix_audio((delay + 6) * YM_DIV);
     let left: Vec<i16> = g.audio.iter().step_by(2).copied().collect();
     // 9-bit DAC unit plus the ladder offset, five silent channels at +4 each.

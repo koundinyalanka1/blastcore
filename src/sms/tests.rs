@@ -553,6 +553,54 @@ fn psg_mix_has_gpgx_level_and_no_dc() {
 }
 
 #[test]
+fn psg_tones_have_gpgx_treble() {
+    use crate::chips::treble::{GPGX_PSG_TONES, tone_amplitude};
+    for (period, want) in GPGX_PSG_TONES[1] {
+        let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+        m.hw.psg.write(0x80 | (period & 15) as u8);
+        m.hw.psg.write((period >> 4) as u8);
+        m.hw.psg.write(0x90);
+        m.audio.clear();
+        m.clock_audio(SAMPLE_CYCLES * 12_000);
+        let left: Vec<f64> = m
+            .audio
+            .iter()
+            .step_by(2)
+            .skip(4_000)
+            .map(|&s| s as f64)
+            .collect();
+        let freq = 3_579_545.0 / 32.0 / period as f64;
+        let db = 20.0 * (tone_amplitude(&left, freq, m.sample_rate()) / want).log10();
+        assert!(db.abs() < 0.25, "period {period}: {db:.2} dB from GPGX");
+    }
+}
+
+#[test]
+fn state_of_version_12_loads_without_the_treble_filter() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    run(&mut m, 1);
+    for v in [0x8f, 0x3f, 0x90] {
+        m.hw.psg.write(v); // a tone, so the filter has a history
+    }
+    run(&mut m, 2);
+    let mut old = m.save_state();
+    old.truncate(old.len() - (treble::TAPS - 1) * 8 - (treble::DELAY * 8 + 1));
+    old[7] = 13;
+    let mut n = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    assert!(!n.load_state(&old), "a version 13 state needs the filter");
+    old[7] = 12;
+    assert!(n.load_state(&old));
+    assert_eq!(n.hw.ram, m.hw.ram);
+    let bytes = |t: &Treble| {
+        let mut w = StateWriter::new();
+        t.save(&mut w);
+        w.buf
+    };
+    assert_eq!(bytes(&n.treble), bytes(&Treble::new()));
+    assert_ne!(bytes(&m.treble), bytes(&Treble::new()));
+}
+
+#[test]
 fn state_of_version_7_loads_without_the_output_filter() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     run(&mut m, 3);
@@ -584,8 +632,18 @@ fn state_of_version_7_loads_without_the_output_filter() {
     leg.bool(old[tail_at + 134] != 0); // spr_ovr
     leg.u16(u16::from_le_bytes([old[tail_at + 137], old[tail_at + 138]])); // height
     old.splice(tail_at..tail_at + 139, leg.buf);
-    // Strip the boot-ROM flag, gg_io(4+6=10), fm_delay, psg_blip, and output filter(24).
-    old.truncate(old.len() - 1 - 10 - (blip::DELAY * 8 + 1) - (1 + 4 * 4 + blip::WIDTH * 8) - 24);
+    // Strip the treble filter, the FM's alignment delay, the boot-ROM flag,
+    // gg_io(4+6=10), fm_delay, psg_blip, and output filter(24).
+    old.truncate(
+        old.len()
+            - (treble::TAPS - 1) * 8
+            - (treble::DELAY * 8 + 1)
+            - 1
+            - 10
+            - (blip::DELAY * 8 + 1)
+            - (1 + 4 * 4 + blip::WIDTH * 8)
+            - 24,
+    );
     // Versions 6-8 keep a first-frame flag before the frame count and FM.
     let mut fm = StateWriter::new();
     m.hw.fm.save(&mut fm);

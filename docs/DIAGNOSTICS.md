@@ -80,8 +80,9 @@ balance errors between chips and timing errors. It ignores resampling,
 filtering above 16 kHz and a constant volume difference. The thresholds are
 provisional: they were set on Sonic the Hedgehog, Alex Kidd in Miracle World
 and Columns while the mixer still differed (see the 2026-12-04 log entries).
-The mixer now matches (M8s), so recalibrate them with `AUDIO_LOG`. The attack
-of a note can exceed the shape threshold on its own.
+The mixer now matches (M8s), and so does the treble response of the PSG and
+the YM2612 (`scripts/check-tones.sh`), so recalibrate them with `AUDIO_LOG`.
+The attack of a note can exceed the shape threshold on its own.
 
 **Controls.** Port 1 is a pad driven by a script that depends only on the
 frame number, so both cores always see the same input. RetroPad buttons map
@@ -227,6 +228,27 @@ compare byte fails the ignored test `cheats::tests::decodes_like_gpgx`. Only
 upper-case codes of the documented lengths are compared, because Blastcore also
 accepts lower case and pasted lists. How codes are *applied* differs on purpose;
 see `src/cheats.rs`.
+
+## Tone sweeps (`scripts/check-tones.sh`)
+
+`bash scripts/check-tones.sh [our-core-library]` plays two authored ROMs in
+both cores through `core_diff` with `WAV_DIR`. `tests/roms/sms_tones.asm`
+steps the Master System PSG through 17 tone periods, from 500 Hz to 16 kHz.
+`tests/roms/genesis_tones.s` does the same with the Mega Drive's PSG, then
+plays a YM2612 sine at the same frequencies. The script finds each tone by its
+zero-crossing rate, measures its fundamental in both outputs and prints the
+level in GPGX's output minus Blastcore's. It fails when one differs by more
+than `TOLERANCE` dB (default 0.3). The WAV files stay in `target/tones/`.
+
+GPGX renders the PSG and the YM2612 as band-limited steps at 44,100 Hz, and its
+step kernel rolls off the treble. Against Blastcore's unfiltered output, a
+tone was 2.2 dB quieter at 8 kHz and 5.8 dB quieter at 16 kHz.
+`src/chips/treble.rs` reproduces that response at Blastcore's native rates;
+with it, the largest difference is 0.17 dB (2026-12-11). Two sources skip the
+filter. GPGX renders the Sega CD's PCM and CD-DA without its band-limited
+kernel, so they only take the filter's delay, which keeps them in time with
+the PSG and FM. The YM2413 has no tone ROM yet, so its response has not been
+measured.
 
 ## Z80 instruction trace (Master System, Game Gear, SG-1000)
 

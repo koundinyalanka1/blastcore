@@ -266,7 +266,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | --- | --- | --- |
 | Complete | M0–M2 | 68000 core: all 261,894 ordinary SingleStepTests cases in state and cycles, and 19,394 of the 55,606 address-error cases (`SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored`). Remaining gaps: address-error frames, trace exceptions. |
 | Complete | M3–M6 | Genesis VDP, Z80, PSG, YM2612, controllers, cartridge mappers/SRAM. |
-| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). Video, audio and RAM are compared over 10,000 frames of scripted play (M8r), and the audio output matches GPGX's levels, filter, PSG and sound-chip timing (M8s–M8t). |
+| Complete, accuracy work ongoing | M7–M8 | Libretro core (AV, input, SRAM, save states, RA memory map) passes RetroArch and offline rcheevos checks. Mega Drive timing and rendering follow GPGX (M8d–M8q). Video, audio and RAM are compared over 10,000 frames of scripted play (M8r), and the audio output matches GPGX's levels, filter, PSG and sound-chip timing (M8s–M8t) and its treble response (2026-12-11). |
 | Complete | M9–M11 | SG-1000, Master System, Game Gear, Pico, Sega CD (BIOS user-supplied) and the peripherals listed above. |
 | Complete, device validation partial | M13 | Threaded player, Flutter plugin, local 8-player and online rollback netplay. Android/Android TV emulator validated; iOS simulator build passed on macOS but has not been run; app builds now happen in RetroPal; no real controllers or cross-device netplay tested. |
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
@@ -352,13 +352,14 @@ container, whose TSV was not kept):
 | Master System, audit Phases 1–5 (`hb_p5`) | 65 | 43 | 46 | 50 | 45 | +0.2 dB |
 | Mega Drive, triage Slices 1–5 + M14h (`hb_s5`) | 62 | 46 | 54 | 52 | 51 | +0.2 dB |
 | Master System, triage Slices 1–5 + M14h (`hb_s5`) | 65 | 43 | 46 | 51 | 45 | +0.1 dB |
-| Mega Drive, review follow-ups (`hb_rf`, 2026-12-11) | 62 | **47** | **55** | **53** | **52** | +0.2 dB |
-| Master System, review follow-ups (`hb_rf`, 2026-12-11) | 65 | **43** | **46** | **51** | **45** | +0.1 dB |
+| Mega Drive, review follow-ups (`hb_rf`, 2026-12-11) | 62 | 47 | 55 | 53 | 52 | +0.2 dB |
+| Master System, review follow-ups (`hb_rf`, 2026-12-11) | 65 | 43 | 46 | 51 | 45 | +0.1 dB |
+| Mega Drive, treble response (`hb_tr`, 2026-12-11) | 62 | **48** | **55** | **54** | **52** | 0.0 dB |
+| Master System, treble response (`hb_tr`, 2026-12-11) | 65 | **45** | **46** | **53** | **45** | 0.0 dB |
 
 With a `gpgx-parity` build ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)),
-118 of the 127 match GPGX on every frame (`hb_par`, 2026-12-11). With the
-68000 address-error change of that day, `pingouinbleu` and `returntogenesis`
-match too (each run alone).
+123 of the 127 match GPGX on every frame (`hb_trp`, 2026-12-11, with the
+treble filter; 118 in `hb_par`, before it and the 68000 address-error change).
 
 ### Next steps for later sessions (ordered)
 
@@ -383,8 +384,9 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - SMS qualification titles: `Micro Machines (Europe)` (`v@242 r@251`), `Ys - The Vanished Omens (USA)` (`a@15 r@303`), `Phantasy Star (USA) (Rev-A)` (`r@1660`, `v=0`).
    - Also check the open M8u items (`2048 (grz)`, `Gau Dream`, `cix` audio@1374, SMS1 sprite zoom hardware rule) and rerun `scripts/check-controls.sh` (`SAMPLE=160`).
 4. **Mega Drive and 8-bit audio-only clusters (700 MD, 22 SMS, 9 GG, 1 SG):**
-   - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames); recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
-   - Homebrew that still differs in audio with a `gpgx-parity` build (2026-12-11): Mega Drive `asciiwar` (`a=31@3647`) and `projectmd` (`a=63@568`, the hi-hat at the threshold); Master System `nanowars8k` (`a=35@972`), `blockquest` (`a=7@4547`) and `gotris` (`a=4@3871`).
+   - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames). The treble filter of 2026-12-11 removed a level difference above a few kHz on every system, so see which remain in the next commercial sweep (item 6) before you recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
+   - Homebrew that still differs in audio with a `gpgx-parity` build (`hb_trp`, 2026-12-11): Mega Drive `asciiwar` (`a=19@3648`) and Master System `blockquest` (`a=1@7070`). In `asciiwar`, an instrument keyed on channels 3 and 4 in frame 3636 (FB 5, algorithm 0; operator 2 DT 7 MUL 3, operator 3 DT 5 MUL 0, operator 4 SL 15 and D2R 29; written with bit 7 set in some registers, which both cores ignore) has harmonics up to 12 dB off GPGX's at the same levels. Both cores receive the same YM2612 writes at the same master clocks (scratch write logs, 2026-12-11), so compare the two operators' phase increments, envelopes and outputs sample by sample from that key-on.
+   - Measure the YM2413 as `scripts/check-tones.sh` measures the PSG and the YM2612 (a tone ROM); its treble skips the filter and is estimated at 1.2 dB above GPGX's at 8 kHz.
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with homebrew ROMs (2026-12-11), a Mega Drive frame takes 3.3 to 3.5 times GPGX's and a Master System frame 2.4 to 2.6 times. The 2026-12-05 figures, about 2.2 and 5 times, came from Apple silicon and commercial games, before the Master System's `Sms::access` change and Mode 4 renderer (2026-12-10 review follow-ups), so compare ratios only on one host.
@@ -402,6 +404,56 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-11 · GPGX's treble response
+
+In the homebrew sweep Blastcore's audio came out 0.1 to 0.2 dB louder than
+GPGX's on average, and several ROMs differed on bright sounds, such as the
+hi-hat of `projectmd` at the 3 dB threshold. Tone sweeps found the cause: GPGX
+plays high notes more quietly. Host: Linux x86-64 with 4 CPUs, Rust 1.97.0,
+GPGX `51348f6`.
+
+- **Cause:** the harness runs GPGX with its optional low-pass off (`audio_filter`, which RetroPal also leaves off), so the difference is in GPGX's output stage. GPGX renders each PSG and YM2612 change as a band-limited step in a 44,100 Hz buffer (`blip_add_delta`, for its high-quality PSG and FM), and that step kernel rolls off the treble. Blastcore's band-limited PSG steps keep the treble, and it outputs the YM2612 at the chip's own rate.
+- **Measurement:** two new ROMs play tone sweeps. `tests/roms/sms_tones.asm` steps the Master System PSG through 17 periods, from 500 Hz to 16 kHz; `tests/roms/genesis_tones.s` does the same with the Mega Drive's PSG, then plays a YM2612 sine (algorithm 7, one operator) at the same frequencies. `scripts/build-roms.sh` builds both. `scripts/check-tones.sh` plays them in both cores through `core_diff`, finds each tone by its zero-crossing rate and compares the levels of its fundamental ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#tone-sweeps-scriptscheck-tonessh)). GPGX's level less Blastcore's:
+
+  | Tone | 4 kHz | 8 kHz | 11.2 kHz | 16 kHz |
+  | --- | --- | --- | --- | --- |
+  | Mega Drive PSG or FM | −0.73 dB | −2.03 dB | −3.18 dB | −5.23 dB |
+  | Master System PSG | −0.76 dB | −2.16 dB | −3.45 dB | −5.80 dB |
+
+  On the Mega Drive the PSG and the FM differ by the same amount, within 0.14 dB, so one filter serves both.
+- **Filter:** `src/chips/treble.rs` is a symmetric 9-tap filter in integer arithmetic, so every platform produces the same samples. Its two tap sets are least-squares fits to that response at each system's native NTSC rate: 53,267 Hz for the Mega Drive's PSG and FM mix, 44,744 Hz for the PSG of the Master System, Game Gear and SG-1000. It delays them by 4 samples. With it, the largest difference over the 51 tones is 0.17 dB, against 5.79 dB before. The filter keeps its last 8 inputs twice over in a ring, so they always form one run and a new input moves nothing. A first version that shifted them took 5.8 to 6.2 ns per stereo sample in a scratch benchmark; the ring takes 3.8 to 4.4 ns, with the same output. A Master System frame takes 4 to 5% longer (`astroforce.sms`: 0.159 to 0.165 ms with video, 0.098 to 0.103 ms without); on the Mega Drive the change is within the run-to-run spread (`cavestory.bin`: 1.151 to 1.145 ms).
+- **Sources that skip it:** GPGX renders the Sega CD's PCM and CD-DA without its band-limited kernel, so they skip the filter. They pass through a delay line of the same length instead (19 samples, with the PSG's), so they stay in step with the PSG and FM as before. The YM2413 skips the filter too: Blastcore averages it over each output sample, which already loses some treble, and there is no tone ROM for it yet.
+- **Save states:** Mega Drive version 19 (217 bytes more: the filter's history and the Sega CD delay line) and Master System version 13 (97 bytes more: the filter's history and the FM's matching delay). Older states load with them cleared.
+- **The bypass for tests** (`DcBlock::bypass`, which checks the raw mix) now applies `treble::FLAT`, the filter's delay without filtering, so each source keeps its timing there too.
+- **Damaged states:** the filter sums in 64 bits, and the mixers' arithmetic now wraps, as the band-limiter's and the DC blocker's does, so a damaged save state cannot panic a debug build there. A mutation fuzzer that damaged the end of save states found no panic in the audio path; it found one in the pad timeout (the entry "A damaged pad timeout in a save state").
+- **Homebrew set, 10,000 frames each, default build (`hb_tr`, against `hb_rf`):** 93 of 127 identical in video, audio and RAM, against 90: `fixitfelixjr`, `gotris` and `nanowars8k` now match on every frame. 107 match in audio (104 before); video (101) and RAM (97) are unchanged. 19 ROMs have fewer differing audio frames (`projectmd` 383 to 263, first at frame 1371 instead of 569; `asciiwar` 31 to 19), none has more, and no ROM diverges earlier. The mean level difference fell from +0.2 dB (Mega Drive) and +0.1 dB (Master System) to 0.0 dB.
+- **`gpgx-parity` build (`hb_trp`, against `hb_par`):** 123 of 127 identical, against 118 (60 of 62 Mega Drive, 63 of 65 Master System; 125 each in video, in audio and in RAM). `projectmd`, `gotris` and `nanowars8k` match since the filter, `pingouinbleu` and `returntogenesis` since the 68000 address-error change. Still differing: `scorpionilluminati` and `io.sms` (deliberate differences the feature does not reproduce), `asciiwar` (19 audio frames; see the limitations) and `blockquest` (1 audio frame, 7,070; 7 from frame 4,547 before).
+
+Regressions:
+- `chips::treble::tests::responses_follow_gpgx_measured_against_blastcore` (each tap set's response within 0.25 dB of the measured table, and within 0.02 dB of flat at 500 Hz), `a_level_passes_exactly_after_the_delay` (also `FLAT`, sample for sample), `output_is_the_direct_convolution_across_save_and_load` (random input with extreme values, saved and loaded every 50 samples, against a plain convolution with each tap set) and `a_damaged_state_cannot_overflow`.
+- `genesis::tests::psg_tones_have_gpgx_treble` and `sms::tests::psg_tones_have_gpgx_treble`: full-volume PSG tones at 499 Hz and 11.2 kHz come out within 0.25 dB of their level in GPGX's output. With the filter forced off, the 11.2 kHz tone is 3.18 dB too loud on the Mega Drive and 3.45 dB on the Master System.
+- `genesis::tests::sega_cd_audio_keeps_time_with_the_filtered_fm`: a PCM step and a DAC step made together leave the mixer together. It fails with the PCM undelayed or delayed only by the PSG's 15 samples.
+- `genesis::tests::state_of_version_18_loads_without_the_treble_filter` and `sms::tests::state_of_version_12_loads_without_the_treble_filter`.
+
+Limitations:
+- The YM2413 has not been measured. The measured PSG response and the two cores' FM resampling put Blastcore's YM2413 about 1.2 dB brighter than GPGX's at 8 kHz and 2 dB at 16 kHz.
+- The tap sets are fitted at the NTSC rates; the PAL rates, 0.9% lower, were not measured. The Sega CD's PCM and CD-DA were not measured either.
+- The filter reproduces GPGX's resampler, not a console's analog output.
+- `asciiwar` still differs, in the timbre of one YM2612 instrument rather than in the output stage: from its key-on in frame 3636, the harmonics of the notes it plays on channels 3 and 4 (311 and 467 Hz) differ from GPGX's by up to 12 dB while the levels agree. A scratch write log in each core shows both receive the same 227,836 YM2612 writes at the same master clocks, so the difference is in the synthesis (continuation point, item 4).
+
+| Check | Observed result |
+| --- | --- |
+| `bash scripts/check-tones.sh` (release build of this tree, GPGX `51348f6`) | Passed: the largest difference over the 51 tones is 0.17 dB. With the build before the filter (`target/exact/base-14a456d.so`): 5.79 dB, exit 1. |
+| `QUIET=1 BASE=hb_rf bash scripts/sweep-gpgx.sh local-media/roms 10000 hb_tr` | 93/127 identical (Mega Drive 48/62, Master System 45/65), video 101, audio 107, RAM 97, 0 failed, 0.0 dB (+0.16 and +0.13 dB in `hb_rf`). 19 ROMs have fewer differing audio frames, none more; none diverges earlier. |
+| `gpgx-parity` sweep (`cargo build --release --offline --features libretro,gpgx-parity --lib --target-dir target/parity`), `BASE=hb_par`, tag `hb_trp` | 123/127 identical (60/62, 63/65), video, audio and RAM 125 each, 0 failed, 0.0 dB; none diverges earlier. |
+| `BASE=14a456d bash scripts/check-exact.sh local-media/roms 10000` | 111 of 127 differ, in audio only: the 62 Mega Drive ROMs from frame 1 and 49 Master System ROMs. None differs in video, memory or length. The other 16, all Master System, are identical. |
+| `core_hash` over 1,000 frames of the 127 ROMs, the shifting filter against the ring | Identical on every frame of every ROM. |
+| `target/exact/core_bench <library> <rom> 3000`, 7 runs alternating `14a456d`, the shifting filter and the ring; medians | With video, ms per frame: `astroforce.sms` 0.159, 0.168, 0.165; `cavestory.bin` 1.151, 1.179, 1.145. Without: 0.098, 0.109, 0.103 and 0.826, 0.851, 0.755 (the Mega Drive figures vary by up to 0.4 ms between runs). States: Mega Drive 208,277 → 208,494 bytes, Master System 58,455 → 58,552. |
+| The new tests against mutations | `psg_tones_have_gpgx_treble` fails with the filter off (3.18 and 3.45 dB); `sega_cd_audio_keeps_time_with_the_filtered_fm` fails with the PCM undelayed or delayed 15 samples; `output_is_the_direct_convolution_across_save_and_load` fails with the history saved in the ring's order rather than oldest first. |
+| Mutation fuzzer with overflow checks (scratch harness), the last 3,000 bytes of states damaged, 1,500 per system | 7,226 damaged states loaded and run (Mega Drive 1,277, Pico 1,256, Sega CD 1,462, Master System 1,083, Game Gear 1,098, SG-1000 1,050): no panic in the audio path. One panic elsewhere, `src/genesis/io.rs:202` (add with overflow, a Pico state), fixed in the entry "A damaged pad timeout in a save state". |
+| `bash scripts/check.sh` (Rust 1.97.0, Linux); `cargo +1.100.1 clippy --all-targets --all-features -- -D warnings` | Passed: 233 default + 293 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh` | **not run**: no build, export, option or C ABI change. |
 
 ### 2026-12-11 · 68000 `CHK` trap time and the `STOP` vectors
 

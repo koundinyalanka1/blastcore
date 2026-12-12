@@ -14,6 +14,7 @@ use crate::chips::{
     dc_block::DcBlock,
     psg,
     psg::Psg,
+    treble::{self, Treble},
     ym2413::Ym2413,
 };
 use crate::cpu::z80::{Z80, Z80Bus};
@@ -37,8 +38,9 @@ pub(crate) fn power_on_mclk(total_lines: u16, pal: bool) -> u32 {
 }
 /// Version 6 had no FM, version 7 no output filter, version 8 no EEPROM or
 /// Z80 MEMPTR, version 9 no band-limited PSG, version 10 single-slot VDP
-/// sprites and no Game Gear I/O registers.
-const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0c";
+/// sprites and no Game Gear I/O registers, version 11 no boot-ROM flag,
+/// version 12 no treble filter.
+const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0d";
 
 const GG_IO_RESET: [u8; 6] = [0x00, 0x7f, 0xff, 0x00, 0xff, 0x00];
 
@@ -1169,6 +1171,11 @@ pub struct Sms {
     fm_sum: i32,
     psg_blip: Blip,
     fm_delay: Delay,
+    /// GPGX's treble response for the PSG; only its delay when `hp` is
+    /// bypassed.
+    treble: Treble,
+    /// Holds the FM back by the treble filter's delay.
+    fm_align: Delay<{ treble::DELAY }>,
     pause: bool,
     /// The AC-coupled output stage.
     pub hp: DcBlock,
@@ -1401,6 +1408,8 @@ impl Sms {
             fm_sum: 0,
             psg_blip: Blip::new(),
             fm_delay: Delay::new(),
+            treble: Treble::new(),
+            fm_align: Delay::new(),
             pause: false,
             hp: DcBlock::new(0),
             audio: Vec::new(),
@@ -1467,6 +1476,8 @@ impl Sms {
         self.fm_sum = 0;
         self.psg_blip.clear();
         self.fm_delay.clear();
+        self.treble.clear();
+        self.fm_align.clear();
         self.pause = false;
         self.audio.clear();
         h.psg = if h.model == Model::Sg1000 {
@@ -1655,7 +1666,15 @@ impl Sms {
             }
             if self.sample_cyc >= SAMPLE_CYCLES {
                 self.sample_cyc -= SAMPLE_CYCLES;
-                let (mut l, mut r) = self.psg_blip.step();
+                let (bl, br) = self.psg_blip.step();
+                // The YM2413 skips the filter: Blastcore averages its samples
+                // over each output sample, which already loses some treble.
+                let taps = if self.hp.bypass {
+                    &treble::FLAT
+                } else {
+                    &treble::MASTER_SYSTEM
+                };
+                let (mut l, mut r) = self.treble.output(taps, bl, br);
                 let h = &self.hw;
                 let fm_in = if h.fm_enabled && h.audio_control & 1 != 0 {
                     psg::to_mix(self.fm_sum / SAMPLE_CYCLES as i32)
@@ -1663,6 +1682,7 @@ impl Sms {
                     0
                 };
                 let (fm, _) = self.fm_delay.push((fm_in, 0));
+                let (fm, _) = self.fm_align.push((fm, 0));
                 if h.fm_enabled {
                     let mute_psg = if h.mark3 {
                         h.audio_control & 1 != 0
@@ -1672,8 +1692,10 @@ impl Sms {
                     if mute_psg {
                         (l, r) = (0, 0);
                     }
-                    l += fm;
-                    r += fm;
+                    // The sums wrap, as a release build's do, so that levels
+                    // from a damaged save state cannot panic a debug build.
+                    l = l.wrapping_add(fm);
+                    r = r.wrapping_add(fm);
                 }
                 self.fm_sum = 0;
                 let (ol, or) = self.hp.output(l, r);
@@ -1730,6 +1752,8 @@ impl Sms {
         self.fm_delay.save(&mut w);
         w.bytes(&h.gg_io);
         w.bool(h.bios);
+        self.treble.save(&mut w);
+        self.fm_align.save(&mut w);
         w.buf
     }
 
@@ -1750,7 +1774,7 @@ impl Sms {
             Some(m) if m[..7] == STATE_MAGIC[..7] => m[7],
             _ => return false,
         };
-        if !(6..=12).contains(&version) {
+        if !(6..=13).contains(&version) {
             return false;
         }
         let legacy = version == 6;
@@ -1840,6 +1864,12 @@ impl Sms {
             r.bytes_into(&mut next.hw.gg_io);
         }
         next.hw.bios = version >= 12 && r.bool();
+        next.treble.clear();
+        next.fm_align.clear();
+        if version >= 13 {
+            next.treble.load(&mut r);
+            next.fm_align.load(&mut r);
+        }
         if r.bad
             || (!r.at_end() && !(allow_zero_pad && r.trailing_zero()))
             || next.debt > 313 * LINE_CYCLES

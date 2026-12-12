@@ -6,10 +6,11 @@ pub mod svp;
 pub mod vdp;
 
 use crate::chips::{
-    blip::{Blip, Delay},
+    blip::{self, Blip, Delay},
     dc_block::DcBlock,
     psg,
     psg::Psg,
+    treble::{self, Treble},
     ym2612::Ym2612,
 };
 use crate::cpu::{
@@ -29,12 +30,17 @@ const YM_DIV: u32 = 7 * 144;
 /// Master clocks per YM2612 internal clock.
 const YM_CLK: u32 = 7 * 6;
 const PSG_DIV: u32 = 15 * 16;
-const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x12";
-/// Earlier versions: 17 without the multi-game mapper's page,
+/// Samples by which the mix lags the sound chips: the PSG's band-limited steps
+/// (and the FM's matching delay), then the treble filter.
+const MIX_DELAY: usize = blip::DELAY + treble::DELAY;
+const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x13";
+/// Earlier versions: 18 without the treble filter's history and the Sega
+/// CD's audio delay, 17 also without the multi-game mapper's page,
 /// 16 also without I2C EEPROM / J-Cart state,
 /// 15 without band-limited PSG and full YM2612 state,
 /// 14 also without the Z80 MEMPTR, 13 also without the sound clock,
 /// 12 also without the output filter.
+const STATE_MAGIC_12: &[u8; 8] = b"SMGEN\x00\x00\x12";
 const STATE_MAGIC_11: &[u8; 8] = b"SMGEN\x00\x00\x11";
 const STATE_MAGIC_10: &[u8; 8] = b"SMGEN\x00\x00\x10";
 const STATE_MAGIC_0F: &[u8; 8] = b"SMGEN\x00\x00\x0f";
@@ -57,7 +63,7 @@ struct SoundClock {
     /// End of the output sample whose PSG transitions are being band-limited.
     psg_end: u32,
     psg_blip: Blip,
-    /// Delays FM/CD output by `blip::DELAY` samples so it stays phase-aligned with `psg_blip`.
+    /// Delays FM output by `blip::DELAY` samples so it stays phase-aligned with `psg_blip`.
     fm_delay: Delay,
     /// Samples of each chip waiting for the other's.
     ym_out: VecDeque<(i32, i32)>,
@@ -1013,6 +1019,12 @@ pub struct Genesis {
     pub hw: Hw,
     cpu_mclk: u32,
     z80_mclk: u32,
+    /// GPGX's treble response for the PSG and FM; only its delay when `hp`
+    /// is bypassed.
+    treble: Treble,
+    /// Holds the Sega CD's PCM and CD-DA back by the PSG and FM's delay,
+    /// since they skip the filter.
+    cd_delay: Delay<MIX_DELAY>,
     /// The AC-coupled output stage.
     pub hp: DcBlock,
     pub audio: Vec<i16>,
@@ -1102,6 +1114,8 @@ impl Genesis {
             hw,
             cpu_mclk: 0,
             z80_mclk: 0,
+            treble: Treble::new(),
+            cd_delay: Delay::new(),
             hp: DcBlock::new(0),
             audio: Vec::with_capacity(2048),
             frames: 0,
@@ -1195,6 +1209,8 @@ impl Genesis {
         let bypass = self.hp.bypass;
         self.hp = DcBlock::new(self.sample_rate() as u32);
         self.hp.bypass = bypass;
+        self.treble.clear();
+        self.cd_delay.clear();
         self.hw.z80_busreq = false;
         self.hw.z80_reset = true;
         self.hw.z80_bank = 0;
@@ -1438,20 +1454,38 @@ impl Genesis {
         self.hw.ym_to(t);
         self.hw.psg_to(t);
         let rate = self.sample_rate() as u32;
+        let taps = if self.hp.bypass {
+            &treble::FLAT
+        } else {
+            &treble::MEGA_DRIVE
+        };
+        // The sums wrap, as a release build's do, so that levels from a
+        // damaged save state cannot panic a debug build.
+        let add = |(a, b): (i32, i32), (c, d): (i32, i32)| (a.wrapping_add(c), b.wrapping_add(d));
         let snd = &mut self.hw.snd;
         while !snd.ym_out.is_empty() && !snd.psg_out.is_empty() {
             let (fl, fr) = snd.ym_out.pop_front().unwrap_or_default();
-            let (pl, pr) = snd.psg_out.pop_front().unwrap_or_default();
-            let (cl, cr) = self.hw.scd.as_mut().map_or((0, 0), |s| {
-                let (dl, dr) = s.hw.cd.cdda_sample(rate);
-                (s.hw.pcm.out.0 + dl, s.hw.pcm.out.1 + dr)
-            });
+            let psg = snd.psg_out.pop_front().unwrap_or_default();
             // GPGX's levels, measured: 32 per YM2612 DAC step, 4,200 per PSG
-            // channel at full volume (ROADMAP, 2026-12-04 audio entry). The
-            // Sega CD's PCM and CD-DA mix 1:1 with them as 16-bit samples
-            // (GPGX `pcm_run`, `cdd_read_audio`, `blip_mix_samples`).
-            let (dl, dr) = snd.fm_delay.push((fl * 32 + cl, fr * 32 + cr));
-            let (l, r) = self.hp.output(dl + pl, dr + pr);
+            // channel at full volume (ROADMAP, 2026-12-04 audio entry).
+            let fm = snd
+                .fm_delay
+                .push((fl.wrapping_mul(32), fr.wrapping_mul(32)));
+            let (l, r) = add(fm, psg);
+            let mix = self.treble.output(taps, l, r);
+            // The Sega CD's PCM and CD-DA mix 1:1 with them as 16-bit samples
+            // (GPGX `pcm_run`, `cdd_read_audio`, `blip_mix_samples`). GPGX
+            // renders them without the band-limited kernel whose response the
+            // filter reproduces, so they skip it but keep its delay.
+            let cd = match self.hw.scd.as_mut() {
+                Some(s) => {
+                    let da = s.hw.cd.cdda_sample(rate);
+                    self.cd_delay.push(add(s.hw.pcm.out, da))
+                }
+                None => (0, 0),
+            };
+            let (l, r) = add(mix, cd);
+            let (l, r) = self.hp.output(l, r);
             self.audio.push(l);
             self.audio.push(r);
         }
@@ -1626,6 +1660,8 @@ impl Genesis {
             s.save(&mut w);
         }
         self.hp.save(&mut w);
+        self.treble.save(&mut w);
+        self.cd_delay.save(&mut w);
         self.hw.snd.save(&mut w);
         if let Some(s) = &self.hw.svp {
             s.save(&mut w);
@@ -1646,7 +1682,8 @@ impl Genesis {
 
     fn load_state_inner(&mut self, data: &[u8], allow_zero_pad: bool) -> bool {
         let version = match &data[..data.len().min(8)] {
-            m if m == STATE_MAGIC => 18,
+            m if m == STATE_MAGIC => 19,
+            m if m == STATE_MAGIC_12 => 18,
             m if m == STATE_MAGIC_11 => 17,
             m if m == STATE_MAGIC_10 => 16,
             m if m == STATE_MAGIC_0F => 15,
@@ -1733,6 +1770,12 @@ impl Genesis {
         if version >= 13 {
             hp.load(&mut r);
         }
+        let mut treble = Treble::new();
+        let mut cd_delay = Delay::new();
+        if version >= 19 {
+            treble.load(&mut r);
+            cd_delay.load(&mut r);
+        }
         let mut snd = SoundClock::new();
         if version >= 16 {
             (snd.ym_next, snd.psg_next) = (clocks[2], clocks[3]);
@@ -1772,6 +1815,8 @@ impl Genesis {
         self.hw.psg = psg;
         self.hw.ym = ym;
         self.hp = hp;
+        self.treble = treble;
+        self.cd_delay = cd_delay;
         self.hw.snd = snd;
         (self.hw.ym_busy, self.hw.frame_mclk) = (ym_busy, frame_mclk);
         let (buttons, jcart_pads) = (self.hw.io.buttons, self.hw.io.jcart_pads);
