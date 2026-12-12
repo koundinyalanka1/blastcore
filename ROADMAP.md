@@ -426,7 +426,8 @@ still builds the crate. Raise `rust-version` when the code needs a newer release
 | `cargo +stable clippy --locked --offline --all-targets --all-features -- -D warnings` (Rust 1.100.1, `rust-version = "1.100"`) | Passed with no new lint. |
 | `bash scripts/check.sh` (Rust 1.100.1, Linux) | Passed: 234 default + 294 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
 | `bash scripts/check-mobile.sh host` (the host core through `Makefile.libretro`) | Passed: 25 symbols and the C ABI smoke test; the artifacts match RetroPal's packaging checks. |
-| `scripts/check-mobile.sh android ios`, `scripts/check-flutter.sh` | **not run**: no Android NDK or Xcode here. CI's `mobile` and `flutter` jobs build them with the latest stable Rust. |
+| `scripts/check-mobile.sh android ios`, `scripts/check-flutter.sh` | **not run** here: no Android NDK or Xcode. CI's `mobile` and `flutter` jobs build them with the latest stable Rust (next row). |
+| CI `baseline` workflow on `717f836`, the push of this work to `main` ([run 48961138217](https://github.com/koundinyalanka1/blastcore/actions/runs/48961138217)) | Passed: `check`, `flutter` and `mobile` on `ubuntu-latest` and `macos-latest`. The Ubuntu `check` job ran rustc 1.100.1 and passed 234 default + 294 all-feature lib tests. |
 
 ### 2026-12-12 · A damaged pad timeout in a save state
 
