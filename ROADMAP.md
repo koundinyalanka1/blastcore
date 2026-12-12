@@ -272,7 +272,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
 | In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h), the SVP for Virtua Racing (M14i), and a halved Mega Drive frame time and the render skip for skipped frames (M14k). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Open: M14i/j/l parity work, the M14k double field and overclock, and M14o release qualification ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
-**Handoff (2026-12-04):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
+**Handoff (updated 2026-12-12):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
 
 **Current priority: M14.** Continue
@@ -363,11 +363,13 @@ treble filter; 118 in `hb_par`, before it and the 68000 address-error change).
 
 ### Next steps for later sessions (ordered)
 
-Work one accepted slice at a time, keep `BASE=hb_s5` (homebrew) and `BASE=tset2`
-(commercial) for regression checks, and record each slice in the log below. The
+Work one accepted slice at a time, compare sweeps with the newest base of each
+set (homebrew: `hb_tr`, or `hb_trp` for a `gpgx-parity` build, both 2026-12-11
+on Linux, `hb_s5` on the macOS host; commercial: `tset2`), and record each
+slice in the log below. The
 Phase 1–5 audit and the `tset1` triage (Slices 1–5 + M14h) reached `main` in
-`d261e77`; the 2026-12-10 and 2026-12-11 log entries were merged into `main`
-on 2026-12-11. For changes that must not alter the output
+`d261e77`; the log entries of 2026-12-10 to 2026-12-12 are merged into `main`
+(the last on 2026-12-12). For changes that must not alter the output
 (speed-ups, refactors), `bash scripts/check-exact.sh` compares every frame
 bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
 
