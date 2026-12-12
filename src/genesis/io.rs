@@ -199,7 +199,9 @@ impl Io {
             .zip(&mut self.timeout)
             .chain(self.way_count.iter_mut().zip(&mut self.way_timeout))
         {
-            *t += 1;
+            // A damaged save state can hold any count: it wraps, as in a
+            // release build, rather than panic a debug build.
+            *t = t.wrapping_add(1);
             if *t > 26 {
                 (*n, *t) = (0, 0);
             }
@@ -667,6 +669,28 @@ impl Io {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_damaged_timeout_cannot_overflow() {
+        let mut io = Io::new(true, false);
+        let mut w = StateWriter::new();
+        io.save(&mut w);
+        // The 6-button timeouts follow the data, control and count bytes.
+        let mut head = StateWriter::new();
+        head.bytes(&io.data);
+        head.bytes(&io.ctrl);
+        head.bytes(&io.count);
+        let at = head.buf.len() + 4; // past their length
+        w.buf[at..at + 2].fill(255);
+        let mut r = StateReader::new(&w.buf);
+        io.load(&mut r);
+        assert!(!r.bad && r.at_end());
+        assert_eq!(io.timeout, [255; 2]);
+        io.line();
+        // The 4 Way Play's timeouts come from the state the same way.
+        io.way_timeout = [255; 4];
+        io.line();
+    }
+
     #[test]
     fn team_player_reports_ids_then_each_pad_in_nibbles() {
         let mut io = Io::new(true, false);

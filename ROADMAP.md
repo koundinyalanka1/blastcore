@@ -405,6 +405,33 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-12 · A damaged pad timeout in a save state
+
+The save-state fuzzer of 2026-12-10 (a scratch harness, not in the repository)
+damaged random bytes of whole states, which rarely reach the end of a state,
+where the audio state is. A run that damaged only the last 3,000 bytes, for the
+treble entry below, panicked outside the audio code, on the Pico: "attempt to
+add with overflow" at `src/genesis/io.rs:202`. Each pad's 6-button counter has
+a timeout that counts lines up to 26, and the state stores it as a byte; a
+damaged 255 overflowed on the next line. A release build wrapped it to 0. Every
+other counter in `io.rs` is bounded before it moves. The timeouts now wrap
+explicitly, as the band-limiter's and the DC blocker's sums do, so release
+output is unchanged. Host: Linux x86-64 with 4 CPUs, Rust 1.100.1.
+
+Regression: `genesis::io::tests::a_damaged_timeout_cannot_overflow` loads a
+state with both timeouts at 255 and runs a line, then sets the 4 Way Play's
+four timeouts to 255 and runs another. It panics on the previous code.
+
+Limitation: the fuzzer is not in the repository, so damaged states are tested
+only by the unit tests that each fix added.
+
+| Check | Observed result |
+| --- | --- |
+| `cargo test --locked --offline --lib a_damaged_timeout_cannot_overflow` | Passes. With `*t += 1` restored, it panics at that addition. |
+| Mutation fuzzer with overflow checks (scratch harness), the last 3,000 bytes of states damaged, 1,500 per system, the same seed as the treble entry's run | No panic: 7,234 damaged states loaded and ran (Mega Drive 1,277, Pico 1,264, Sega CD 1,462, Master System 1,083, Game Gear 1,098, SG-1000 1,050). Before the fix, 8 of the Pico states panicked at the timeout. |
+| `bash scripts/check.sh` (Rust 1.100.1, Linux) | Passed: 234 default + 294 all-feature lib tests, demo and diagnostic lines as expected, 23 libretro tests, C ABI smoke test, 5 offline rcheevos maps, `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh` | **not run**: no build, export, option or C ABI change. |
+
 ### 2026-12-11 · GPGX's treble response
 
 In the homebrew sweep Blastcore's audio came out 0.1 to 0.2 dB louder than
