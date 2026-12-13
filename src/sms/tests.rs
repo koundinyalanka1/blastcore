@@ -52,7 +52,16 @@ fn master_system_pad_pause_and_state() {
     let ram = m.hw.ram.as_ptr();
     run(&mut m, 10);
     let (frame, ram_after) = (m.hw.vdp.frame.clone(), m.hw.ram.clone());
+    let buffer = m.hw.vdp.frame.as_ptr();
+    let sram = m.hw.sram.as_ptr();
+    let current = m.save_state();
+    assert!(!m.load_state(&state[..state.len() - 1]));
+    assert_eq!(m.save_state(), current, "failed load changed the machine");
+    assert_eq!(m.hw.vdp.frame.as_ptr(), buffer);
     assert!(m.load_state(&state));
+    assert_eq!(m.hw.vdp.frame.as_ptr(), buffer);
+    assert_eq!(m.hw.vdp.frame, frame);
+    assert_eq!(m.hw.sram.as_ptr(), sram);
     assert_eq!(m.hw.ram.as_ptr(), ram, "RAM pointer stays stable");
     run(&mut m, 10);
     assert_eq!(
@@ -573,6 +582,43 @@ fn psg_tones_have_gpgx_treble() {
         let db = 20.0 * (tone_amplitude(&left, freq, m.sample_rate()) / want).log10();
         assert!(db.abs() < 0.25, "period {period}: {db:.2} dB from GPGX");
     }
+}
+
+#[test]
+fn fm_tones_have_gpgx_treble_and_damaged_mix_state_is_rejected() {
+    use crate::chips::treble::tone_amplitude;
+    // Custom patch from sms_fm_tones.asm and GPGX levels from check-tones.sh.
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    m.set_fm(Some(true));
+    m.hw.audio_control = 1;
+    for (i, v) in [0x21, 0x23, 0x3f, 0, 0, 0xf0, 0, 0].into_iter().enumerate() {
+        m.hw.fm.address = i as u8;
+        m.hw.fm.write(v);
+    }
+    for (fnum, want) in [(14, 4079.9), (220, 3211.4), (439, 2182.8)] {
+        m.hw.fm.address = 0x10;
+        m.hw.fm.write(fnum as u8);
+        m.hw.fm.address = 0x20;
+        m.hw.fm.write(0x1e | (fnum >> 8) as u8);
+        m.audio.clear();
+        m.clock_audio(SAMPLE_CYCLES * 12_000);
+        let left: Vec<f64> = m
+            .audio
+            .iter()
+            .step_by(2)
+            .skip(4000)
+            .map(|&s| f64::from(s))
+            .collect();
+        let freq = f64::from(fnum) * 128.0 * 3.0 * 3_579_545.0 / 72.0 / 524_288.0;
+        let db = 20.0 * (tone_amplitude(&left, freq, m.sample_rate()) / want).log10();
+        assert!(db.abs() < 0.25, "F-number {fnum}: {db:.2} dB from GPGX");
+    }
+    let good = m.save_state();
+    m.fm_sum = i32::MAX;
+    let bad = m.save_state();
+    assert!(m.load_state(&good));
+    assert!(!m.load_state(&bad));
+    assert_eq!(m.save_state(), good);
 }
 
 #[test]

@@ -9,8 +9,6 @@ use std::sync::OnceLock;
 struct Tables {
     logsin: [u16; 256],
     exp: [u16; 256],
-    /// 128 7-bit fnum patterns x 8 PM depths x 32 LFO PM steps.
-    lfo_pm: Vec<i16>,
 }
 
 /// Hardware first-quarter LFO PM table (7 fnum bits x 8 depths x 8 steps).
@@ -80,6 +78,34 @@ const LFO_PM_BASE: [[u8; 8]; 56] = [
     [0, 0, 32, 48, 64, 64, 80, 96],
 ];
 
+/// All 128 frequency patterns, eight depths and 32 steps. Each pattern
+/// adds one bit's contribution to the pattern without that bit. Generate
+/// all four quadrants at compile time, with no per-load heap table.
+static LFO_PM: [i16; 128 * 8 * 32] = {
+    let mut pm = [0; 128 * 8 * 32];
+    let mut fnum = 1usize;
+    while fnum < 128 {
+        let bit = fnum.trailing_zeros() as usize;
+        let prev = (fnum & (fnum - 1)) * 256;
+        let mut depth = 0;
+        while depth < 8 {
+            let base = fnum * 256 + depth * 32;
+            let mut step = 0;
+            while step < 8 {
+                let v = pm[prev + depth * 32 + step] + LFO_PM_BASE[bit * 8 + depth][step] as i16;
+                pm[base + step] = v;
+                pm[base + 15 - step] = v;
+                pm[base + 16 + step] = -v;
+                pm[base + 31 - step] = -v;
+                step += 1;
+            }
+            depth += 1;
+        }
+        fnum += 1;
+    }
+    pm
+};
+
 fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
@@ -93,29 +119,7 @@ fn tables() -> &'static Tables {
             let n = ((m >> 4) + 1) >> 1;
             exp[i] = (n << 2) as u16;
         }
-        let mut lfo_pm = vec![0i16; 128 * 8 * 32];
-        for depth in 0..8usize {
-            for fnum in 0..128usize {
-                for step in 0..8usize {
-                    let mut v = 0i16;
-                    for bit in 0..7usize {
-                        if fnum & (1 << bit) != 0 {
-                            v += LFO_PM_BASE[bit * 8 + depth][step] as i16;
-                        }
-                    }
-                    let base = fnum * 256 + depth * 32;
-                    lfo_pm[base + step] = v;
-                    lfo_pm[base + (step ^ 7) + 8] = v;
-                    lfo_pm[base + step + 16] = -v;
-                    lfo_pm[base + (step ^ 7) + 24] = -v;
-                }
-            }
-        }
-        Tables {
-            logsin,
-            exp,
-            lfo_pm,
-        }
+        Tables { logsin, exp }
     })
 }
 
@@ -853,7 +857,7 @@ impl Ym2612 {
             let inc = if ch.pms != 0 {
                 let fnum = self.op_freq(c, slot).0;
                 let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + (ch.pms as usize) * 32 + pm_step;
-                self.phase_inc(c, slot, t.lfo_pm[idx] as i32)
+                self.phase_inc(c, slot, LFO_PM[idx] as i32)
             } else {
                 self.freq[c][slot].0
             };
@@ -1075,6 +1079,23 @@ impl Ym2612 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_modulation_matches_all_bit_contributions() {
+        for (index, &actual) in LFO_PM.iter().enumerate() {
+            let (fnum, depth, phase) = (index >> 8, index >> 5 & 7, index & 31);
+            let step = if phase & 8 == 0 {
+                phase & 7
+            } else {
+                7 - (phase & 7)
+            };
+            let amplitude: i16 = (0..7)
+                .filter(|bit| fnum & (1 << bit) != 0)
+                .map(|bit| i16::from(LFO_PM_BASE[bit * 8 + depth][step]))
+                .sum();
+            assert_eq!(actual, if phase < 16 { amplitude } else { -amplitude });
+        }
+    }
 
     #[test]
     fn cached_phase_increments_follow_every_register_write() {

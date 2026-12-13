@@ -5,6 +5,30 @@
 use super::*;
 use std::{fs, path::PathBuf};
 
+#[test]
+fn cached_base_cycles_match_all_zero_bus_trials() {
+    struct Trial(u16);
+    impl M68kBus for Trial {
+        fn read8(&mut self, _: u32) -> u8 {
+            0
+        }
+        fn read16(&mut self, addr: u32) -> u16 {
+            if addr == 0x1000 { self.0 } else { 0 }
+        }
+        fn write8(&mut self, _: u32, _: u8) {}
+        fn write16(&mut self, _: u32, _: u16) {}
+    }
+    for op in 0..=u16::MAX {
+        let mut cpu = M68000::new();
+        cpu.pc = 0x1000;
+        cpu.trial = true;
+        let cycles = cpu.step(&mut Trial(op));
+        assert!(cycles > 0 && cycles <= u16::MAX as u32);
+        assert_eq!(base_cycles(op), cycles, "opcode {op:04x}");
+        assert_eq!(base_cycles(op), cycles, "cached opcode {op:04x}");
+    }
+}
+
 struct TestBus {
     mem: Vec<u8>,
     touched: Vec<u32>,
@@ -152,8 +176,10 @@ fn run_file(path: &PathBuf, bus: &mut TestBus) -> (usize, usize, usize, usize, u
         }
         if addr_err {
             aerr += 1;
-            if errs.is_empty() {
+            if errs.is_empty() && used == cycles {
                 apass += 1;
+            } else if fails.len() < 4 {
+                fails.push(format!("{name}: {errs:?} cycles {used} want {cycles}"));
             }
             continue;
         }
@@ -179,9 +205,13 @@ fn m68000_vectors() {
     let mut files: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.to_string_lossy().contains(&filter))
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.ends_with(".json.bin") && name.contains(&filter)
+        })
         .collect();
     files.sort();
+    assert!(!files.is_empty(), "no vector files matched {filter:?}");
     let mut bus = TestBus {
         mem: vec![0; 1 << 24],
         touched: Vec::new(),
@@ -203,11 +233,22 @@ fn m68000_vectors() {
     println!(
         "TOTAL {passed}/{total} state, {timed} cycle-exact; address-error cases {apassed}/{aerrs}"
     );
-    let min: f64 = std::env::var("SST_MIN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
-    assert!(passed as f64 >= min * total as f64);
+    if filter.is_empty() {
+        // The pinned v1 corpus. Do not silently pass a partial checkout.
+        assert_eq!((files.len(), total, aerrs), (127, 261_894, 55_606));
+    }
+    assert!(total + aerrs > 0, "no test cases");
+    let min: f64 =
+        std::env::var("SST_MIN").map_or(1.0, |s| s.parse().expect("SST_MIN must be a fraction"));
+    assert!((0.0..=1.0).contains(&min));
+    assert!(
+        timed as f64 >= min * total as f64,
+        "ordinary state or cycle mismatch"
+    );
+    assert!(
+        apassed as f64 >= min * aerrs as f64,
+        "address-error state or cycle mismatch"
+    );
 }
 
 struct WriteLogBus {
@@ -451,13 +492,13 @@ fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     cpu.pc = 0x1030;
     cpu.a[0] = 0x2001; // odd -> address error -> vector 3 is 0x3301 (odd) -> halt
     let cyc = cpu.step(&mut bus);
-    // The opcode's 4 cycles, then 50; GPGX takes 50 less the 8 in its table.
+    // The opcode's 4 cycles, a 4-cycle failed word read, then 50. GPGX takes 50 less the 8 in its table.
     assert_eq!(
         cyc,
         if cfg!(feature = "gpgx-parity") {
             42
         } else {
-            54
+            58
         }
     );
     assert!(cpu.halted);
@@ -515,5 +556,92 @@ fn an_address_error_stacks_the_whole_address_and_the_opcode_bits() {
             [status, addr, opcode],
             "{opcode:04x}"
         );
+    }
+}
+
+#[cfg(not(feature = "gpgx-parity"))]
+#[test]
+fn odd_branch_targets_fault_at_distinct_prefetch_stages() {
+    // SingleStepTests BSR, JSR, JMP, DBcc. Use a supervisor stack and
+    // check the seven word transfers in bus order as well as final memory.
+    for (op, ext, target, pc, cycles, call) in [
+        (0x6101, 0, 0x1003, 0x1003, 68, true),  // BSR.s
+        (0x6100, 5, 0x1007, 0x1007, 68, true),  // BSR.w
+        (0x4ea8, 1, 0x2001, 0x1004, 60, false), // JSR (1,A0)
+        (0x4ee8, 1, 0x2001, 0x1002, 60, false), // JMP (1,A0)
+        (0x51c8, 1, 0x1003, 0x1004, 60, false), // DBF D0
+        (0x6000, 3, 0x1005, 0x1002, 60, false), // BRA.w
+    ] {
+        let mut bus = WriteLogBus::new();
+        bus.put32(12, 0x3000);
+        bus.put16(0x1000, op);
+        bus.put16(0x1002, ext);
+        let mut cpu = M68000::new();
+        cpu.set_state(0x2700, 0x4000, 0x5000);
+        cpu.pc = 0x1000;
+        cpu.a[0] = 0x2000;
+        cpu.d[0] = 10;
+        assert_eq!(cpu.step(&mut bus), cycles, "{op:04x}");
+        let sp = if call { 0x5000 - 4 } else { 0x5000 };
+        assert_eq!((cpu.pc, cpu.ssp(), cpu.d[0]), (0x3000, sp - 14, 10));
+        if call {
+            assert_eq!(bus.read16(sp + 2), if ext == 0 { 0x1002 } else { 0x1004 });
+        }
+        let writes = &bus.writes16;
+        assert_eq!(
+            &writes[writes.len() - 7..],
+            &[
+                (sp - 2, pc),
+                (sp - 6, 0x2700),
+                (sp - 4, 0),
+                (sp - 8, op),
+                (sp - 10, target),
+                (sp - 14, op & 0xffe0 | 0x16),
+                (sp - 12, 0),
+            ],
+            "{op:04x}"
+        );
+    }
+}
+
+#[cfg(not(feature = "gpgx-parity"))]
+#[test]
+fn address_error_keeps_only_completed_operand_effects() {
+    // Opcode, extension, initial and final A0, fault address, stacked PC,
+    // cycles and the low five bits of the status word.
+    for (op, ext, initial, final_a, fault, pc, cycles, fc) in [
+        (0x4258, 0, 0x2001, 0x2003, 0x2001, 0x1002, 58, 0x15), // CLR.W (A0)+
+        (0x4a98, 0, 0x2001, 0x2001, 0x2001, 0x1002, 58, 0x15), // TST.L (A0)+
+        (0x303a, 1, 0, 0, 0x1003, 0x1002, 62, 0x16),           // MOVE.W (1,PC),D0
+        (0x4cd8, 1, 0x2001, 0x2001, 0x2001, 0x1006, 62, 0x15), // MOVEM.L (A0)+,D0
+        (0x48e0, 1, 0x2005, 0x2005, 0x2003, 0x1006, 62, 5),    // MOVEM.L A7,-(A0)
+        (0x4e58, 0, 0x2001, 0x2001, 0x2001, 0x1004, 58, 0x15), // UNLK A0
+        (0xd388, 0, 0x2005, 0x2005, 0x2003, 0x1004, 60, 0x15), // ADDX.L -(A0),-(A1)
+        (0x20c0, 0, 0x2001, 0x2001, 0x2001, 0x1004, 58, 5),    // MOVE.L D0,(A0)+
+        (0x3100, 0x4e71, 0x2003, 0x2001, 0x2001, 0x1004, 62, 5), // MOVE.W D0,-(A0)
+    ] {
+        let mut bus = WriteLogBus::new();
+        bus.put32(12, 0x3000);
+        bus.put16(0x1000, op);
+        bus.put16(0x1002, ext);
+        let mut cpu = M68000::new();
+        cpu.set_state(0x271b, 0x4000, 0x5000);
+        cpu.pc = 0x1000;
+        cpu.a[0] = initial;
+        assert_eq!(cpu.step(&mut bus), cycles, "{op:04x}");
+        assert_eq!(
+            (cpu.pc, cpu.a[0], cpu.ssp()),
+            (0x3000, final_a, 0x4ff2),
+            "{op:04x}"
+        );
+        let ir = if op == 0x3100 { ext } else { op };
+        assert_eq!(bus.read16(0x4ff2), ir & 0xffe0 | fc, "{op:04x}");
+        assert_eq!(bus.read16(0x4ff6), fault);
+        assert_eq!(bus.read16(0x4ff8), ir);
+        assert_eq!(
+            bus.read16(0x4ffa),
+            if op == 0x3100 { 0x2714 } else { 0x271b }
+        );
+        assert_eq!(bus.read16(0x4ffe), pc);
     }
 }

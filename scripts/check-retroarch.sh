@@ -23,6 +23,10 @@ cp tests/roms/pico_smoke.bin "$out/content/pico.md"
 for sys in sms gg sg; do cp tests/roms/${sys}_smoke.bin "$out/content/$sys.$sys"; done
 bash scripts/make-scd-disc.sh "$out/system"
 cp "$out/system/game.iso" "$out/content/disc.iso"
+# Two different fingerprints, with one entry reached through a CUE sheet.
+cp "$out/system/game.iso" "$out/system/second.iso"
+printf 'DISC TWO' | dd of="$out/system/second.iso" bs=1 seek=2048 conv=notrunc status=none
+printf 'game.cue\nsecond.iso\n' > "$out/system/pair.m3u"
 port=$((55400 + RANDOM % 500))
 cfg="$out/retroarch.cfg"
 cat > "$cfg" <<EOF
@@ -43,6 +47,7 @@ input_driver = "null"
 video_driver = "gl"
 video_vsync = "false"
 config_save_on_exit = "false"
+quit_press_twice = "false"
 savestate_auto_save = "false"
 savestate_auto_load = "false"
 cheevos_enable = "false"
@@ -50,25 +55,64 @@ EOF
 send() { printf '%s' "$1" > "/dev/udp/127.0.0.1/$port"; sleep 1; }
 version=$(retroarch --version 2>&1 | head -1)
 fail=0
-for c in "$out"/content/* "$out/system/game.cue"; do
+for c in "$out/system/pair.m3u" "$out"/content/* "$out/system/game.cue"; do
     stem=$(basename "${c%.*}")
     log="$out/$stem.log"
     timeout 40 xvfb-run -a retroarch -v --config="$cfg" -L "$core" "$c" > "$log" 2>&1 &
     pid=$!
     sleep 5
+    if [[ $c == *.m3u ]]; then
+        send DISK_EJECT_TOGGLE
+        send DISK_NEXT
+        send DISK_EJECT_TOGGLE
+    fi
     send SAVE_STATE
+    if [[ $c == *.m3u ]]; then
+        send DISK_EJECT_TOGGLE
+        send DISK_PREV
+        send DISK_EJECT_TOGGLE
+        send STATE_SLOT_PLUS
+        send SAVE_STATE
+        send STATE_SLOT_MINUS
+    fi
     send LOAD_STATE
+    if [[ $c == *.m3u ]]; then
+        # Verify the restored selection from a third independent snapshot.
+        send STATE_SLOT_PLUS
+        send STATE_SLOT_PLUS
+        send SAVE_STATE
+    fi
     send QUIT
-    wait $pid || true
+    if ! wait "$pid"; then
+        echo "FAIL: RetroArch exited abnormally for $stem (log $log)"
+        fail=1
+        continue
+    fi
     state="$out/states/$stem.state"
     # RetroArch reads a cartridge for the core, which asks to open discs itself.
     loaded="Loading content file"
-    [[ $c == *.cue || $c == *.iso ]] && loaded="Content loading skipped"
+    [[ $c == *.cue || $c == *.iso || $c == *.m3u ]] && loaded="Content loading skipped"
     if grep -qi "failed to load content\|core does not support" "$log" || [[ ! -s $state ]] \
         || ! grep -q "$loaded" "$log" \
         || ! grep -Fq -e "Loading state: \"$state\"" -e "Loading state \"$state\"" "$log"; then
         echo "FAIL: $stem (log $log)"
         fail=1
+    elif [[ $c == *.m3u ]]; then
+        python3 - "$state" <<'PY'
+from pathlib import Path
+import sys
+
+def selection(suffix):
+    data = Path(sys.argv[1] + suffix).read_bytes()
+    # Uncompressed RetroArch states wrap the core bytes in a MEM block.
+    pos = data.index(b'BCDISC\0\x01') + 8
+    return int.from_bytes(data[pos:pos+4], 'little'), data[pos+4:pos+12]
+
+second, first, restored = map(selection, ('', '1', '2'))
+if second[0] != 1 or first[0] != 0 or second[1] == first[1] or restored != second:
+    sys.exit('FAIL: changing discs and loading a state did not restore disc two')
+print('PASS: RetroArch loaded pair.m3u and selected discs 2, 1, then 2 by state load')
+PY
     else
         echo "PASS: RetroArch ran $(basename "$c"), saved and loaded a $(wc -c < "$state" | tr -d " ")-byte state"
     fi

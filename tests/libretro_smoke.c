@@ -59,7 +59,7 @@ static struct { API_FUNCTIONS(DECLARE) } api;
 #undef DECLARE
 
 enum { SET_PIXEL_FORMAT = 10, SET_SUPPORT_ACHIEVEMENTS = 0x1002a, SAVE_RAM = 0, SYSTEM_RAM = 2 };
-static unsigned failures, videos, achievements_true, pressed_id = 99;
+static unsigned failures, videos, achievements_true, pressed_id = 99, input_calls;
 static uint64_t audio_frames, loud_samples;
 static uint32_t pixel_00, pixel_08, last_width;
 static int format = -1;
@@ -91,7 +91,9 @@ static void sample(int16_t l, int16_t r) { (void)l; (void)r; ++audio_frames; }
 static void poll(void) {}
 static int16_t input(unsigned port, unsigned dev, unsigned idx, unsigned id) {
     (void)idx;
-    return port == 0 && dev == 1 && id == pressed_id;
+    ++input_calls;
+    if (dev != 1 || port || pressed_id >= 16) return 0;
+    return id == 256 ? (int16_t)(1u << pressed_id) : id == pressed_id;
 }
 
 int main(int argc, char **argv) {
@@ -122,6 +124,7 @@ int main(int argc, char **argv) {
     struct system_info info;
     api.retro_get_system_info(&info);
     CHECK(strcmp(info.library_name, "Blastcore") == 0 && !info.need_fullpath);
+    CHECK(info.valid_extensions != NULL && strstr(info.valid_extensions, "m3u") != NULL);
     api.retro_set_environment(environment);
     api.retro_set_video_refresh(video);
     api.retro_set_audio_sample(sample);
@@ -141,6 +144,7 @@ int main(int argc, char **argv) {
 
     for (unsigned i = 0; i < 60; ++i) api.retro_run();
     CHECK(videos == 60 && last_width == 320);
+    CHECK(input_calls == 2 * videos); /* GET_INPUT_BITMASKS, two pads */
     CHECK((pixel_00 & 0xffffff) == 0xff0000 && (pixel_08 & 0xffffff) == 0x00ff00);
     CHECK(audio_frames > 53000 && audio_frames < 53500 && loud_samples > 0);
     uint8_t *ram = api.retro_get_memory_data(SYSTEM_RAM);

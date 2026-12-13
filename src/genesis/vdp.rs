@@ -1079,30 +1079,32 @@ impl Vdp {
         }
         let frame = &mut self.frame[row..row + w];
         let tags = &mut self.last_px[..w];
-        let t = layer_tables();
-        for x in 0..w {
-            let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
-            let (px, tag) = if !sh {
-                // Front to back: high-priority sprite, A, B, then low.
-                let top = t.over[ps << 7 | t.over[pa << 7 | pb] as usize];
-                if top == 0 {
-                    (backdrop[0], 0x40)
-                } else {
-                    let idx = (top & 0x3f) as usize;
-                    (colors[0][idx], idx as u16)
-                }
-            } else {
+        if !sh {
+            // Separate priority resolution from the palette lookup so the
+            // compiler can process many independent pixels per instruction.
+            for x in 0..w {
+                let top = over(s[x], over(a[x], b[x]));
+                tags[x] = if top == 0 { 0x40 } else { (top & 63) as u16 };
+            }
+            colors[0][0] = bg;
+            for (dst, &tag) in frame.iter_mut().zip(tags.iter()) {
+                *dst = colors[0][tag as usize & 63];
+            }
+        } else {
+            let t = layer_tables();
+            for x in 0..w {
+                let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
                 let c = t.sh_merge[(t.sh_bg[pb << 7 | pa] as usize) << 7 | ps];
                 let mode = [1usize, 0, 2][(c >> 6) as usize];
                 let idx = (c & 0x3f) as usize;
-                if idx == 0 {
+                let (px, tag) = if idx == 0 {
                     (backdrop[mode], (mode as u16) << 7 | 0x40)
                 } else {
                     (colors[mode][idx], (mode as u16) << 7 | idx as u16)
-                }
-            };
-            tags[x] = tag;
-            frame[x] = px;
+                };
+                tags[x] = tag;
+                frame[x] = px;
+            }
         }
         if blank_left {
             let n = w.min(8);
@@ -1123,11 +1125,10 @@ impl Vdp {
     }
 
     /// Row `ty` of the cell a name-table `entry` selects, flipped as it says:
-    /// eight colours, the leftmost in the top nibble. Also returns the pixel
-    /// a transparent colour leaves (`d6` priority) and the attribute bits of
-    /// an opaque one (`d6` priority, `d5-d4` palette).
+    /// eight colours, the leftmost in the top nibble, and the attribute
+    /// bits shared by the row (`d6` priority, `d5-d4` palette).
     #[inline(always)]
-    fn cell_row(&self, entry: u16, ty: u32, im2: bool) -> (u32, u8, u8) {
+    fn cell_row(&self, entry: u16, ty: u32, im2: bool) -> (u32, u8) {
         let rows = if im2 { 16 } else { 8 };
         let ty = if entry & 0x1000 != 0 {
             rows - 1 - ty
@@ -1146,8 +1147,7 @@ impl Vdp {
         if entry & 0x800 != 0 {
             row = reverse_nibbles(row);
         }
-        let pri = ((entry >> 15) as u8) << 6;
-        (row, pri, pri | (((entry >> 13) & 3) as u8) << 4)
+        (row, ((entry >> 13) as u8) << 4)
     }
 
     fn plane(&self, which: usize, screen_line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
@@ -1248,9 +1248,8 @@ impl Vdp {
                 let px = x.wrapping_add(skew).wrapping_sub(hs) & wmask;
                 let tx = px & 7;
                 let n = (8 - tx).min(end - x);
-                let (row, pri, attr) =
-                    self.cell_row(self.word(names + (px / 8) as usize * 2), ty, im2);
-                put_cells(&mut out[x as usize..(x + n) as usize], row, tx, pri, attr);
+                let (row, attr) = self.cell_row(self.word(names + (px / 8) as usize * 2), ty, im2);
+                put_cells(&mut out[x as usize..(x + n) as usize], row, tx, attr);
                 x += n;
             }
         }
@@ -1285,9 +1284,9 @@ impl Vdp {
         while x < to {
             let tx = x & 7;
             let n = (8 - tx).min(to - x);
-            let (row, pri, attr) =
+            let (row, attr) =
                 self.cell_row(self.word(names + (x / 8) as usize * 2), vline % rows, im2);
-            put_cells(&mut out[x as usize..(x + n) as usize], row, tx, pri, attr);
+            put_cells(&mut out[x as usize..(x + n) as usize], row, tx, attr);
             x += n;
         }
     }
@@ -1335,7 +1334,7 @@ impl Vdp {
                     let tile = (attr & 0x7ff).wrapping_add((tcx * ch + cy) as u16) & 0x7ff;
                     // The flips already chose the cell and the row.
                     let ent = (attr & 0xe000) | tile;
-                    let (mut row, _, bits) = self.cell_row(ent & !0x1800, ry % rows, im2);
+                    let (mut row, bits) = self.cell_row(ent & !0x1800, ry % rows, im2);
                     if attr & 0x800 != 0 {
                         row = reverse_nibbles(row);
                     }
@@ -1429,7 +1428,7 @@ impl Vdp {
                 let tcx = if attr & 0x800 != 0 { cw - 1 - cx } else { cx };
                 let tile = (attr & 0x7ff).wrapping_add((tcx * ch + cy) as u16) & 0x7ff;
                 let ent = (attr & 0xe000) | tile;
-                let (mut row, _, bits) = self.cell_row(ent & !0x1800, ry % rows, im2);
+                let (mut row, bits) = self.cell_row(ent & !0x1800, ry % rows, im2);
                 if attr & 0x800 != 0 {
                     row = reverse_nibbles(row);
                 }
@@ -1594,13 +1593,21 @@ fn reverse_nibbles(row: u32) -> u32 {
     (r & 0x0f0f_0f0f) << 4 | (r >> 4) & 0x0f0f_0f0f
 }
 
-/// Plane pixels `from..` of a cell `row` (from [`Vdp::cell_row`]): a
-/// transparent colour keeps only the priority bit.
+/// Spread the eight nibbles into separate bytes. Transparent pixels may
+/// carry palette bits: both compositors test just the low nibble for opacity,
+/// and shadow/highlight needs the priority even on transparent pixels.
 #[inline(always)]
-fn put_cells(out: &mut [u8], row: u32, from: u32, pri: u8, attr: u8) {
-    for (i, o) in out.iter_mut().enumerate() {
-        let c = (row >> (28 - 4 * (from + i as u32))) as u8 & 15;
-        *o = if c == 0 { pri } else { attr | c };
+fn put_cells(out: &mut [u8], row: u32, from: u32, attr: u8) {
+    let x = u64::from(row);
+    let x = (x | x << 16) & 0x0000_ffff_0000_ffff;
+    let x = (x | x << 8) & 0x00ff_00ff_00ff_00ff;
+    let x = (x | x << 4) & 0x0f0f_0f0f_0f0f_0f0f;
+    let pixels = (x | (u64::from(attr) * 0x0101_0101_0101_0101)).to_be_bytes();
+    if out.len() == 8 {
+        out.copy_from_slice(&pixels);
+    } else {
+        let first = from as usize;
+        out.copy_from_slice(&pixels[first..first + out.len()]);
     }
 }
 
@@ -1610,52 +1617,48 @@ fn put_cells(out: &mut [u8], row: u32, from: u32, pri: u8, attr: u8) {
 /// 0 being transparent. Sprites over plane A over plane B is
 /// `over(s, over(a, b))`.
 fn over(front: u8, back: u8) -> u8 {
-    let lit = |p: u8| p & 15 != 0;
-    if lit(front) && front & 0x40 != 0 {
+    let front = if front & 15 == 0 { 0 } else { front };
+    let back = if back & 15 == 0 { 0 } else { back };
+    if (front != 0) & (front & 0x40 >= back & 0x40) {
         front
-    } else if lit(back) && back & 0x40 != 0 {
-        back
-    } else if lit(front) {
-        front
-    } else if lit(back) {
-        back
     } else {
-        0
+        back
     }
 }
 
-/// `over`, `sh_bg` and `sh_merge` for every pair of layer pixels, indexed
-/// by the first pixel shifted left by 7 bits, or'd with the second (GPGX
-/// merges its layers through such tables too).
+/// Shadow/highlight has additional priority and intensity rules. Index by
+/// the first pixel shifted left by 7 bits, or'd with the second.
 struct LayerTables {
-    over: Box<[u8; 1 << 14]>,
-    sh_bg: Box<[u8; 1 << 14]>,
-    sh_merge: Box<[u8; 1 << 15]>,
+    sh_bg: [u8; 1 << 14],
+    sh_merge: [u8; 1 << 15],
 }
 
 fn layer_tables() -> &'static LayerTables {
-    static TABLES: std::sync::OnceLock<LayerTables> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
+    // Keep these pure lookup tables in read-only library pages. A frontend
+    // may repeatedly load and unload the core in one process.
+    static TABLES: LayerTables = {
         let mut t = LayerTables {
-            over: Box::new([0; 1 << 14]),
-            sh_bg: Box::new([0; 1 << 14]),
-            sh_merge: Box::new([0; 1 << 15]),
+            sh_bg: [0; 1 << 14],
+            sh_merge: [0; 1 << 15],
         };
-        for i in 0..1 << 14 {
-            let (x, y) = ((i >> 7) as u8, (i & 0x7f) as u8);
-            t.over[i] = over(x, y);
-            t.sh_bg[i] = sh_bg(x, y);
+        let mut i = 0;
+        while i < t.sh_bg.len() {
+            t.sh_bg[i] = sh_bg((i >> 7) as u8, (i & 0x7f) as u8);
+            i += 1;
         }
-        for i in 0..1 << 15 {
+        i = 0;
+        while i < t.sh_merge.len() {
             t.sh_merge[i] = sh_merge((i >> 7) as u8, (i & 0x7f) as u8);
+            i += 1;
         }
         t
-    })
+    };
+    &TABLES
 }
 
 /// GPGX `make_lut_bg_ste`: the front plane pixel, with d7 set when either
 /// plane pixel has priority (the background is then not shadowed).
-fn sh_bg(bx: u8, ax: u8) -> u8 {
+const fn sh_bg(bx: u8, ax: u8) -> u8 {
     let (bf, bp, b) = (bx & 0x7f, bx & 0x40, bx & 15);
     let (af, ap, a) = (ax & 0x7f, ax & 0x40, ax & 15);
     let mut c = match (ap != 0, bp != 0) {
@@ -1673,7 +1676,7 @@ fn sh_bg(bx: u8, ax: u8) -> u8 {
 /// GPGX `make_lut_bgobj_ste`: d5-d0 colour, d7-d6 intensity (0 shadow,
 /// 1 normal, 2 highlight). Sprite colours 0x3e/0x3f highlight or shadow
 /// what is under them; colour 14 of palettes 0-2 is never shadowed.
-fn sh_merge(bx: u8, sx: u8) -> u8 {
+const fn sh_merge(bx: u8, sx: u8) -> u8 {
     let (bf, bp, b, bi) = (bx & 0x3f, bx & 0x40, bx & 15, (bx & 0x80) >> 1);
     let (sf, sp, s) = (sx & 0x3f, sx & 0x40, sx & 15);
     let c = if s != 0 && (sp != 0 || bp == 0 || b == 0) {
@@ -1692,6 +1695,23 @@ fn sh_merge(bx: u8, sx: u8) -> u8 {
 #[cfg(test)]
 mod sh_tests {
     use super::{layer_tables, over, sh_bg, sh_merge};
+
+    #[test]
+    fn cell_rows_and_clipped_edges_follow_nibble_order() {
+        for attr in (0..128).step_by(16) {
+            for row in [0, 0x0123_4567, 0x89ab_cdef, 0xfe10_7a08, u32::MAX] {
+                let mut out = [0; 8];
+                for first in 0..8 {
+                    for n in 1..=8 - first {
+                        super::put_cells(&mut out[..n], row, first as u32, attr);
+                        for (i, &pixel) in out[..n].iter().enumerate() {
+                            assert_eq!(pixel, attr | ((row >> (28 - 4 * (first + i))) & 15) as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn layer_tables_match_the_priority_order() {
@@ -1714,10 +1734,8 @@ mod sh_tests {
         for s in 0..0x80u8 {
             for a in 0..0x80u8 {
                 for b in 0..0x80u8 {
-                    let i = (a as usize) << 7 | b as usize;
-                    let top = t.over[(s as usize) << 7 | t.over[i] as usize];
+                    let top = over(s, over(a, b));
                     assert_eq!(top, chain(s, a, b), "s={s:02x} a={a:02x} b={b:02x}");
-                    assert_eq!(top, over(s, over(a, b)));
                 }
                 let bg = sh_bg(s, a);
                 assert_eq!(t.sh_bg[(s as usize) << 7 | a as usize], bg);

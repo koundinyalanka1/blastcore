@@ -18,9 +18,36 @@ pub const SET_INPUT_DESCRIPTORS: c_uint = 11;
 pub const SET_SUPPORT_ACHIEVEMENTS: c_uint = 0x1002a;
 pub const SET_MEMORY_MAPS: c_uint = 0x10024;
 pub const SET_CONTENT_INFO_OVERRIDE: c_uint = 65;
+pub const SET_DISK_CONTROL_INTERFACE: c_uint = 13;
+pub const GET_DISK_CONTROL_INTERFACE_VERSION: c_uint = 57;
+pub const SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DiskControl {
+    pub set_eject_state: extern "C" fn(bool) -> bool,
+    pub get_eject_state: extern "C" fn() -> bool,
+    pub get_image_index: extern "C" fn() -> c_uint,
+    pub set_image_index: extern "C" fn(c_uint) -> bool,
+    pub get_num_images: extern "C" fn() -> c_uint,
+    pub replace_image_index: unsafe extern "C" fn(c_uint, *const GameInfo) -> bool,
+    pub add_image_index: extern "C" fn() -> bool,
+}
+
+/// The extended interface begins with the same seven function pointers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DiskControlExt {
+    pub basic: DiskControl,
+    pub set_initial_image: unsafe extern "C" fn(c_uint, *const c_char) -> bool,
+    pub get_image_path: unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool,
+    pub get_image_label: unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool,
+}
 pub const MEMDESC_SYSTEM_RAM: u64 = 1 << 2;
 pub const DEVICE_NONE: c_uint = 0;
 pub const DEVICE_JOYPAD: c_uint = 1;
+pub const GET_INPUT_BITMASKS: c_uint = 0x10033;
+pub const JOYPAD_MASK: c_uint = 256;
 pub const DEVICE_POINTER: c_uint = 6;
 pub const DEVICE_MOUSE: c_uint = 2;
 /// `RETRO_DEVICE_SUBCLASS(JOYPAD, 0)` and `(MOUSE, 0)`.

@@ -26,10 +26,10 @@ pub trait Z80Bus {
 /// from its first bytes. GPGX adds these before the instruction's memory
 /// accesses, so a Z80 access happens at this offset from the start.
 pub fn base_cycles(code: [u8; 4]) -> u32 {
-    struct Flat(Box<[u8]>);
+    struct Flat([u8; 4]);
     impl Z80Bus for Flat {
         fn read(&mut self, a: u16) -> u8 {
-            self.0[a as usize]
+            self.0.get(a as usize).copied().unwrap_or(0)
         }
         fn write(&mut self, _: u16, _: u8) {}
         fn input(&mut self, _: u16) -> u8 {
@@ -38,34 +38,32 @@ pub fn base_cycles(code: [u8; 4]) -> u32 {
         fn output(&mut self, _: u16, _: u8) {}
     }
     // Groups: plain, CB, ED, DD/FD, DD/FD CB (opcode after the offset).
-    static TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    static TABLE: std::sync::OnceLock<[u8; 5 * 256]> = std::sync::OnceLock::new();
     let t = TABLE.get_or_init(|| {
         // One bus for every trial run: it drops writes, so clearing the
         // instruction's bytes afterwards leaves it all zeros again.
-        let mut bus = Flat(vec![0; 0x10000].into_boxed_slice());
-        (0..5 * 256)
-            .map(|i| {
-                let op = (i & 0xff) as u8;
-                let bytes: &[u8] = match i >> 8 {
-                    0 => &[op],
-                    1 => &[0xcb, op],
-                    2 => &[0xed, op],
-                    3 => &[0xdd, op],
-                    _ => &[0xdd, 0xcb, 0, op],
-                };
-                bus.0[..bytes.len()].copy_from_slice(bytes);
-                let mut min = u32::MAX;
-                for (bc, f) in [(1, 0), (1, 0xff), (0x100, 0), (0x100, 0xff)] {
-                    let mut z = Z80::new();
-                    z.set_bc(bc);
-                    z.f = f;
-                    // `step_inner`: without the time GPGX adds after the accesses.
-                    min = min.min(z.step_inner(&mut bus));
-                }
-                bus.0[..bytes.len()].fill(0);
-                min as u8
-            })
-            .collect()
+        let mut bus = Flat([0; 4]);
+        std::array::from_fn(|i| {
+            let op = (i & 0xff) as u8;
+            let bytes: &[u8] = match i >> 8 {
+                0 => &[op],
+                1 => &[0xcb, op],
+                2 => &[0xed, op],
+                3 => &[0xdd, op],
+                _ => &[0xdd, 0xcb, 0, op],
+            };
+            bus.0[..bytes.len()].copy_from_slice(bytes);
+            let mut min = u32::MAX;
+            for (bc, f) in [(1, 0), (1, 0xff), (0x100, 0), (0x100, 0xff)] {
+                let mut z = Z80::new();
+                z.set_bc(bc);
+                z.f = f;
+                // `step_inner`: without the time GPGX adds after the accesses.
+                min = min.min(z.step_inner(&mut bus));
+            }
+            bus.0[..bytes.len()].fill(0);
+            min as u8
+        })
     });
     let i = match code {
         [0xcb, op, ..] => 256 + op as usize,

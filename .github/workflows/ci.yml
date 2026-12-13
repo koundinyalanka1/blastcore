@@ -15,6 +15,7 @@ jobs:
     env:
       # The UDP netplay test also joins over IPv6 loopback: fail, not skip.
       BLASTCORE_REQUIRE_IPV6: "1"
+      BLASTCORE_REQUIRE_RCHEEVOS: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain

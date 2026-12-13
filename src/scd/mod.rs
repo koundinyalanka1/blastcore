@@ -665,10 +665,14 @@ impl Scd {
         );
         prg.fill(0);
         word.fill(0);
+        let open = self.hw.cd.status == cd::CD_OPEN;
         let (disc, mode1) = (self.hw.cd.disc.take(), self.mode1);
         *self = Self::new(&bios, self.main_hz);
         self.mode1 = mode1;
         self.insert(disc);
+        if open {
+            self.hw.cd.set_tray_open(true);
+        }
         // Keep frontend-visible allocations stable.
         (self.hw.prg, self.hw.word, self.hw.bram) = (prg, word, bram);
     }

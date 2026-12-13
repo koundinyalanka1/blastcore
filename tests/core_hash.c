@@ -13,6 +13,7 @@
  * that asks for a light gun on port 1 gets core_diff's trigger and sweeping
  * aim. A pointer on port 1 touches the same aim while button 1 (B) is held.
  * OPTS="key=value;..." answers those core options (others get the default).
+ * BITMASKS=1 advertises the libretro joypad mask query to the core.
  * STATE_EVERY=n saves and reloads a state after every n-th frame, and
  * REWIND=a,b saves after frame a and loads that state after frame b, as a
  * frontend's rewind or a netplay rollback does. SKIP=k turns video off
@@ -61,6 +62,7 @@ static bool option(const char *key, const char **value) {
 }
 static bool env(unsigned cmd, void *data) {
     switch (cmd) {
+    case 51 | 0x10000: return getenv("BITMASKS") && !strcmp(getenv("BITMASKS"), "1");
     case 15: { /* GET_VARIABLE */
         struct { const char *key, *value; } *v = data;
         return option(v->key, &v->value);

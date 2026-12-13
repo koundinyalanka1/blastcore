@@ -7,6 +7,10 @@ set -euo pipefail
 rc=${RCHEEVOS_DIR:-local-media/rcheevos}
 lr=${LIBRETRO_COMMON_DIR:-local-media/lrcommon}
 if [[ ! -f $rc/include/rc_runtime.h || ! -f $lr/include/libretro.h ]]; then
+    if [[ ${BLASTCORE_REQUIRE_RCHEEVOS:-0} == 1 ]]; then
+        echo "Missing required rcheevos/libretro-common headers ($rc, $lr)" >&2
+        exit 1
+    fi
     echo "SKIP: rcheevos/libretro-common not found ($rc, $lr)"
     exit 0
 fi

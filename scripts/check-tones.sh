@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tone sweeps against Genesis Plus GX: the PSG on the Master System and the
-# Mega Drive, then the YM2612 (tests/roms/sms_tones.asm, genesis_tones.s).
+# Tone sweeps against Genesis Plus GX: PSG, YM2612 and YM2413.
+# See tests/roms/{sms_tones.asm,genesis_tones.s,sms_fm_tones.asm}.
 # usage: scripts/check-tones.sh [our-core-library]
 # Prints the level of each tone's fundamental in GPGX's output minus
 # Blastcore's, from 500 Hz to 16 kHz, and fails when one differs by more than
@@ -18,9 +18,10 @@ if [ ! -x target/core_diff ] || [ tests/core_diff.c -nt target/core_diff ]; then
     cc -std=gnu11 -O2 -Wall -Wextra -o target/core_diff tests/core_diff.c -ldl -lm
 fi
 out=target/tones
-mkdir -p "$out/sms" "$out/md"
+mkdir -p "$out/sms" "$out/md" "$out/opll"
+cp tests/roms/sms_fm_tones.bin "$out/fm.sms"
 cp tests/roms/sms_tones.bin "$out/tones.sms" # the extension picks the system
-for run in "sms 260 $out/tones.sms" "md 530 tests/roms/genesis_tones.bin"; do
+for run in "sms 260 $out/tones.sms" "md 530 tests/roms/genesis_tones.bin" "opll 260 $out/fm.sms"; do
     read -r sys frames rom <<< "$run"
     code=0
     CONTROLS=off WAV_DIR=$out/$sys target/core_diff "$lib" "$ref" "$rom" "$frames" >/dev/null 2>"$out/$sys/log" || code=$?
@@ -34,6 +35,10 @@ PSG = [3579545 / 32 / n for n in (224, 112, 56, 40, 28, 24, 20, 18, 16, 14, 13, 
 # Operator 4 at block 7 and MUL 3 advances 192 * F-number per 53,267 Hz sample.
 FM = [f * 192 * 53693175 / 1008 / 2**20 for f in
       (51, 103, 205, 287, 410, 478, 574, 636, 718, 820, 882, 954, 1046, 1148, 1271, 1435, 1640)]
+
+# YM2413 custom patch at block 7, multiplier 3 and one tick per 72 Z80 cycles.
+OPLL = [f * 128 * 3 * 3579545 / 72 / 2**19 for f in
+        (14, 27, 55, 77, 110, 128, 154, 170, 192, 220, 236, 256, 280, 308, 341, 384, 439)]
 
 def load(path):
     w = wave.open(path, 'rb')
@@ -75,7 +80,8 @@ def amplitude(rate, x, f, a, b):
     return 2 * math.hypot(re, im) / ws
 
 worst, ok = 0.0, True
-for sys_name, label, tones in (('sms', 'Master System PSG', PSG), ('md', 'Mega Drive PSG, then FM', PSG + FM)):
+for sys_name, label, tones in (('sms', 'Master System PSG', PSG), ('md', 'Mega Drive PSG, then FM', PSG + FM),
+                               ('opll', 'Master System YM2413', OPLL)):
     ro, xo = load(f'{out}/{sys_name}/ours.wav')
     rr, xr = load(f'{out}/{sys_name}/ref.wav')
     found = segments(ro, xo, tones)

@@ -44,12 +44,17 @@ bash scripts/setup-local-media.sh all      # also SingleStepTests/m68000 (~130 M
 
 This needs git, make, a C compiler and network access once. Each component is
 pinned to a commit in the script, so sweep numbers stay comparable; change a pin
-deliberately and record the new baseline in the roadmap.
+deliberately and record the new baseline in the roadmap. Setup verifies the
+revision and detects missing tracked files. If a checkout is incomplete or
+on a different revision, move it aside before rerunning. Local instrumentation
+in existing files is preserved. CI sets `BLASTCORE_REQUIRE_RCHEEVOS=1` to fail
+when either required header is missing. Local offline runs can omit the
+two achievement checkouts.
 
 | Component | Location | Used by |
 | --- | --- | --- |
 | `rcheevos`, `lrcommon` | `local-media/rcheevos`, `local-media/lrcommon` | `scripts/check-rcheevos.sh` (part of the baseline once present) |
-| `gpgx` | `local-media/gpgx/genesis_plus_gx_libretro.{so,dylib}`; untouched copy `local-media/gpgx_ref.*` | `check-gpgx-diff.sh`, `sweep-gpgx.sh`, `check-homebrew.sh` |
+| `gpgx` | `local-media/gpgx/genesis_plus_gx_libretro.{so,dylib}`; untouched copy `local-media/gpgx_ref.*` | `check-gpgx-diff.sh`, `check-address-errors.sh`, `check-tones.sh`, `sweep-gpgx.sh`, `check-homebrew.sh` |
 | `roms` | `local-media/roms/md`, `local-media/roms/sms` (retrobrews `md-games`, `sms-games`; licence notes beside each game in `local-media/retrobrews/`) | sweeps |
 | `z80` | `local-media/z80emu/testfiles/zex{doc,all}.com` | `ZEX=... cargo test --release --lib z80_zex -- --ignored` |
 | `m68k-vectors` | `local-media/m68000-tests/v1` | `SST_M68000=... cargo test --release --lib m68000_vectors -- --ignored` |
@@ -64,7 +69,7 @@ Then follow [DIAGNOSTICS.md](DIAGNOSTICS.md).
 | Flutter | `scripts/check-flutter.sh` (analyze plus Dart FFI, netplay and RA tests) | flutter.dev SDK | flutter.dev SDK |
 | Android SDK and NDK, Rust Android targets | `scripts/check-mobile.sh android` (the RetroPal libretro core for every ABI, through `Makefile.libretro`), `check-flutter.sh --android` (all-ABI libraries plus a JNI export check), `flutter/blastcore/tool/build_android.sh` | Android Studio SDK; `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android` | same |
 | Xcode, Rust iOS targets | `scripts/check-mobile.sh ios` (the RetroPal core for device and simulator), `check-flutter.sh --ios`, `flutter/blastcore/tool/build_ios.sh` (xcframework) | `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios` | not available |
-| RetroArch, Xvfb | `scripts/check-retroarch.sh` (Linux only; skips elsewhere) | not supported | `apt-get install retroarch xvfb` |
+| RetroArch, Xvfb, xauth, Python 3 | `scripts/check-retroarch.sh` on Linux checks disc swaps and saved states with synthetic content. It needs local UDP for frontend commands. | not supported | `apt-get install retroarch xvfb xauth python3` |
 | Python 3 with Pillow | the montage written by `check-homebrew.sh` | `pip install pillow` | `apt-get install python3-pil` |
 
 `tool/build_android.sh` and `scripts/check-mobile.sh` find the NDK through

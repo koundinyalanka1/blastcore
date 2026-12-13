@@ -23,9 +23,49 @@ RetroPal built a debug APK with all three Android ABIs and verified both iOS fra
 
 **2026-12-12 status (Blastcore `main`):** three more slices are merged. The 68000 `CHK` trap takes the time of the SingleStepTests vectors (38 or 40 cycles by how the bound comparison went), and those vectors' `STOP` cases now pass. The PSG and FM output reproduce GPGX’s treble response: GPGX plays high notes more quietly (2 dB at 8 kHz, 5 to 6 dB at 16 kHz), and a 9-tap filter now matches it within 0.17 dB (`scripts/check-tones.sh`). That changes every system’s audio slightly and raises the save-state versions to Mega Drive 19 and Master System 13; older states still load. A damaged save state can no longer overflow a pad’s 6-button timeout. On the homebrew set, 93 of 127 ROMs now match GPGX on every frame, and 123 with a `gpgx-parity` build. Blastcore also requires the latest stable Rust (`rust-version = "1.100"`), and CI no longer checks an older release. CI passed all six jobs at `717f836` (`check`, `flutter` and `mobile` on Ubuntu and macOS, rustc 1.100.1). RetroPal’s pin is still `a824acc`; moving it brings these changes, and its build hosts then need Rust 1.100 or newer.
 
+**Local changes based on `8782aa9` (2026-12-12).** The 68000 now passes all
+317,500 pinned cases for state and timing. See the [address-error probes](DIAGNOSTICS.md#68000-address-errors)
+for a direct GPGX comparison and its scope. The new YM2413 sweep measured a
+maximum difference of 0.10 dB after filtering. Master System states stay at
+v13. A failed local battery write blocks guest joins. Public player snapshots
+taken with borrowed battery RAM carry a marker that protects local saves on
+reload. Older unmarked guest files cannot be distinguished from local states.
+Older players cannot load marked files. Use matching builds for netplay.
+See the [development log](../ROADMAP.md#release-path-and-continuation-point) for
+host verification and outstanding platform checks. These changes are local.
+
+**Local M14l update.** Libretro opens [M3U playlists](../README.md#multi-disc-sega-cd-games)
+and offers disk control. RetroArch 1.20.0 passed swaps, state restore,
+last-disc resume and loading a pre-playlist CUE state on Linux. New libretro
+CD states add a 20-byte prefix that older builds cannot read. Changing
+disc order or replacing a slot can prevent restoration. Check path handling
+for all three CD extensions, disc selection and save slots in RetroPal.
+Standalone player and Flutter playlist support remain open.
+
+**Local rendering, controls and rollback update.** The Mega Drive renderer
+unpacks a tile row at once. The first four sprite slots can zoom horizontally
+on SMS1 and Mark III. Mode 4 reports the leftmost collision first. Test both
+on physical hardware. Libretro requests one mask per joypad when available
+and supports individual button calls otherwise. Check both frontend paths
+when updating RetroPal. The threaded player and rollback code can omit
+unpresented pictures while continuing emulation. Loads validate borrowed
+RAM before copying it into the machine and retain the display buffer.
+The save format is unchanged by these optimizations. See
+[measuring frame time](DIAGNOSTICS.md#measuring-frame-time) for paired runs.
+
+**Local Yage integration.** Tested Blastcore and the Yage native frontend
+based on `04f1fe5` together on Linux. The loader implements environment
+commands 65 and 66, releases temporary cartridge buffers and keeps the
+original path valid. Its optional `test_blastcore` checks real games through
+the native library. All 127 homebrew cases matched on replay. Unloading
+the core now releases legacy options and leaves no heap-backed global CPU,
+VDP or YM2612 tables. See the [development log](../ROADMAP.md#release-path-and-continuation-point).
+The app still excludes Sega CD at import. Neither repository's local
+changes have reached a mobile release.
+
 **Next steps for later sessions:**
-1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): 9 remaining video-only outliers → early MD RAM (frames 2–255) → 8-bit (SMS/GG/SG-1000) early RAM/input timing → audio-only clusters & threshold calibration (including the `asciiwar` YM2612 instrument and a YM2413 tone sweep) → M14i (S&K lock-on, unlicensed MD / SMS mappers; the SVP is done) & M14k (double field, overclock; the render skip and ROM-free state loads are done).
-2. Move RetroPal’s pin to Blastcore’s current `main` (it pins `a824acc`) with RetroPal’s `libretro_manifest.py --update`, then rebuild its Android jniLibs and iOS frameworks with Rust 1.100 or newer (the committed Android libraries are the `4ca94e6` build). Let RetroPal honour environment 65 (`SET_CONTENT_INFO_OVERRIDE`, not handled in `native/yage_env_callback.c`) so that a bare Sega CD `.iso` is passed by path instead of read whole into memory. Then re-run RetroPal T4 tests, and complete T3/T5/T6 qualification (battery saves on real SRAM + EEPROM games, FM audio, NTSC video, cheats, Android emulator / iOS simulator, physical devices including 32-bit ARM TV, and publisher sign-off).
+1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): 9 remaining video-only outliers → early MD RAM (frames 2–255) → 8-bit (SMS/GG/SG-1000) early RAM/input timing → audio-only clusters & threshold calibration (including the `asciiwar` YM2612 instrument and YM2413 rhythm and instrument checks) → M14i (S&K lock-on, unlicensed MD / SMS mappers; the SVP is done) & M14k (overclock and device qualification). Double field, render skip and loading states without copying the ROM are implemented.
+2. Once the changes have a published revision, move RetroPal’s pin from `a824acc` to that revision and rebuild the Android libraries and iOS frameworks with Rust 1.100 or newer. Verify the new loader on both platforms. Repeat T4 and complete T3/T5/T6 qualification, including battery saves, FM audio, NTSC video, cheats, simulators, physical devices including 32-bit ARM TV and publisher sign-off.
 
 Requested ROMs belong in `~/Downloads/retropal_test_roms`. Since 2026-12-04 that test set holds every Sega title requested below, except the Japanese Phantasy Star and Ys for the Master System (their USA versions are present). Its layout and the 10,000-frame sweep are in `docs/DIAGNOSTICS.md` ("Local test set").
 

@@ -15,7 +15,7 @@ fn rom(d: &Path, src: &str, ext: &str) -> PathBuf {
     p
 }
 
-fn run_threaded(p: &mut Player, frames: u64) {
+fn run_threaded(p: &Player, frames: u64) {
     p.stop_at(Some(frames));
     p.start();
     assert!(p.wait_frames(frames, Duration::from_secs(30)));
@@ -30,10 +30,10 @@ fn threaded_run_matches_direct_machine() {
     ] {
         let d = dir(ext);
         let path = rom(&d, src, ext);
-        let mut p = Player::open(&path, &d, None).unwrap();
+        let p = Player::open(&path, &d, None).unwrap();
         p.set_fast_forward(true);
         p.set_buttons(0, button::START | button::A);
-        run_threaded(&mut p, 120);
+        run_threaded(&p, 120);
         let mut m = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
         for _ in 0..120 {
             m.run([button::START | button::A, 0], (0, 0, false));
@@ -63,12 +63,43 @@ fn threaded_run_matches_direct_machine() {
 }
 
 #[test]
+fn unpublished_frames_skip_drawing_and_resume_with_the_correct_picture() {
+    for (src, ext) in [("genesis_smoke.bin", "md"), ("sms_smoke.bin", "sms")] {
+        let d = dir(&format!("frameskip-{ext}"));
+        let path = rom(&d, src, ext);
+        let player = Player::open(&path, &d, None).unwrap();
+        player.set_frameskip(2);
+        player.set_fast_forward(true);
+        let mut reference = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
+        run_threaded(&player, 8);
+        for _ in 0..8 {
+            reference.run([0; 2], (0, 0, false));
+        }
+        {
+            let m = lock(&player.shared.machine);
+            assert!(match &*m {
+                Machine::Md(g) => g.hw.vdp.skip_render,
+                Machine::Ms(m) => m.hw.vdp.skip_render,
+            });
+            assert_eq!(m.save_state(), reference.save_state());
+        }
+        assert_eq!(lock(&player.shared.video).seq, 6);
+        player.stop_at(Some(9));
+        assert!(player.wait_frames(9, Duration::from_secs(10)));
+        reference.run([0; 2], (0, 0, false));
+        let m = lock(&player.shared.machine);
+        assert_eq!(m.save_state(), reference.save_state());
+        assert!(m.video() == reference.video());
+    }
+}
+
+#[test]
 fn state_round_trip_replays_identically() {
     let d = dir("state");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut p = Player::open(&path, &d, None).unwrap();
+    let p = Player::open(&path, &d, None).unwrap();
     p.set_fast_forward(true);
-    run_threaded(&mut p, 30);
+    run_threaded(&p, 30);
     let state = p.save_state();
     p.stop_at(Some(90));
     assert!(p.wait_frames(90, Duration::from_secs(30)));
@@ -95,7 +126,7 @@ unsafe extern "C" fn count_frames(user: *mut c_void, frame: u64) {
 fn frame_callback_reads_memory_on_emulation_thread() {
     let d = dir("hook");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut p = Player::open(&path, &d, None).unwrap();
+    let p = Player::open(&path, &d, None).unwrap();
     assert_eq!(p.console_id(), 1);
     p.set_fast_forward(true);
     let mut ctx: (*const Player, Vec<(u64, u8)>) = (&p, Vec::new());
@@ -103,7 +134,7 @@ fn frame_callback_reads_memory_on_emulation_thread() {
         count_frames,
         (&mut ctx as *mut (*const Player, Vec<(u64, u8)>)).cast(),
     )));
-    run_threaded(&mut p, 60);
+    run_threaded(&p, 60);
     p.set_frame_callback(None);
     let frames: Vec<u64> = ctx.1.iter().map(|f| f.0).collect();
     assert_eq!(frames, (1..=60).collect::<Vec<_>>());
@@ -172,7 +203,7 @@ unsafe extern "C" fn clear_self(user: *mut c_void, _: u64) {
 fn clearing_a_callback_waits_for_the_call_in_progress() {
     let d = dir("unhook");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut p = Player::open(&path, &d, None).unwrap();
+    let p = Player::open(&path, &d, None).unwrap();
     p.set_fast_forward(true);
     let (frame, present) = (Probe::default(), Probe::default());
     p.set_frame_callback(Some((slow_frame, frame.user())));
@@ -198,7 +229,7 @@ fn clear_mid_call(p: &Player, probe: &Probe, clear: fn(&Player)) {
 fn a_frame_callback_can_clear_itself() {
     let d = dir("unhook-self");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut p = Player::open(&path, &d, None).unwrap();
+    let p = Player::open(&path, &d, None).unwrap();
     p.set_fast_forward(true);
     let probe = Probe {
         player: &p as *const Player as usize,
@@ -218,7 +249,7 @@ fn a_frame_callback_can_clear_itself() {
 fn audio_is_resampled_to_device_rate_and_paces_emulation() {
     let d = dir("audio");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut p = Player::open(&path, &d, None).unwrap();
+    let p = Player::open(&path, &d, None).unwrap();
     p.set_audio_rate(48_000);
     let mut buf = vec![0i16; 960 * 2];
     p.read_audio(&mut buf);
@@ -377,11 +408,11 @@ fn multitaps_route_players_in_libretro_order() {
 fn two_players_drive_both_ports() {
     let d = dir("two");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut p = Player::open(&path, &d, None).unwrap();
+    let p = Player::open(&path, &d, None).unwrap();
     p.set_fast_forward(true);
     p.set_buttons(0, button::A);
     p.set_buttons(1, button::START);
-    run_threaded(&mut p, 20);
+    run_threaded(&p, 20);
     let mut m = Machine::load(&std::fs::read(&path).unwrap(), path.to_str()).unwrap();
     for _ in 0..20 {
         m.run([button::A, button::START], (0, 0, false));
@@ -393,14 +424,14 @@ fn two_players_drive_both_ports() {
 fn udp_netplay_matches_offline_run() {
     let d = dir("net");
     let path = rom(&d, "genesis_smoke.bin", "md");
-    let mut host = Player::open(&path, &d, None).unwrap();
-    let mut guest = Player::open(&path, &d, None).unwrap();
+    let host = Player::open(&path, &d, None).unwrap();
+    let guest = Player::open(&path, &d, None).unwrap();
     let port = host.net_host(0, 2, 0, 1).unwrap();
     assert!(guest.net_join(&format!("127.0.0.1:{port}"), 0));
     host.set_buttons(0, button::START);
     guest.set_buttons(1, button::A);
     guest.set_buttons(0, button::C); // not this device's player: ignored
-    for p in [&mut host, &mut guest] {
+    for p in [&host, &guest] {
         p.stop_at(Some(120));
         p.start();
     }
@@ -424,7 +455,13 @@ fn udp_netplay_matches_offline_run() {
         m.run(pads, (0, 0, false));
     }
     assert_eq!(host.save_state(), m.save_state());
-    assert_eq!(guest.save_state(), m.save_state());
+    // Player snapshots carry an ownership marker. Compare the actual
+    // machine bytes to the offline machine and check the public snapshot.
+    let snapshot = guest.save_state();
+    assert_eq!(
+        snapshot.strip_prefix(Player::GUEST_STATE).unwrap(),
+        m.save_state()
+    );
     guest.net_stop();
     assert_eq!(guest.net_status().state, 0);
 }
@@ -484,8 +521,8 @@ fn netplay_compares_the_game_as_loaded() {
         (file("revision.md", &revision), false),
         (file("copy.smd", &smd), true),
     ] {
-        let mut host = Player::open(&host_path, &d, None).unwrap();
-        let mut guest = Player::open(&path, &d, None).unwrap();
+        let host = Player::open(&host_path, &d, None).unwrap();
+        let guest = Player::open(&path, &d, None).unwrap();
         host.net_relay(true, 2, 0, 1);
         guest.net_relay(false, 2, 0, 1);
         host.start();
@@ -513,8 +550,8 @@ fn netplay_guest_keeps_its_own_battery_save() {
     let sram = |p: &Player, at: usize, data: &[u8]| {
         p.with_machine(|m| m.memory(SAVE_RAM).unwrap()[at..at + data.len()].copy_from_slice(data))
     };
-    let mut host = Player::open(&path, &d, Some(&hd)).unwrap();
-    let mut guest = Player::open(&path, &d, Some(&gd)).unwrap();
+    let host = Player::open(&path, &d, Some(&hd)).unwrap();
+    let guest = Player::open(&path, &d, Some(&gd)).unwrap();
     // Unsaved local progress from before joining is written when joining.
     sram(&guest, 0x100, b"LOCAL");
     let own = guest.save_state();
@@ -532,8 +569,25 @@ fn netplay_guest_keeps_its_own_battery_save() {
     let file = std::fs::read(gd.join("game.srm")).unwrap();
     assert_eq!(&file[0x100..0x105], b"LOCAL");
     assert!(file[0x105..].iter().all(|&b| b == 0x22));
-    // A local state makes the battery RAM the guest's own again.
+    // Guest snapshots remain borrowed across a disconnect, failed load,
+    // further snapshots and even a fresh player.
+    let snapshot = guest.save_state();
     guest.net_stop();
+    assert!(guest.load_state(&snapshot));
+    assert!(!guest.load_state(&snapshot[..20]));
+    let continued = guest.save_state();
+    drop(guest);
+    let guest = Player::open(&path, &d, Some(&gd)).unwrap();
+    assert!(guest.load_state(&continued));
+    assert_eq!(
+        guest.with_machine(|m| m.memory(SAVE_RAM).unwrap()[0x4000]),
+        0x11
+    );
+    drop(guest);
+    assert_eq!(std::fs::read(gd.join("game.srm")).unwrap(), file);
+    let guest = Player::open(&path, &d, Some(&gd)).unwrap();
+    assert!(guest.load_state(&snapshot));
+    // A local state makes the battery RAM the guest's own again.
     assert!(guest.load_state(&own));
     sram(&guest, 0x200, b"AFTER");
     drop(guest);
@@ -603,4 +657,114 @@ fn phase5_sram_dots_audio_underrun_relay_drop_and_netplay_guards() {
     p.net_stop();
     assert!(p.load_state(&st));
     assert!(p.set_port_device(0, DEVICE_TEAM_PLAYER));
+}
+
+#[test]
+fn callback_reads_the_requested_player() {
+    let d = dir("review-callback");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let other = Player::open(&path, &d, None).unwrap();
+    other.with_machine(|m| m.memory(SAVE_RAM).unwrap()[0x4000] = 0x22);
+    let mut ctx = (other, AtomicU32::new(256));
+    let active = Player::open(&path, &d, None).unwrap();
+    active.with_machine(|m| m.memory(SAVE_RAM).unwrap()[0x4000] = 0x11);
+    unsafe extern "C" fn inspect(user: *mut c_void, _: u64) {
+        // The context outlives callback removal.
+        let (other, observed) = unsafe { &*user.cast::<(Player, AtomicU32)>() };
+        let mut byte = [0];
+        if other.read_memory(0x14000, &mut byte) == 1 {
+            observed.store(byte[0].into(), SeqCst);
+        } else {
+            observed.store(257, SeqCst);
+        }
+    }
+    active.set_frame_callback(Some((inspect, std::ptr::from_mut(&mut ctx).cast())));
+    {
+        let _busy = lock(&ctx.0.shared.machine);
+        run_threaded(&active, 1);
+        assert_eq!(ctx.1.load(SeqCst), 257, "busy player must return no data");
+    }
+    run_threaded(&active, 2);
+    active.set_frame_callback(None);
+    assert_eq!(
+        ctx.1.load(SeqCst),
+        0x22,
+        "callback read the active player's SRAM"
+    );
+}
+
+#[test]
+fn guest_requires_a_successful_save_before_udp_or_relay_join() {
+    for udp in [false, true] {
+        let d = dir(if udp { "failed-udp" } else { "failed-relay" });
+        let path = rom(&d, "sms_smoke.bin", "sms");
+        let guest = Player::open(&path, &d, Some(&d)).unwrap();
+        let save = d.join("game.srm");
+        let tmp = d.join("game.srm.tmp");
+        let put = |byte| guest.with_machine(|m| m.memory(SAVE_RAM).unwrap()[0x4000] = byte);
+        put(0x22);
+        assert!(guest.save_sram());
+        put(0x33);
+        std::fs::create_dir(&tmp).unwrap();
+        let join = || {
+            if udp {
+                guest.net_join("127.0.0.1:7845", 0)
+            } else {
+                guest.net_relay(false, 2, 0, 1);
+                guest.net_status().state != 0
+            }
+        };
+        assert!(!join());
+        assert_eq!(guest.net_status().state, 0);
+        assert_eq!(std::fs::read(&save).unwrap()[0x4000], 0x22);
+        assert_eq!(
+            guest.with_machine(|m| m.memory(SAVE_RAM).unwrap()[0x4000]),
+            0x33
+        );
+        std::fs::remove_dir(tmp).unwrap();
+        assert!(join());
+        assert_eq!(guest.net_status().state, Phase::Connecting as u32);
+        assert_eq!(std::fs::read(&save).unwrap()[0x4000], 0x33);
+    }
+}
+
+#[test]
+fn concurrent_c_calls_share_one_player_and_start_once() {
+    let d = dir("concurrent-c");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let p = Player::open(&path, &d, None).unwrap();
+    p.stop_at(Some(10));
+    p.set_fast_forward(true);
+    p.set_audio_rate(48_000);
+    std::thread::scope(|scope| {
+        for user in 0..4 {
+            let player = &p;
+            scope.spawn(move || {
+                let handle = std::ptr::from_ref(player).cast_mut();
+                // SAFETY: scoped threads finish while the player is live.
+                unsafe {
+                    smp_start(handle);
+                    let mut pcm = [0; 128];
+                    let mut image = vec![0; MAX_W * 240 * 2];
+                    for _ in 0..100 {
+                        smp_set_buttons(handle, user, 0);
+                        assert_eq!(smp_console_id(handle), 1);
+                        smp_frame_count(handle);
+                        assert!(smp_read_audio(handle, pcm.as_mut_ptr(), 64) <= 64);
+                    }
+                    assert!(player.wait_frames(1, Duration::from_secs(10)));
+                    let frame = smp_copy_frame(
+                        handle,
+                        image.as_mut_ptr(),
+                        image.len(),
+                        MAX_W * 2,
+                        FORMAT_RGB565,
+                    );
+                    assert!(frame > 0);
+                }
+            });
+        }
+    });
+    assert!(p.wait_frames(10, Duration::from_secs(10)));
+    assert_eq!(lock(&p.threads).len(), 2);
 }

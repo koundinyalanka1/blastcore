@@ -27,6 +27,18 @@ pub(crate) fn is_cd_image(path: &str) -> bool {
         .is_some_and(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "cue" | "iso"))
 }
 
+/// Resolve a single image, never another playlist.
+pub(crate) fn read_disc(path: &Path) -> Option<Disc> {
+    let ext = path.extension()?;
+    if ext.eq_ignore_ascii_case("cue") {
+        read_cue(path)
+    } else if ext.eq_ignore_ascii_case("iso") {
+        Disc::iso(Image::open(path)?)
+    } else {
+        None
+    }
+}
+
 /// Most players a machine can take: two Team Players on a Genesis.
 pub(crate) const USERS: usize = 8;
 
@@ -179,7 +191,6 @@ impl Machine {
     /// Draw the frames that follow (`true`), or only run them, for frames a
     /// frontend skips. A frame run without drawing leaves the machine exactly
     /// as a drawn one would; only the picture keeps the last drawn frame.
-    #[cfg_attr(not(feature = "libretro"), allow(dead_code))]
     pub(crate) fn set_draw(&mut self, draw: bool) {
         match self {
             Self::Md(g) => g.hw.vdp.skip_render = !draw,
@@ -213,6 +224,19 @@ impl Machine {
                 let (x, y, w, h) = m.hw.vdp.view();
                 (&m.hw.vdp.frame[y * MAX_W + x..], w, h)
             }
+        }
+    }
+
+    /// Return a consumed frame's audio storage for the next frame. Audio
+    /// leaves the machine while callbacks run or the player holds its queue.
+    pub(crate) fn recycle_audio(&mut self, mut samples: Vec<i16>) {
+        let audio = match self {
+            Self::Md(g) => &mut g.audio,
+            Self::Ms(m) => &mut m.audio,
+        };
+        if samples.capacity() > audio.capacity() {
+            samples.clear();
+            *audio = samples;
         }
     }
 
@@ -408,6 +432,13 @@ impl Machine {
         }
     }
 
+    pub(crate) fn save_state_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Md(g) => g.save_state_into(out),
+            Self::Ms(m) => m.save_state_into(out),
+        }
+    }
+
     pub(crate) fn load_state(&mut self, data: &[u8]) -> bool {
         match self {
             Self::Md(g) => g.load_state(data),
@@ -459,13 +490,12 @@ impl Machine {
     }
 
     pub(crate) fn load_cd_with(path: &str, bios_dir: &Path, setup: Setup) -> Option<Self> {
-        let path = Path::new(path);
-        let disc = if path.extension()?.eq_ignore_ascii_case("cue") {
-            read_cue(path)?
-        } else {
-            Disc::iso(Image::open(path)?)?
-        };
-        let names = match (setup.japan, setup.pal, disc.region()) {
+        Self::boot_disc(Some(read_disc(Path::new(path))?), bios_dir, setup)
+    }
+
+    pub(crate) fn boot_disc(disc: Option<Disc>, bios_dir: &Path, setup: Setup) -> Option<Self> {
+        let region = disc.as_ref().and_then(Disc::region);
+        let names = match (setup.japan, setup.pal, region) {
             (Some(true), _, _) => ["bios_CD_J.bin", "bios_CD_U.bin", "bios_CD_E.bin"],
             (Some(false), Some(true), _) => ["bios_CD_E.bin", "bios_CD_U.bin", "bios_CD_J.bin"],
             (Some(false), Some(false), _) => ["bios_CD_U.bin", "bios_CD_E.bin", "bios_CD_J.bin"],
@@ -485,10 +515,12 @@ impl Machine {
         if region != auto {
             g = Genesis::new_cd(&bios, Some(region)).ok()?;
         }
-        let mut header = [0; 0x200];
-        disc.read(0, &mut header);
-        g.hw.io.read_gun_profile(&header);
-        g.hw.scd.as_mut()?.insert(Some(disc));
+        if let Some(d) = &disc {
+            let mut header = [0; 0x200];
+            d.read(0, &mut header);
+            g.hw.io.read_gun_profile(&header);
+        }
+        g.hw.scd.as_mut()?.insert(disc);
         Some(Self::Md(Box::new(g)))
     }
 

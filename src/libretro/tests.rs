@@ -21,8 +21,13 @@ struct Observed {
     reject_xrgb: bool,
     descriptors: usize,
     pressed: Option<c_uint>,
+    masks: bool,
+    inputs: Vec<(c_uint, c_uint, c_uint)>,
     queries: usize,
     maps: Vec<(usize, usize, usize)>,
+    disk_version: u32,
+    disk: Option<DiskControl>,
+    disk_ext: Option<DiskControlExt>,
     /// `SET_CONTENT_INFO_OVERRIDE` entries: extensions, need_fullpath,
     /// persistent_data.
     overrides: Vec<(String, bool, bool)>,
@@ -66,8 +71,13 @@ impl Observed {
             reject_xrgb: false,
             descriptors: 0,
             pressed: None,
+            masks: false,
+            inputs: Vec::new(),
             queries: 0,
             maps: Vec::new(),
+            disk_version: 0,
+            disk: None,
+            disk_ext: None,
             overrides: Vec::new(),
             version: 0,
             declared: Vec::new(),
@@ -149,11 +159,17 @@ unsafe extern "C" fn env(command: c_uint, data: *mut c_void) -> bool {
     // SAFETY: adapter supplies callback-scoped objects of the declared C layout.
     unsafe {
         match command {
+            GET_INPUT_BITMASKS => return observed().masks,
             SET_SUPPORT_ACHIEVEMENTS => observed().achievements = Some(*data.cast::<bool>()),
             SET_MEMORY_MAPS => {
                 let map = &*data.cast::<MemoryMap>();
                 let d = std::slice::from_raw_parts(map.descriptors, map.num_descriptors as usize);
                 observed().maps = d.iter().map(|d| (d.start, d.len, d.ptr as usize)).collect();
+            }
+            GET_DISK_CONTROL_INTERFACE_VERSION => *data.cast::<u32>() = observed().disk_version,
+            SET_DISK_CONTROL_INTERFACE => observed().disk = Some(*data.cast::<DiskControl>()),
+            SET_DISK_CONTROL_EXT_INTERFACE => {
+                observed().disk_ext = Some(*data.cast::<DiskControlExt>())
             }
             SET_CONTENT_INFO_OVERRIDE => {
                 let mut o = data.cast::<ContentInfoOverride>();
@@ -493,8 +509,11 @@ fn sega_cd_image_boots_bios_from_system_directory() {
     callbacks();
     assert_eq!(
         observed().overrides,
-        [("cue|iso".to_owned(), true, false)],
-        "disc images are passed by path"
+        [
+            ("cue|iso|m3u".to_owned(), true, false),
+            ("bin|md|gen|smd|sms|gg|sg|sc".to_owned(), false, false),
+        ],
+        "path-only discs and temporary cartridge buffers"
     );
     retro_init();
     let dir = SYSTEM_DIR.to_str().unwrap();
@@ -605,6 +624,115 @@ fn mega_mouse_port_device_reads_frontend_mouse() {
     retro_set_controller_port_device(0, DEVICE_JOYPAD);
     retro_run();
     retro_unload_game();
+}
+
+#[test]
+fn joypad_masks_and_legacy_buttons_route_the_same_inputs() {
+    unsafe extern "C" fn buttons(port: c_uint, device: c_uint, _: c_uint, id: c_uint) -> i16 {
+        observed().inputs.push((port, device, id));
+        let bits = [
+            0x8c1b_u16, 0x0104, 0x0020, 0x0080, 0x0200, 0x0040, 0x0100, 0x0001,
+        ];
+        let raw = bits.get(port as usize).copied().unwrap_or_default();
+        match id {
+            JOYPAD_MASK => raw as i16,
+            0..16 => (raw >> id & 1) as i16,
+            _ => 0,
+        }
+    }
+    let _t = Test::new();
+    for masks in [false, true] {
+        observed().masks = masks;
+        callbacks();
+        retro_set_input_state(Some(buttons));
+        retro_init();
+        assert!(load(SMOKE));
+        let run = |users: usize| {
+            observed().inputs.clear();
+            retro_run();
+            let o = observed();
+            let calls = if masks { 1 } else { PAD_MAP.len() };
+            assert_eq!(o.inputs.len(), users * calls);
+            for (i, &(port, device, id)) in o.inputs.iter().enumerate() {
+                assert_eq!((port, device), ((i / calls) as u32, DEVICE_JOYPAD));
+                assert_eq!(id == JOYPAD_MASK, masks);
+            }
+        };
+        let expected = [
+            button::UP | button::A | button::B | button::START | button::X | button::Z,
+            button::C | button::MODE,
+            button::DOWN,
+            button::RIGHT,
+            button::Y,
+            button::LEFT,
+            button::C,
+            button::B,
+        ];
+        run(2);
+        {
+            let c = core();
+            let Machine::Md(g) = &c.session.as_ref().unwrap().machine else {
+                unreachable!()
+            };
+            assert_eq!(g.hw.io.buttons, expected[..2]);
+            assert!(g.audio.is_empty() && g.audio.capacity() >= 1700);
+        }
+        retro_set_controller_port_device(0, DEVICE_TEAM_PLAYER);
+        retro_set_controller_port_device(1, DEVICE_TEAM_PLAYER);
+        run(8);
+        {
+            let c = core();
+            let Machine::Md(g) = &c.session.as_ref().unwrap().machine else {
+                unreachable!()
+            };
+            assert_eq!(g.hw.io.tap_pads, expected);
+        }
+        retro_set_controller_port_device(0, DEVICE_ACTIVATOR);
+        retro_set_controller_port_device(1, DEVICE_NONE);
+        retro_run();
+        {
+            let c = core();
+            let Machine::Md(g) = &c.session.as_ref().unwrap().machine else {
+                unreachable!()
+            };
+            assert_eq!(
+                g.hw.io.buttons,
+                [0x8c1b, 0],
+                "retain the signed mask's top bit"
+            );
+        }
+        retro_deinit();
+    }
+}
+
+#[test]
+fn unplugging_an_sms_pad_stops_input_without_renumbering_the_other_port() {
+    let _t = Test::new();
+    observed().masks = true;
+    callbacks();
+    unsafe extern "C" fn held(port: c_uint, _: c_uint, _: c_uint, _: c_uint) -> i16 {
+        if port == 0 { 1 << 3 } else { 1 << 8 }
+    }
+    retro_set_input_state(Some(held));
+    retro_init();
+    assert!(load_path(
+        include_bytes!("../../tests/roms/sms_smoke.bin"),
+        Some(c"test.sms")
+    ));
+    for (device, pressed) in [
+        (DEVICE_JOYPAD, button::START),
+        (DEVICE_NONE, 0),
+        (DEVICE_JOYPAD, button::START),
+    ] {
+        retro_set_controller_port_device(0, device);
+        retro_run();
+        let c = core();
+        let Machine::Ms(m) = &c.session.as_ref().unwrap().machine else {
+            unreachable!()
+        };
+        assert_eq!(m.hw.buttons, [pressed, button::C]);
+        assert!(m.audio.is_empty() && m.audio.capacity() > 0);
+    }
 }
 
 #[test]
@@ -789,6 +917,7 @@ fn core_options_are_declared_through_both_option_apis() {
         observed().version = version;
         observed().declared.clear();
         retro_set_environment(Some(env));
+        assert_eq!(core().legacy_options.is_some(), version == 0);
         let declared = std::mem::take(&mut observed().declared);
         let keys: Vec<_> = declared.iter().map(|(k, _)| k.as_str()).collect();
         let expected: Vec<_> = options::keys().map(|k| k.to_str().unwrap()).collect();
@@ -849,7 +978,13 @@ fn region_and_timing_options_rebuild_the_machine_and_keep_saves() {
     callbacks();
     set_option("blastcore_region_detect", "pal");
     retro_init();
-    assert!(load(SMOKE));
+    let mut frontend_buffer = SMOKE.to_vec();
+    assert!(load(&frontend_buffer));
+    // A frontend may reclaim the original data immediately, including
+    // before the first run, reset and later region changes.
+    frontend_buffer.fill(0);
+    drop(frontend_buffer);
+    retro_reset();
     assert_eq!(retro_get_region(), 1);
     assert!((av_info().timing.fps - 49.70).abs() < 0.01);
     let sram = retro_get_memory_data(SAVE_RAM);
@@ -1796,4 +1931,211 @@ fn touchscreen_preserves_title_light_guns_across_default_port_setup() {
         assert_eq!(m.hw.devices[0], Device::Pad);
     }
     retro_unload_game();
+}
+
+mod discs {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::fs;
+
+    fn path(name: &str) -> CString {
+        CString::new(format!("{}/multi/{name}", SYSTEM_DIR.to_str().unwrap())).unwrap()
+    }
+
+    fn prepare(version: u32) {
+        observed().disk_version = version;
+        callbacks();
+        retro_init();
+        let dir = std::path::Path::new(SYSTEM_DIR.to_str().unwrap());
+        fs::create_dir_all(dir.join("multi/discs")).unwrap();
+        fs::write(
+            dir.join("bios_CD_U.bin"),
+            include_bytes!("../../tests/roms/scd_boot.bin"),
+        )
+        .unwrap();
+        for (name, marker) in [("one.iso", 1), ("discs/Two disc.ISO", 2)] {
+            let mut iso = vec![0; 16 * 2048];
+            iso[..14].copy_from_slice(b"SEGADISCSYSTEM");
+            iso[0x1f0] = b'U';
+            iso[2048] = marker;
+            fs::write(path(name).to_str().unwrap(), iso).unwrap();
+        }
+        fs::write(
+            path("one.cue").to_str().unwrap(),
+            "FILE one.iso BINARY\n TRACK 01 MODE1/2048\n INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        fs::write(path("game.M3U").to_str().unwrap(),
+            "\u{feff}#EXTM3U\r\n  # comment\r\n\n one.cue \r\n#EXTINF:-1,Act II\r\ndiscs\\Two disc.ISO\r\n").unwrap();
+    }
+
+    fn sector() -> Option<u8> {
+        let mut c = core();
+        let drive = disk::drive(&mut c.session.as_mut()?.machine)?;
+        let mut buf = [0; 2048];
+        drive.disc.as_ref()?.read(1, &mut buf);
+        Some(buf[0])
+    }
+
+    fn snapshot() -> Vec<u8> {
+        let mut data = vec![0; retro_serialize_size()];
+        assert!(retro_serialize(data.as_mut_ptr().cast(), data.len()));
+        data
+    }
+
+    fn restore(data: &[u8]) -> bool {
+        retro_unserialize(data.as_ptr().cast(), data.len())
+    }
+
+    #[test]
+    fn playlist_swaps_keep_bram_and_restore_the_selected_disc() {
+        let _t = Test::new();
+        prepare(1);
+        let ext = observed().disk_ext.unwrap();
+        let disk = ext.basic;
+        assert!(observed().disk.is_none());
+        let two = path("discs/Two disc.ISO");
+        // SAFETY: the frontend keeps paths valid during each call.
+        assert!(unsafe { (ext.set_initial_image)(1, two.as_ptr()) });
+        assert!(load_path(&[], Some(&path("game.M3U"))));
+        assert_eq!((disk.get_num_images)(), 2);
+        assert_eq!((disk.get_image_index)(), 1);
+        assert_eq!(sector(), Some(2));
+        let mut buf = [0; 256];
+        // SAFETY: each requested capacity fits buf.
+        unsafe {
+            assert!(!(ext.get_image_label)(1, buf.as_mut_ptr(), 6));
+            assert!((ext.get_image_label)(1, buf.as_mut_ptr(), 7));
+            assert_eq!(CStr::from_ptr(buf.as_ptr()), c"Act II");
+            assert!((ext.get_image_label)(0, buf.as_mut_ptr(), buf.len()));
+            assert_eq!(CStr::from_ptr(buf.as_ptr()), c"one");
+            assert!((ext.get_image_path)(1, buf.as_mut_ptr(), buf.len()));
+            assert_eq!(CStr::from_ptr(buf.as_ptr()), two.as_c_str());
+            assert!(!(ext.get_image_path)(2, buf.as_mut_ptr(), buf.len()));
+        }
+        let ram = retro_get_memory_data(SYSTEM_RAM);
+        let bram = retro_get_memory_data(SAVE_RAM).cast::<u8>();
+        assert!(!bram.is_null());
+        // SAFETY: mapped BRAM spans 8 KiB until unload.
+        unsafe { *bram.add(99) = 0x52 };
+        let state = snapshot();
+        assert!(!(disk.set_image_index)(0), "tray is closed");
+        assert!((disk.set_eject_state)(true));
+        assert!((disk.set_eject_state)(true));
+        assert!((disk.set_image_index)(0));
+        let tray = snapshot();
+        assert!((disk.set_eject_state)(false));
+        assert_eq!(sector(), Some(1));
+        assert_eq!(retro_get_memory_data(SYSTEM_RAM), ram);
+        assert_eq!(retro_get_memory_data(SAVE_RAM).cast::<u8>(), bram);
+        assert_eq!(unsafe { *bram.add(99) }, 0x52);
+        let before = snapshot();
+        assert!(!restore(&state[..state.len() - 1]));
+        assert_eq!(
+            snapshot(),
+            before,
+            "invalid state cannot change drive or machine"
+        );
+        assert_eq!(sector(), Some(1));
+        assert!(restore(&state));
+        assert_eq!(sector(), Some(2));
+        assert_eq!((disk.get_image_index)(), 1);
+        assert_eq!(snapshot(), state);
+        assert!(restore(&tray));
+        assert!((disk.get_eject_state)());
+        assert_eq!((disk.get_image_index)(), 0);
+        retro_reset();
+        assert!((disk.get_eject_state)());
+        assert!((disk.set_image_index)(1));
+        set_option("blastcore_region_detect", "pal");
+        retro_run();
+        assert_eq!(retro_get_region(), 1);
+        assert_eq!(sector(), Some(2));
+        assert!((disk.get_eject_state)());
+        assert_eq!(retro_get_memory_data(SAVE_RAM).cast::<u8>(), bram);
+        assert_eq!(unsafe { *bram.add(99) }, 0x52);
+        assert_eq!(retro_serialize_size(), state.len());
+        retro_unload_game();
+        assert_eq!((disk.get_num_images)(), 0);
+        assert!(!(disk.set_eject_state)(true));
+        // A stale index/path pair must not silently select another disc.
+        assert!(unsafe { (ext.set_initial_image)(1, path("one.cue").as_ptr()) });
+        assert!(load_path(&[], Some(&path("game.M3U"))));
+        assert_eq!((disk.get_image_index)(), 0);
+    }
+
+    #[test]
+    fn basic_controls_replace_append_remove_and_handle_an_empty_tray() {
+        let _t = Test::new();
+        prepare(0);
+        let d = observed().disk.unwrap();
+        assert!(observed().disk_ext.is_none());
+        assert!(load_path(&[], Some(&path("one.iso"))));
+        let legacy = core().session.as_ref().unwrap().machine.save_state();
+        assert!(restore(&legacy));
+        let first = snapshot();
+        let two = path("discs/Two disc.ISO");
+        let info = GameInfo {
+            path: two.as_ptr(),
+            data: ptr::null(),
+            size: 0,
+            meta: ptr::null(),
+        };
+        // SAFETY: info and two are live. A null GameInfo removes an entry.
+        assert!(!unsafe { (d.replace_image_index)(0, &info) });
+        assert!((d.set_eject_state)(true));
+        assert!((d.add_image_index)());
+        assert_eq!((d.get_num_images)(), 2);
+        assert!(!(d.set_image_index)(1), "unfilled slot");
+        assert!(unsafe { (d.replace_image_index)(1, &info) });
+        assert!((d.set_image_index)(1));
+        assert_eq!(sector(), Some(2));
+        assert!(unsafe { (d.replace_image_index)(0, ptr::null()) });
+        assert_eq!((d.get_image_index)(), 0);
+        assert_eq!((d.get_num_images)(), 1);
+        assert!(!restore(&first), "same index with different content");
+        assert!(!restore(&legacy), "legacy state on replacement disc");
+        assert_eq!(sector(), Some(2));
+        let bad = path("missing.iso");
+        let bad_info = GameInfo {
+            path: bad.as_ptr(),
+            ..info
+        };
+        assert!(!unsafe { (d.replace_image_index)(0, &bad_info) });
+        assert_eq!(sector(), Some(2));
+        assert!((d.set_image_index)(u32::MAX));
+        assert_eq!((d.get_image_index)(), (d.get_num_images)());
+        assert!((d.set_eject_state)(false));
+        assert_eq!(sector(), None);
+        let empty = snapshot();
+        assert!((d.set_eject_state)(true));
+        assert!((d.set_image_index)(0));
+        assert!(restore(&empty));
+        assert_eq!(sector(), None);
+        assert!(!(d.get_eject_state)());
+        assert!((d.set_eject_state)(true));
+        assert!(unsafe { (d.replace_image_index)(0, ptr::null()) });
+        assert_eq!((d.get_num_images)(), 0);
+        assert!(load(SMOKE));
+        assert!(!(d.add_image_index)());
+    }
+
+    #[test]
+    fn playlists_reject_missing_invalid_and_recursive_entries() {
+        let _t = Test::new();
+        prepare(1);
+        let p = path("invalid.m3u");
+        for contents in [
+            "",
+            "#EXTM3U\n\n",
+            "one.iso\nmissing.iso",
+            "invalid.m3u",
+            "one.iso\ngame.M3U",
+            "no.bin",
+        ] {
+            fs::write(p.to_str().unwrap(), contents).unwrap();
+            assert!(!load_path(&[], Some(&p)), "{contents}");
+            assert_eq!(retro_serialize_size(), 0);
+        }
+    }
 }

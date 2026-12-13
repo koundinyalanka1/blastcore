@@ -208,6 +208,29 @@ fn cue_sheet_maps_files_tracks_pregaps_and_raw_sectors() {
 }
 
 #[test]
+fn opening_the_drive_cancels_seeks_and_keeps_controller_memory() {
+    let mut s = Scd::new(&[0; 0x200], 53_693_175);
+    s.insert(Some(Disc::iso(iso()).unwrap()));
+    s.hw.cd.ram[123] = 0xaa;
+    s.hw.cd.fader = [500, 200];
+    let play = [3, 0, 0, 0, 0, 2, 0, 2, 0, 0];
+    cdd(&mut s, play);
+    cdd(&mut s, [0xd, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    for _ in 0..16 {
+        s.clock_devices(CDD_PERIOD);
+    }
+    assert_eq!(s.hw.cd.status, cd::CD_OPEN);
+    assert_eq!(cdd(&mut s, play), [cd::CD_OPEN, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+    assert_eq!(s.hw.cd.lba, 0);
+    assert_eq!(s.hw.cd.ram[123], 0xaa);
+    assert_eq!(s.hw.cd.fader, [500, 200]);
+    s.reset();
+    assert_eq!(cdd(&mut s, [0; 10])[0], cd::CD_OPEN);
+    cdd(&mut s, [0xc, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(cdd(&mut s, [0; 10])[0], cd::CD_TOC);
+}
+
+#[test]
 fn damaged_cue_sheets_are_refused() {
     let open = |_: &str| Some(vec![0u8; 4 * 2352]);
     for time in ["99999999:00:00", "-1:00:00", "00:100:00", "00:00", "a:b:c"] {

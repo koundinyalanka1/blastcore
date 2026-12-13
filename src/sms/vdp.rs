@@ -34,9 +34,9 @@ pub struct Vdp {
     /// The original Master System's 315-5124 VDP (also in the Mark III).
     /// As in GPGX: no 224 or 240-line modes; unused bits of the name
     /// table, colour table, pattern, sprite table and sprite pattern base
-    /// registers mask addresses, as on the TMS9918; and only the first of
-    /// the line's sprites are zoomed horizontally (GPGX `render_obj_m4`:
-    /// all but the last four). Fixed by the console, not saved in states.
+    /// registers mask addresses, as on the TMS9918. Only the first four
+    /// sprite slots on a line can zoom horizontally. Fixed by the console,
+    /// not saved in states.
     pub sms1: bool,
     pal: bool,
     pub vram: Vec<u8>,
@@ -521,29 +521,31 @@ impl Vdp {
         } else {
             (!0, 0x1ff, 0x1ff)
         };
-        // Fine scrolling pushes the last column up to 8 pixels past the
-        // right edge, into the spare bytes. `prio`: 1 where a high-priority
-        // tile pixel with a colour other than 0 hides the sprites.
+        // Fine scrolling can push the last column into the spare bytes.
+        // Keep tile priority and sprite coverage in spare bits of each
+        // palette index until the line is complete.
+        const PRIORITY: u8 = 0x20;
+        const SPRITE: u8 = 0x80;
         let mut idx = [0u8; 256 + 8];
-        let mut prio = [0u8; 256 + 8];
         let mut col_idx = (0x100 - hscroll) >> 3;
         // Fine HScroll shifts tiles right; the leftmost `shift` pixels are palette 0,
         // low priority, and tile fetching advances by one column (GPGX `render_bg_m4`).
         if shift != 0 {
             col_idx += 1;
         }
-        let mut vs = self.vscroll as usize;
+        let scrolled = y + self.vscroll as usize;
+        let mut row = if tall { scrolled & 255 } else { scrolled % 224 };
+        // Bound the 14-bit address space once for all tile and sprite reads.
+        let vram = &self.vram[..0x4000];
         // A skipped frame needs no background: sprites collide only with sprites.
         let columns = if self.skip_render { 0 } else { 32 };
         for column in 0..columns {
             if column == 24 && r[0] & 0x80 != 0 {
-                vs = 0;
+                row = y;
             }
-            let row = if tall { (y + vs) & 255 } else { (y + vs) % 224 };
             let e = name + (((row >> 3) * 64) & nt_mask) + (col_idx & 0x1f) * 2;
             col_idx += 1;
-            let entry =
-                self.vram[e & 0x3fff] as usize | (self.vram[(e + 1) & 0x3fff] as usize) << 8;
+            let entry = vram[e & 0x3fff] as usize | (vram[(e + 1) & 0x3fff] as usize) << 8;
             let py = if entry & 0x400 != 0 {
                 7 - (row & 7)
             } else {
@@ -551,31 +553,30 @@ impl Vdp {
             };
             let tile = entry & 0x1ff;
             let (t01, t23) = (tile & tile01, tile & tile23);
-            // Bit 4 of each pixel's palette index: the tile's palette.
-            let palette = ((entry >> 7) & 0x10) as u64 * BYTE_ONES;
+            // Bits 11 and 12 become palette select and priority.
+            let attributes = ((entry >> 7) & 0x30) as u64 * BYTE_ONES;
             let x0 = shift + column * 8;
             // Bitplanes 0-1 come from `t01`, 2-3 from `t23`.
             let (a01, a23) = (t01 * 32 + py * 4, t23 * 32 + py * 4);
-            let mut pixels = row_pixels([
-                self.vram[a01],
-                self.vram[a01 + 1],
-                self.vram[a23 + 2],
-                self.vram[a23 + 3],
-            ]);
+            let mut pixels = row_pixels([vram[a01], vram[a01 + 1], vram[a23 + 2], vram[a23 + 3]]);
             if entry & 0x200 != 0 {
                 pixels = pixels.swap_bytes();
             }
-            // 1 in the byte of each pixel whose colour is not 0; the shifts
-            // stay within each byte's low bit, since colours are below 16.
-            let opaque = (pixels | pixels >> 1 | pixels >> 2 | pixels >> 3) & BYTE_ONES;
-            let hides = if entry & 0x1000 != 0 { opaque } else { 0 };
-            idx[x0..x0 + 8].copy_from_slice(&(pixels | palette).to_le_bytes());
-            prio[x0..x0 + 8].copy_from_slice(&hides.to_le_bytes());
+            idx[x0..x0 + 8].copy_from_slice(&(pixels | attributes).to_le_bytes());
         }
-        let zoom = 1 + (r[1] & 1) as usize;
-        let mut drawn = [false; 256];
+        let zoom = (r[1] & 1) as usize;
         let slot = y & 1;
         let hardware = self.obj_count[slot] as usize;
+        // The 315-5124 magnifies the first four sprite slots, even on
+        // sparse lines. GPGX instead excludes the last four in the list.
+        let wide_slots = if !self.sms1 {
+            usize::MAX
+        } else if cfg!(feature = "gpgx-parity") {
+            hardware.saturating_sub(4)
+        } else {
+            4
+        };
+        let mut collision_x = None;
         // A skipped frame decodes sprites only to find the first collision,
         // which the sprites past the hardware limit never cause.
         let decode = match (self.skip_render, self.status & 0x20 != 0) {
@@ -583,68 +584,74 @@ impl Vdp {
             (true, false) => hardware,
             (true, true) => 0,
         };
-        let objs = self.obj[slot];
-        // Lent out for the loop, which only reads it.
-        let extra = std::mem::take(&mut self.extra[slot]);
         // 315-5124: register 6 bits 0-1 mask sprite pattern bits 6-7.
         let sg_mask = if self.sms1 {
             0x3f | (r[6] as usize & 3) << 6
         } else {
             0xff
         };
-        for (k, &[row, x, n, _]) in objs[..hardware]
+        for (k, &[row, x, n, _]) in self.obj[slot][..hardware]
             .iter()
-            .chain(&extra)
+            .chain(&self.extra[slot])
             .enumerate()
             .take(decode)
         {
             let x = x as i32 - if r[0] & 8 != 0 { 8 } else { 0 };
             let n = (n as usize & sg_mask) | ((r[6] as usize & 4) << 6);
-            let zoom = if self.sms1 && k + 4 >= hardware {
-                1
-            } else {
-                zoom
-            };
+            let zoom = if k < wide_slots { zoom } else { 0 };
             let row = row as usize;
             let a = (n + (row >> 3)) * 32 + (row & 7) * 4;
-            let pixels = row_pixels(std::array::from_fn(|p| self.vram[(a + p) & 0x3fff]));
+            let pixels = row_pixels(std::array::from_fn(|p| vram[(a + p) & 0x3fff]));
             // Colour 0 neither shows nor collides.
             if pixels == 0 {
                 continue;
             }
             let pixels = pixels.to_le_bytes();
-            for px in 0..8 * zoom {
+            for px in 0..(8 << zoom) {
                 let sx = x + px as i32;
                 if !(0..256).contains(&sx) {
                     continue;
                 }
-                let c = pixels[px / zoom];
+                let c = pixels[px >> zoom];
                 let sx = sx as usize;
                 if c == 0 {
                     continue;
                 }
-                if drawn[sx] {
+                let dst = &mut idx[sx];
+                if *dst & SPRITE != 0 {
                     // Sprites past the hardware limit never set the collision flag.
                     if k < hardware && self.status & 0x20 == 0 {
-                        self.spr_col = ((y as u16) << 8) | (((sx + 13) >> 1) as u16);
-                        self.status |= 0x20;
+                        // Table order controls priority. The status flag
+                        // becomes visible in beam order, from left to right.
+                        collision_x = Some(match collision_x {
+                            Some(first) if cfg!(feature = "gpgx-parity") => first,
+                            Some(first) => sx.min(first),
+                            None => sx,
+                        });
                     }
                     continue;
                 }
-                drawn[sx] = true;
-                if prio[sx] == 0 {
-                    idx[sx] = 16 | c;
+                // An opaque priority tile hides a sprite but does not
+                // prevent that sprite colliding with a later one.
+                if *dst & PRIORITY == 0 || *dst & 15 == 0 {
+                    *dst = 16 | c;
                 }
+                *dst |= SPRITE;
             }
         }
-        self.extra[slot] = extra;
-        if r[0] & 0x20 != 0 {
-            idx[..8].fill(0x40);
+        if let Some(x) = collision_x {
+            self.spr_col = ((y as u16) << 8) | (((x + 13) >> 1) as u16);
+            self.status |= 0x20;
         }
         if (y as u16) + 1 < self.height {
             self.parse_sprites(y as i32);
         }
-        self.last_idx.copy_from_slice(&idx[..256]);
+        for (dst, src) in self.last_idx.iter_mut().zip(idx.iter()) {
+            *dst = src & 0x1f;
+        }
+        if r[0] & 0x20 != 0 {
+            self.last_idx[..8].fill(0x40);
+        }
     }
 
     /// GPGX `parse_satb_m4` / `parse_satb_tms`: find up to 8 (Mode 4) or 4 (TMS)
@@ -696,12 +703,13 @@ impl Vdp {
             return;
         }
         let height = if r[1] & 2 != 0 { 16 } else { 8 };
-        let sat = (r[5] as usize & 0x7e) << 7;
+        let base = (r[5] as usize & 0x7e) << 7;
+        let sat = &self.vram[base..base + 256];
         // 315-5124: register 5 bit 0 masks bit 7 of the X and pattern entries.
         let xn = if self.sms1 && r[5] & 1 == 0 { 0 } else { 0x80 };
         let mut count = 0;
         for i in 0..64 {
-            let mut y = self.vram[sat + i] as i32;
+            let mut y = sat[i] as i32;
             if y == 208 && h == 192 {
                 break;
             }
@@ -710,11 +718,11 @@ impl Vdp {
             }
             let row = (line - y) >> (r[1] & 1);
             if (0..height).contains(&row) {
-                let mut n = self.vram[sat + xn + 1 + i * 2];
+                let mut n = sat[xn + 1 + i * 2];
                 if height == 16 {
                     n &= 0xfe;
                 }
-                let o = [row as u8, self.vram[sat + xn + i * 2], n, 0];
+                let o = [row as u8, sat[xn + i * 2], n, 0];
                 if count == 8 {
                     self.spr_ovr |= (0..h).contains(&line);
                     if self.sprite_limit {
@@ -1020,6 +1028,89 @@ fn row_pixels(planes: [u8; 4]) -> u64 {
 #[cfg(test)]
 mod sprite_limit_tests {
     use super::*;
+
+    // Solid opaque sprites on scanline zero, with a transparent background.
+    fn sprite_row(sms1: bool, zoom: bool, positions: &[u8], skip: bool) -> Vdp {
+        let mut v = Vdp::new(Kind::Sms, false);
+        v.sms1 = sms1;
+        v.skip_render = skip;
+        v.regs[0] = 4;
+        v.regs[1] = 0x40 | u8::from(zoom);
+        v.regs[2] = 0xff;
+        v.regs[5] = 0x7f;
+        v.regs[6] = 3;
+        v.cram[17] = 0x3f;
+        v.vram[32] = 0xff;
+        for (i, &x) in positions.iter().enumerate() {
+            v.vram[0x3f00 + i] = 0xff;
+            v.vram[0x3f80 + i * 2] = x;
+            v.vram[0x3f81 + i * 2] = 1;
+        }
+        v.vram[0x3f00 + positions.len()] = 0xd0;
+        v.parse_sprites(-1);
+        v.render_line(0);
+        v
+    }
+
+    #[test]
+    fn priority_masks_colour_but_preserves_sprite_collisions() {
+        let mut v = sprite_row(false, false, &[0, 0], false);
+        v.read_status();
+        v.vram[0x3801] = 0x10; // High-priority tile zero
+        v.vram[0] = 0xf0; // Four opaque pixels, four transparent
+        v.render_line(0);
+        assert_eq!(&v.last_idx[..8], &[1, 1, 1, 1, 17, 17, 17, 17]);
+        assert_eq!(v.read_status_at(0, 6) & 0x20, 0x20);
+        v.regs[0] |= 0x20; // Left-column blanking is applied last
+        v.render_line(0);
+        assert_eq!(&v.last_idx[..8], &[0x40; 8]);
+        assert_eq!(v.read_status_at(0, 6) & 0x20, 0x20);
+    }
+
+    #[test]
+    fn original_vdp_horizontal_zoom_depends_on_sprite_slot() {
+        let x = [0, 24, 48, 72, 96, 120, 144, 168];
+        for count in 1..=8 {
+            for sms1 in [true, false] {
+                let v = sprite_row(sms1, true, &x[..count], false);
+                for (i, &left) in x[..count].iter().enumerate() {
+                    let wide = !sms1
+                        || if cfg!(feature = "gpgx-parity") {
+                            i + 4 < count
+                        } else {
+                            i < 4
+                        };
+                    let start = left as usize;
+                    let width = if wide { 16 } else { 8 };
+                    assert!(
+                        v.frame[start..start + width].iter().all(|&p| p == 0xffffff),
+                        "SMS1={sms1}, sprite {i} of {count}"
+                    );
+                    assert_eq!(v.frame[start + width], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mode4_collision_follows_visible_pixels_even_on_skipped_frames() {
+        for skip in [true, false] {
+            // The first pair in table order hits at x=200. The beam reaches
+            // the later pair at x=20 first.
+            let mut v = sprite_row(false, false, &[196, 200, 16, 20], skip);
+            let hc = if cfg!(feature = "gpgx-parity") {
+                106
+            } else {
+                16
+            };
+            assert_eq!(v.read_status_at(0, hc - 1) & 0x20, 0);
+            assert_eq!(v.read_status_at(0, hc) & 0x20, 0x20);
+            assert_eq!(v.read_status() & 0x20, 0, "reading acknowledges collision");
+            // Only a magnified sprite spans the 12-pixel separation.
+            let mut v = sprite_row(true, true, &[0, 12], skip);
+            assert_eq!(v.read_status() & 0x20 != 0, !cfg!(feature = "gpgx-parity"));
+        }
+    }
 
     /// Nine opaque Mode 4 sprites side by side on line 0, where the hardware
     /// draws eight. Returns the ninth sprite's pixel, the backdrop and the VDP.

@@ -25,7 +25,9 @@ ra.events.listen(showToast);
 
 // Netplay: the host waits for the guest, then both start from the host's state.
 final port = host.hostNetplay(devices: 2, delay: 2);   // UDP 7845 by default
-guest.joinNetplay('192.168.1.20:$port');
+if (!guest.joinNetplay('192.168.1.20:$port')) {
+  throw StateError('Check the host address and battery save directory.');
+}
 await guest.bindControllers(firstUser: guest.netplay.firstUser);
 
 // Close detaches the views still showing the player and unloads its
@@ -34,6 +36,14 @@ await player.close();
 ```
 
 Battery saves are written when the player closes, and by `saveSram()`. While a `SegaView` shows a player it also writes them when the app is paused, because Android and iOS can end a backgrounded app without closing the player; without a view, call `saveSram()` on `AppLifecycleState.paused` yourself. Saves go through a temporary file and a rename, so an interrupted write keeps the previous save.
+
+A guest saves local progress before starting a session. On a failed save,
+`joinNetplay` returns false and `relayNetplay` throws `StateError`. Fix the
+save location and retry. After receiving host battery RAM, the guest skips
+battery writes until a local snapshot is loaded or the game is reopened.
+New guest snapshots keep that protection after a reload. Use a matching
+player build to load them. Old snapshots lack an ownership marker, so avoid
+loading an old guest snapshot over local progress.
 
 ## Building native code
 

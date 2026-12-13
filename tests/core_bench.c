@@ -7,9 +7,14 @@
  * two seconds and then right plus alternating buttons, to get past the title
  * screen into play; each timed run is another `frames` frames, followed by
  * 500 state saves and 500 loads. One line goes to stdout. Compare builds on an
- * otherwise idle machine. Optional: never used by the baseline.
+ * otherwise idle machine. DETAIL=1 appends median and p95 frame times for
+ * the video-on pass. CPU_TIME=1 measures process CPU time instead of wall
+ * time. FMT=rgb565 requests 16-bit video. PAIR=other.so compares the two
+ * video-on passes in alternating order, without the other measurements.
+ * Optional, outside the baseline.
  */
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +28,7 @@ static bool video_enabled = true;
 static unsigned null_frames;
 static unsigned pad;
 static int want_format = 1; /* 1=XRGB8888, 2=RGB565 */
+static clockid_t bench_clock = CLOCK_MONOTONIC;
 
 static bool option(const char *key, const char **value) {
     size_t n = strlen(key);
@@ -49,6 +55,7 @@ static bool env(unsigned cmd, void *data) {
         return option(v->key, &v->value);
     }
     case 10: return *(int *)data == want_format; /* SET_PIXEL_FORMAT */
+    case 51 | 0x10000: return true; /* GET_INPUT_BITMASKS */
     case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
     case 47 | 0x10000: *(int *)data = video_enabled ? 3 : 2; return true; /* GET_AUDIO_VIDEO_ENABLE */
     default: return false;
@@ -66,64 +73,152 @@ static int16_t input(unsigned port, unsigned dev, unsigned idx, unsigned id) {
 }
 static double now(void) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (clock_gettime(bench_clock, &t)) { perror("clock_gettime"); exit(2); }
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static int compare_times(const void *ap, const void *bp) {
+    double a = *(const double *)ap, b = *(const double *)bp;
+    return (a > b) - (a < b);
+}
+
+struct core {
+    void (*run)(void);
+    size_t (*state_size)(void);
+    bool (*save)(void *, size_t);
+    bool (*restore)(const void *, size_t);
+};
+
+static struct core open_core(const char *path, const struct game_info *game, void (*other)(void)) {
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { fprintf(stderr, "%s\n", dlerror()); exit(2); }
+    void (*set_env)(bool (*)(unsigned, void *)), (*set_video)(void *), (*set_audio)(void *);
+    void (*set_batch)(void *), (*set_poll)(void *), (*set_input)(void *), (*init)(void);
+    bool (*load)(const struct game_info *);
+    struct core c = {0};
+#define S(v, n) do { void *s = dlsym(lib, n); if (!s) { fprintf(stderr, "missing %s\n", n); exit(2); } memcpy(&v, &s, sizeof s); } while (0)
+    S(set_env, "retro_set_environment"); S(set_video, "retro_set_video_refresh");
+    S(set_audio, "retro_set_audio_sample"); S(set_batch, "retro_set_audio_sample_batch");
+    S(set_poll, "retro_set_input_poll"); S(set_input, "retro_set_input_state");
+    S(init, "retro_init"); S(load, "retro_load_game"); S(c.run, "retro_run");
+    S(c.state_size, "retro_serialize_size"); S(c.save, "retro_serialize"); S(c.restore, "retro_unserialize");
+#undef S
+    if (c.run == other) { fprintf(stderr, "PAIR requires distinct libraries\n"); exit(2); }
+    set_env(env); set_video((void *)video); set_audio((void *)sample); set_batch((void *)batch);
+    set_poll((void *)poll); set_input((void *)input);
+    init();
+
+    if (!load(game)) { fprintf(stderr, "load failed: %s\n", path); exit(2); }
+    return c;
+}
+
+static void controls(unsigned i) {
+    pad = i > 200 && i % 120 < 5 ? 1u << 3 : 0;
+    if (i > 600) pad = 1u << 7 | (i / 30 % 2 ? 1u << 8 : 1u << 0);
+}
+
+/* Alternate which core runs first for each frame, including the warmup.
+ * Time only retro_run. Both cores receive the same input, including while
+ * timing. The paired mode compares execution cost, not output accuracy. */
+static int compare_runs(struct core a, struct core b, int frames) {
+    struct core cores[2] = {a, b};
+    double total[2] = {0};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < frames; i++) {
+            controls((unsigned)pass * (unsigned)frames + (unsigned)i);
+            for (int j = 0; j < 2; j++) {
+                int k = (i & 1) ^ j;
+                double start = pass ? now() : 0;
+                cores[k].run();
+                if (pass) total[k] += now() - start;
+            }
+        }
+    }
+    if (null_frames || total[0] <= 0 || total[1] <= 0) {
+        fprintf(stderr, "invalid comparison: skipped frames or missing timing\n");
+        return 1;
+    }
+    printf("frames %d  first %.5f ms  second %.5f ms  change %+.2f%%  %s time\n",
+           frames, total[0] * 1e3 / frames, total[1] * 1e3 / frames,
+           (total[1] / total[0] - 1) * 100,
+           bench_clock == CLOCK_PROCESS_CPUTIME_ID ? "CPU" : "wall");
+    return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s core.so rom [frames]\n", argv[0]); return 2; }
     if (getenv("FMT") && !strcmp(getenv("FMT"), "rgb565")) want_format = 2;
-    int frames = argc > 3 ? atoi(argv[3]) : 3000;
-    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 2; }
-    void (*set_env)(bool (*)(unsigned, void *)), (*set_video)(void *), (*set_audio)(void *);
-    void (*set_batch)(void *), (*set_poll)(void *), (*set_input)(void *), (*init)(void), (*run)(void);
-    bool (*load)(const struct game_info *);
-    size_t (*state_size)(void);
-    bool (*save)(void *, size_t), (*restore)(const void *, size_t);
-#define S(v, n) do { void *s = dlsym(lib, n); if (!s) { fprintf(stderr, "missing %s\n", n); return 2; } memcpy(&v, &s, sizeof s); } while (0)
-    S(set_env, "retro_set_environment"); S(set_video, "retro_set_video_refresh");
-    S(set_audio, "retro_set_audio_sample"); S(set_batch, "retro_set_audio_sample_batch");
-    S(set_poll, "retro_set_input_poll"); S(set_input, "retro_set_input_state");
-    S(init, "retro_init"); S(load, "retro_load_game"); S(run, "retro_run");
-    S(state_size, "retro_serialize_size"); S(save, "retro_serialize"); S(restore, "retro_unserialize");
-    set_env(env); set_video((void *)video); set_audio((void *)sample); set_batch((void *)batch);
-    set_poll((void *)poll); set_input((void *)input);
-    init();
-
+    char *end = NULL;
+    long count = argc > 3 ? strtol(argv[3], &end, 10) : 3000;
+    if (count <= 0 || count >= INT_MAX || (end && *end)) {
+        fprintf(stderr, "expected a positive frame count\n"); return 2;
+    }
+    int frames = (int)count;
+    if (getenv("CPU_TIME") && !strcmp(getenv("CPU_TIME"), "1"))
+        bench_clock = CLOCK_PROCESS_CPUTIME_ID;
+    bool detail = getenv("DETAIL") && !strcmp(getenv("DETAIL"), "1");
     FILE *f = fopen(argv[2], "rb");
     if (!f) { perror(argv[2]); return 2; }
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
     void *rom = malloc(len > 0 ? (size_t)len : 1);
-    if (len < 0 || fread(rom, 1, (size_t)len, f) != (size_t)len) { fclose(f); return 2; }
+    if (!rom || len < 0 || fread(rom, 1, (size_t)len, f) != (size_t)len) { fclose(f); return 2; }
     fclose(f);
     struct game_info game = {argv[2], rom, (size_t)len, NULL};
-    if (!load(&game)) { fprintf(stderr, "load failed\n"); return 2; }
-
-    for (int i = 0; i < frames; i++) { /* into play: Start, then right and buttons */
-        pad = i > 200 && i % 120 < 5 ? 1u << 3 : 0;
-        if (i > 600) pad = 1u << 7 | (i / 30 % 2 ? 1u << 8 : 1u << 0);
-        run();
+    struct core c = open_core(argv[1], &game, NULL);
+    const char *pair = getenv("PAIR");
+    if (pair && *pair) {
+        struct core other = open_core(pair, &game, c.run);
+        return compare_runs(c, other, frames);
     }
-    size_t size = state_size();
+    double *times = detail ? calloc((size_t)frames, sizeof *times) : NULL;
+    if (detail && !times) return 2;
+    for (int i = 0; i < frames; i++) { /* into play: Start, then right and buttons */
+        controls(i);
+        c.run();
+    }
+    size_t size = c.state_size();
     void *state = malloc(size);
+    if (!size || !state) { fprintf(stderr, "missing state buffer\n"); return 2; }
     double t0 = now();
-    for (int i = 0; i < frames; i++) run();
+    if (detail) {
+        double previous = t0;
+        for (int i = 0; i < frames; i++) {
+            c.run();
+            double current = now();
+            times[i] = (current - previous) * 1e3;
+            previous = current;
+        }
+    } else {
+        for (int i = 0; i < frames; i++) c.run();
+    }
     double t1 = now();
     video_enabled = false;
-    for (int i = 0; i < frames; i++) run();
+    for (int i = 0; i < frames; i++) c.run();
     double t2 = now();
     video_enabled = true;
     const int reps = 500;
-    for (int i = 0; i < reps; i++) save(state, size);
+    for (int i = 0; i < reps; i++) {
+        if (!c.save(state, size)) { fprintf(stderr, "save failed\n"); return 1; }
+    }
     double t3 = now();
-    for (int i = 0; i < reps; i++) restore(state, size);
+    for (int i = 0; i < reps; i++) {
+        if (!c.restore(state, size)) { fprintf(stderr, "restore failed\n"); return 1; }
+    }
     double t4 = now();
     const char *name = strrchr(argv[2], '/') ? strrchr(argv[2], '/') + 1 : argv[2];
-    printf("%-40.40s run %.3f ms  no video %.3f ms  save %.3f ms  load %.3f ms  state %zu B  skipped %u/%d\n",
+    printf("%-40.40s run %.3f ms  no video %.3f ms  save %.3f ms  load %.3f ms  state %zu B  skipped %u/%d",
            name, (t1 - t0) * 1e3 / frames, (t2 - t1) * 1e3 / frames, (t3 - t2) * 1e3 / reps,
            (t4 - t3) * 1e3 / reps, size, null_frames, frames);
+    if (detail) {
+        qsort(times, (size_t)frames, sizeof *times, compare_times);
+        double median = (times[(frames - 1) / 2] + times[frames / 2]) / 2;
+        printf("  median %.4f ms  p95 %.4f ms", median, times[frames - 1 - frames / 20]);
+    }
+    if (bench_clock == CLOCK_PROCESS_CPUTIME_ID) printf("  CPU time");
+    putchar('\n');
+    free(times);
+    free(state);
     return 0;
 }

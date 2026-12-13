@@ -938,10 +938,14 @@ impl Session {
     }
 
     fn save(&mut self, m: &Machine, f: u32) {
-        if self.states.len() > MAX_ROLLBACK as usize + 1 {
-            self.states.pop_front();
-        }
-        self.states.push_back((f, m.save_state()));
+        // Reuse the oldest slot once it falls outside the rollback window.
+        let mut buf = if self.states.len() > MAX_ROLLBACK as usize + 1 {
+            self.states.pop_front().expect("nonempty history").1
+        } else {
+            Vec::new()
+        };
+        m.save_state_into(&mut buf);
+        self.states.push_back((f, buf));
     }
 
     #[cfg(test)]
@@ -960,16 +964,25 @@ impl Session {
         let Some(pos) = self.states.iter().position(|s| s.0 == g) else {
             return self.rejected(REJECT_STATE);
         };
-        let (_, state) = self.states.drain(pos..).next().expect("found");
-        if !m.load_state(&state) {
+        if !m.load_state(&self.states[pos].1) {
             return self.rejected(REJECT_STATE);
         }
         self.stats.rollbacks += 1;
         self.stats.rollback_frames += (self.frame - g) as u64;
-        for f in g..self.frame {
-            self.save(m, f);
-            self.run_frame(m, f);
+        // The snapshot at g already precedes the wrong input. Replace
+        // only its successors, in place, keeping the history allocations.
+        // Replayed frames are never presented. Clock collision flags,
+        // input and audio as usual, without composing unseen pictures.
+        m.set_draw(false);
+        for (slot, f) in (pos..).zip(g..self.frame) {
+            debug_assert_eq!(self.states[slot].0, f);
+            if f != g {
+                m.save_state_into(&mut self.states[slot].1);
+            }
+            let audio = self.run_frame(m, f);
+            m.recycle_audio(audio);
         }
+        m.set_draw(true);
     }
 
     /// Hash newly confirmed sync-point states and compare with neighbours.
@@ -1014,7 +1027,7 @@ impl Session {
 
     /// Run the next frame with `local` as this device's input, after any
     /// rollback that newly arrived input requires.
-    pub fn step(&mut self, m: &mut Machine, local: Input) -> Step {
+    pub fn step(&mut self, m: &mut Machine, local: Input, draw: bool) -> Step {
         if self.phase != Phase::Running {
             return Step::Stall;
         }
@@ -1035,6 +1048,7 @@ impl Session {
         t.have = f + 1;
         let frame = self.frame;
         self.save(m, frame);
+        m.set_draw(draw);
         let audio = self.run_frame(m, frame);
         self.frame += 1;
         self.send_inputs();

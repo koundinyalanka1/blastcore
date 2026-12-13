@@ -1304,12 +1304,13 @@ impl Genesis {
                 z80: false,
             };
             let c = self.cpu.step(&mut bus).max(4);
-            let var_cycles = if fetch {
-                refresh_skip(self.cpu.opcode(), c)
-            } else {
-                None
-            };
-            if var_cycles.is_some_and(|v| start + v * 7 >= self.refresh) {
+            // Only an instruction spanning the next refresh can defer it.
+            // The variable part never exceeds the instruction's own cycles.
+            let elapsed = c * 7;
+            if fetch
+                && start + elapsed >= self.refresh
+                && refresh_skip(self.cpu.opcode(), c).is_some_and(|v| start + v * 7 >= self.refresh)
+            {
                 self.refresh += REFRESH_MCLK;
             }
             if held.is_some() && fetch {
@@ -1324,7 +1325,7 @@ impl Genesis {
                 // The E-clock phase is this instruction's start.
                 self.prev_ipl = self.hw.vdp.ipl();
             }
-            self.cpu_mclk += c * 7 + std::mem::take(&mut self.hw.stall);
+            self.cpu_mclk += elapsed + std::mem::take(&mut self.hw.stall);
             #[cfg(feature = "gpgx-parity")]
             if let Some((before, _)) = held
                 && fetch
@@ -1617,7 +1618,16 @@ impl Genesis {
     }
 
     pub fn save_state(&self) -> Vec<u8> {
-        let mut w = StateWriter::new();
+        let mut out = Vec::new();
+        self.save_state_into(&mut out);
+        out
+    }
+
+    pub(crate) fn save_state_into(&self, out: &mut Vec<u8>) {
+        let mut w = StateWriter {
+            buf: std::mem::take(out),
+        };
+        w.buf.clear();
         w.buf.extend_from_slice(STATE_MAGIC);
         self.cpu.save(&mut w);
         self.z80.save(&mut w);
@@ -1666,7 +1676,7 @@ impl Genesis {
         if let Some(s) = &self.hw.svp {
             s.save(&mut w);
         }
-        w.buf
+        *out = w.buf;
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> bool {
@@ -1702,14 +1712,11 @@ impl Genesis {
             cpu.load_legacy(&mut r);
             z80.load_legacy(&mut r);
         }
-        let mut ram = vec![0; 0x10000];
-        let mut zram = vec![0; 0x2000];
-        r.bytes_into(&mut ram);
-        r.bytes_into(&mut zram);
-        // Avoid cloning the multi-megabyte cartridge ROM on every state load.
-        let mut sram_buf = vec![0u8; self.hw.cart.sram.len()];
+        // Copy into the frontend's RAM only once, after the entire state validates.
+        let ram = r.bytes_exact(self.hw.ram.len());
+        let zram = r.bytes_exact(self.hw.zram.len());
+        let sram = r.bytes_exact(self.hw.cart.sram.len());
         let mut cart_banks = [0u8; 8];
-        r.bytes_into(&mut sram_buf);
         let cart_sram_enabled = r.bool();
         r.bytes_into(&mut cart_banks);
         let cart_sram_wp = if version >= 16 { r.bool() } else { false };
@@ -1718,7 +1725,10 @@ impl Genesis {
         } else {
             None
         };
+        // The output buffer is independent of the saved VDP registers and VRAM.
+        let frame = std::mem::take(&mut self.hw.vdp.frame);
         let mut vdp = self.hw.vdp.clone();
+        self.hw.vdp.frame = frame;
         if version >= 16 {
             vdp.load(&mut r);
         } else {
@@ -1802,15 +1812,16 @@ impl Genesis {
         self.cpu = cpu;
         self.z80 = z80;
         // Keep frontend-visible RAM allocations stable (RetroAchievements caches them).
-        self.hw.ram.copy_from_slice(&ram);
-        self.hw.zram.copy_from_slice(&zram);
+        self.hw.ram.copy_from_slice(ram);
+        self.hw.zram.copy_from_slice(zram);
         self.hw.cart.restore_state(
-            &sram_buf,
+            sram,
             cart_sram_enabled,
             cart_banks,
             cart_sram_wp,
             cart_extra,
         );
+        vdp.frame = std::mem::take(&mut self.hw.vdp.frame);
         self.hw.vdp = vdp;
         self.hw.psg = psg;
         self.hw.ym = ym;

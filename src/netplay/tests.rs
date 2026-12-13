@@ -119,7 +119,9 @@ fn play(nodes: &mut [Node], wire: &Arc<Mutex<Wire>>, frames: u32) {
             );
             if n.s.phase() == Phase::Running && n.s.frame < frames {
                 let input = local(i, n.s.frame);
-                n.s.step(&mut n.m, input);
+                // A guest may be running a different frameskip schedule.
+                let draw = i == 0 || n.s.frame.is_multiple_of(3);
+                n.s.step(&mut n.m, input, draw);
             }
             n.s.settle(&mut n.m);
             done &= n.s.frame == frames && n.s.min_have() >= frames;
@@ -168,6 +170,43 @@ fn two_devices_roll_back_to_the_offline_result() {
         nodes.iter().any(|n| n.s.status().rollbacks > 0),
         "latency forced rollbacks"
     );
+}
+
+#[test]
+fn replay_reuses_history_and_resumes_with_identical_audio_and_video() {
+    let (mut nodes, wire) = network(2, 3, 0, 1);
+    play(&mut nodes, &wire, 48);
+    let Node { s, m } = &mut nodes[0];
+    let want = m.save_state();
+    let slots: Vec<_> = s
+        .states
+        .iter()
+        .map(|(f, data)| (*f, data.as_ptr()))
+        .collect();
+    let start = s.frame - 5;
+    // Poison a successor snapshot. Replaying from start must rewrite it.
+    let slot = s.states.iter().position(|x| x.0 == start + 1).unwrap();
+    let original = s.states[slot].1.clone();
+    s.states[slot].1.fill(0);
+    s.rollback = Some(start);
+    s.settle(m);
+    assert_eq!(s.states[slot].1, original);
+    assert_eq!(
+        slots,
+        s.states
+            .iter()
+            .map(|(f, data)| (*f, data.as_ptr()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(m.save_state(), want);
+    let mut reference = machine();
+    assert!(reference.load_state(&want));
+    let advance = |m: &mut Machine| m.run([button::START, 0], (0, 0, false));
+    assert_eq!(advance(m), advance(&mut reference));
+    assert!(m.video() == reference.video());
+    assert_eq!(m.save_state(), reference.save_state());
+    s.save(m, s.frame);
+    assert_eq!(s.states.back().unwrap().1.as_ptr(), slots[0].1);
 }
 
 #[test]

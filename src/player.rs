@@ -209,7 +209,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A loaded game plus its worker threads.
 pub struct Player {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    sram_writer: Mutex<()>,
     sram_path: Option<PathBuf>,
 }
 
@@ -266,16 +267,17 @@ impl Player {
         });
         Some(Self {
             shared,
-            threads: Vec::new(),
+            threads: Mutex::default(),
+            sram_writer: Mutex::default(),
             sram_path,
         })
     }
 
     /// Start the emulation and presenter threads (idempotent).
-    pub fn start(&mut self) {
+    pub fn start(&self) {
         {
             let mut run = lock(&self.shared.run);
-            if run.started {
+            if run.started || run.quit {
                 return;
             }
             run.started = true;
@@ -288,7 +290,7 @@ impl Player {
         let present = std::thread::Builder::new()
             .name("sega-present".into())
             .spawn(move || present(&sh));
-        self.threads.extend(emu.into_iter().chain(present));
+        lock(&self.threads).extend(emu.into_iter().chain(present));
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -438,13 +440,10 @@ impl Player {
     /// effect at the next frame boundary. False if the system lacks it or if a
     /// netplay session is active.
     pub fn set_port_device(&self, port: usize, device: u32) -> bool {
-        if self.net_active() {
-            return false;
-        }
         let Some(d) = PortDevice::from_code(device) else {
             return false;
         };
-        self.with_machine(|m| m.set_port_device(port, d))
+        self.with_machine(|m| !self.net_active() && m.set_port_device(port, d))
     }
 
     /// Players the current port devices accept.
@@ -464,6 +463,15 @@ impl Player {
     pub fn read_memory(&self, addr: u32, buf: &mut [u8]) -> usize {
         let cur = IN_FRAME.with(Cell::get);
         if !cur.is_null() {
+            if CALLING.with(Cell::get) != self.shared.frame_hook.id() {
+                // Another player's callback already holds a machine lock.
+                // Never block two callbacks reading one another's machines.
+                return self
+                    .shared
+                    .machine
+                    .try_lock()
+                    .map_or(0, |m| m.ra_read(addr, buf));
+            }
             // SAFETY: set only by the emulation thread while it holds the
             // machine lock and runs the frame callback on this same thread.
             return unsafe { &*cur }.ra_read(addr, buf);
@@ -472,28 +480,38 @@ impl Player {
     }
 
     pub fn reset(&self) {
-        if self.net_active() {
-            return;
-        }
-        self.with_machine(Machine::reset);
+        self.with_machine(|m| {
+            if !self.net_active() {
+                m.reset();
+            }
+        });
     }
+
+    // Only player snapshots need ownership metadata. Local states and the
+    // machine states used for rollback keep their existing wire formats.
+    const GUEST_STATE: &[u8] = b"SMPGUEST\x01";
 
     pub fn save_state(&self) -> Vec<u8> {
-        self.with_machine(|m| m.save_state())
+        self.with_machine(|m| {
+            let state = m.save_state();
+            if self.shared.sram_borrowed.load(Relaxed) {
+                [Self::GUEST_STATE, &state].concat()
+            } else {
+                state
+            }
+        })
     }
 
-    /// Load a local state (refused during netplay). Its battery RAM is this
-    /// device's again, so SRAM writes resume after a netplay session as guest.
+    /// A snapshot taken while using host RAM remains read-only for battery
+    /// saves, even when reopened in a different player after disconnecting.
     pub fn load_state(&self, data: &[u8]) -> bool {
-        if self.net_active() {
-            return false;
-        }
+        let guest = data.strip_prefix(Self::GUEST_STATE);
         self.with_machine(|m| {
-            let ok = m.load_state(data);
-            if ok {
-                self.shared.sram_borrowed.store(false, Relaxed);
+            if self.net_active() || !m.load_state(guest.unwrap_or(data)) {
+                return false;
             }
-            ok
+            self.shared.sram_borrowed.store(guest.is_some(), Relaxed);
+            true
         })
     }
 
@@ -527,9 +545,7 @@ impl Player {
         let Ok(t) = Udp::connect(address) else {
             return false;
         };
-        self.save_sram_before_joining();
-        self.start_net(Session::join(Box::new(t), users, self.game()), None);
-        true
+        self.start_guest(Session::join(Box::new(t), users, self.game()), None)
     }
 
     /// The content fingerprint devices compare when they connect
@@ -538,25 +554,38 @@ impl Player {
         lock(&self.shared.machine).content_hash()
     }
 
-    /// A guest runs on the host's battery RAM and stops writing its own, so
-    /// keep local progress made before joining.
-    fn save_sram_before_joining(&self) {
-        self.save_sram();
+    /// Keep the last local frame and the transition to the guest session
+    /// atomic. A failed write leaves the machine on its own battery RAM.
+    fn start_guest(&self, session: Session, relay: Option<Arc<Mutex<Relay>>>) -> bool {
+        let _writer = lock(&self.sram_writer);
+        self.with_machine(|m| {
+            if let Some(path) = &self.sram_path
+                && !self.shared.sram_borrowed.load(Relaxed)
+                && let Some(ram) = m.memory(SAVE_RAM)
+                && !write_atomic(path, ram)
+            {
+                return false;
+            }
+            self.start_net(session, relay);
+            true
+        })
     }
 
     /// Like [`Self::net_host`]/[`Self::net_join`], but the app carries the
     /// packets ([`Self::net_next_packet`], [`Self::net_receive`]), e.g. over a
     /// relay server. A guest's host is endpoint 0.
+    /// A failed pre-join battery save leaves the relay idle.
     pub fn net_relay(&self, host: bool, devices: u8, users: u8, delay: u8) {
         let relay = Arc::new(Mutex::new(Relay::default()));
         let t = Box::new(RelayTransport(relay.clone()));
-        let s = if host {
-            Session::host(t, devices, users, delay, self.game())
-        } else {
-            self.save_sram_before_joining();
-            Session::join(t, users, self.game())
-        };
-        self.start_net(s, Some(relay));
+        if host {
+            self.start_net(
+                Session::host(t, devices, users, delay, self.game()),
+                Some(relay),
+            );
+        } else if !self.start_guest(Session::join(t, users, self.game()), Some(relay)) {
+            self.net_stop();
+        }
     }
 
     fn relay(&self) -> Option<Arc<Mutex<Relay>>> {
@@ -609,6 +638,9 @@ impl Player {
         let Some(path) = &self.sram_path else {
             return true;
         };
+        // Serialize snapshots and writes with guest joins, so an older
+        // in-flight save cannot replace the final pre-join save.
+        let _writer = lock(&self.sram_writer);
         // Copy under the lock; write without holding up the emulation thread.
         let ram = self.with_machine(|m| {
             if self.shared.sram_borrowed.load(Relaxed) {
@@ -618,12 +650,14 @@ impl Player {
         });
         ram.is_none_or(|ram| write_atomic(path, &ram))
     }
-}
 
-impl Drop for Player {
-    fn drop(&mut self) {
+    fn shutdown(&self) {
         {
-            lock(&self.shared.run).quit = true;
+            let mut run = lock(&self.shared.run);
+            if run.quit {
+                return;
+            }
+            run.quit = true;
             self.shared.run_cv.notify_all();
         }
         {
@@ -634,9 +668,16 @@ impl Drop for Player {
             let _v = lock(&self.shared.video);
             self.shared.video_cv.notify_all();
         }
-        for t in self.threads.drain(..) {
+        let workers = std::mem::take(&mut *lock(&self.threads));
+        for t in workers {
             let _ = t.join();
         }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shutdown();
         self.save_sram();
     }
 }
@@ -668,7 +709,6 @@ fn write_atomic(path: &Path, data: &[u8]) -> bool {
     true
 }
 
-/// FNV-1a of the first MiB of the content file (0 if unreadable).
 enum NetRun {
     Offline,
     Ran(Vec<i16>),
@@ -677,14 +717,21 @@ enum NetRun {
 }
 
 /// One netplay iteration on the emulation thread (machine lock held).
-fn net_frame(sh: &Shared, m: &mut Machine, users: &[u16; USERS], ptr: u64) -> NetRun {
+fn net_frame(
+    sh: &Shared,
+    m: &mut Machine,
+    users: &[u16; USERS],
+    ptr: u64,
+    publish: bool,
+) -> NetRun {
     let mut g = lock(&sh.net);
     let Some(net) = g.as_mut() else {
         return NetRun::Offline;
     };
     let s = &mut net.session;
+    let was_guest = s.adopted_host_state();
     s.poll(m);
-    if s.adopted_host_state() {
+    if !was_guest && s.adopted_host_state() {
         sh.sram_borrowed.store(true, Relaxed);
     }
     match s.phase() {
@@ -707,7 +754,7 @@ fn net_frame(sh: &Shared, m: &mut Machine, users: &[u16; USERS], ptr: u64) -> Ne
                 pads: *users,
                 pointer: ptr,
             };
-            match s.step(m, input) {
+            match s.step(m, input, publish) {
                 Step::Ran(a) => NetRun::Ran(a),
                 Step::Stall => NetRun::Idle(Duration::from_millis(1), false),
             }
@@ -724,6 +771,7 @@ fn emulate(sh: &Shared) {
     let period = Duration::from_secs_f64(1.0 / sh.fps);
     let mut next = Instant::now();
     let mut frame = Vec::new();
+    let mut samples = Vec::new();
     loop {
         {
             let mut run = lock(&sh.run);
@@ -748,8 +796,10 @@ fn emulate(sh: &Shared) {
         let mut netplay = false;
         let (audio, w, h) = {
             let mut m = lock(&sh.machine);
-            let audio = match net_frame(sh, &mut m, &users, ptr) {
+            m.recycle_audio(std::mem::take(&mut samples));
+            let audio = match net_frame(sh, &mut m, &users, ptr, publish) {
                 NetRun::Offline => {
+                    m.set_draw(publish);
                     let pads = m.route_users(&users);
                     m.run(pads, pointer)
                 }
@@ -799,6 +849,7 @@ fn emulate(sh: &Shared) {
         let cap = a.target() * 4;
         a.queue
             .extend(audio.as_chunks::<2>().0.iter().map(|&[l, r]| (l, r)));
+        samples = audio;
         let excess = a.queue.len().saturating_sub(cap);
         a.queue.drain(..excess);
         if ff {
@@ -860,9 +911,9 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 
 /// # Safety
 /// `p` must be null or a live pointer from [`smp_open`].
-unsafe fn player<'a>(p: *mut Player) -> Option<&'a mut Player> {
+unsafe fn player<'a>(p: *mut Player) -> Option<&'a Player> {
     // SAFETY: caller contract.
-    unsafe { p.as_mut() }
+    unsafe { p.as_ref() }
 }
 
 /// # Safety
@@ -899,12 +950,18 @@ pub unsafe extern "C" fn smp_open(
 /// Stop threads, write SRAM and free the player.
 ///
 /// # Safety
-/// `p` is null or from [`smp_open`]; it must not be used afterwards.
+/// The host must finish its calls before closing and never use `p` again.
+/// Do not close from either worker callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn smp_close(p: *mut Player) {
     if !p.is_null() {
-        // SAFETY: caller contract.
-        guard((), || drop(unsafe { Box::from_raw(p) }));
+        guard((), || {
+            // A worker callback may still be reading through the C handle.
+            // Join it before reclaiming exclusive ownership of the Box.
+            unsafe { &*p }.shutdown();
+            // SAFETY: caller contract, and both workers have stopped.
+            drop(unsafe { Box::from_raw(p) });
+        });
     }
 }
 

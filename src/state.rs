@@ -95,15 +95,20 @@ impl<'a> StateReader<'a> {
     pub fn i32(&mut self) -> i32 {
         self.u32() as i32
     }
+    /// Borrow a length-prefixed block until validation is complete. On a
+    /// length mismatch or truncation, return an empty slice and mark it bad.
+    pub(crate) fn bytes_exact(&mut self, expected: usize) -> &'a [u8] {
+        let n = self.u32() as usize;
+        if n != expected {
+            self.bad = true;
+            return &[];
+        }
+        self.take(n)
+    }
     /// Read a length-prefixed byte block into `dst`; a size mismatch marks the state bad.
     pub fn bytes_into(&mut self, dst: &mut [u8]) {
-        let n = self.u32() as usize;
-        if n != dst.len() {
-            self.bad = true;
-            return;
-        }
-        let s = self.take(n);
-        if s.len() == n {
+        let s = self.bytes_exact(dst.len());
+        if s.len() == dst.len() {
             dst.copy_from_slice(s);
         }
     }
@@ -132,6 +137,22 @@ impl<'a> StateReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_blocks_reject_wrong_sizes_and_truncation() {
+        let data = [2, 0, 0, 0, 7, 9, 0, 0, 0, 0];
+        let mut r = StateReader::new(&data);
+        let block = r.bytes_exact(2);
+        assert!(r.bytes_exact(0).is_empty());
+        assert!(!r.bad && r.at_end());
+        assert_eq!(block, &[7, 9]);
+        assert_eq!(block.as_ptr(), data[4..].as_ptr());
+        for (input, length) in [(&data[..5], 2), (&data[..], 3), (&data[..3], 0)] {
+            let mut r = StateReader::new(input);
+            assert!(r.bytes_exact(length).is_empty());
+            assert!(r.bad);
+        }
+    }
 
     #[test]
     fn malformed_huge_length_marks_reader_bad_without_overflow() {

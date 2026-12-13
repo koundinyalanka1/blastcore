@@ -20,6 +20,7 @@
 //! init or deinit. Video/audio buffers are read-only and callback-scoped.
 
 mod abi;
+mod disk;
 mod ntsc;
 mod options;
 #[cfg(test)]
@@ -32,7 +33,7 @@ use crate::genesis::io::{Gun, Tap};
 use crate::genesis::{io::button, vdp::MAX_W};
 #[cfg(test)]
 use crate::machine::SAVE_RAM;
-use crate::machine::{CdMaps, Machine, SYSTEM_RAM, is_cd_image};
+use crate::machine::{CdMaps, Machine, SYSTEM_RAM, USERS, is_cd_image};
 use crate::sms::{Device, Model};
 use std::{
     ffi::{c_char, c_int, c_uint, c_void},
@@ -72,13 +73,17 @@ struct Callbacks {
     audio_batch: Option<AudioBatch>,
     input_poll: Option<InputPoll>,
     input_state: Option<InputState>,
+    input_bitmasks: bool,
 }
 
 struct Session {
     machine: Machine,
     halted: bool,
     state_size: usize,
+    /// Only allocate on the first save, then reuse for rewind snapshots.
+    state_scratch: Vec<u8>,
     cd: Option<Box<CdMaps>>,
+    disks: Option<disk::List>,
     /// Cartridge bytes and path, to rebuild the machine when the model or
     /// region option changes (empty for Sega CD).
     rom: Vec<u8>,
@@ -167,7 +172,9 @@ fn cd_maps(callback: Option<Environment>, machine: &mut Machine) -> Option<Box<C
 #[derive(Default)]
 struct Core {
     callbacks: Callbacks,
+    legacy_options: Option<options::LegacyOptions>,
     initialized: bool,
+    initial_disk: Option<(u32, String)>,
     format: c_int,
     session: Option<Session>,
     /// Devices the frontend chose per port, applied again to a rebuilt machine.
@@ -545,15 +552,28 @@ macro_rules! setter {
 pub extern "C" fn retro_set_environment(callback: Option<Environment>) {
     boundary(|| {
         lifecycle(|| {
-            core().callbacks.environment = callback;
+            // SAFETY: GET_INPUT_BITMASKS ignores its data pointer. No lock
+            // is held across the frontend callback.
+            let masks =
+                callback.is_some_and(|cb| unsafe { cb(GET_INPUT_BITMASKS, ptr::null_mut()) });
+            {
+                let mut c = core();
+                c.callbacks.environment = callback;
+                c.callbacks.input_bitmasks = masks;
+            }
             environment(callback, SET_SUPPORT_NO_GAME, &mut false);
             environment(callback, SET_SUPPORT_ACHIEVEMENTS, &mut true);
-            // The core opens disc images itself and reads them a sector at a
-            // time, so the frontend should pass only their path.
-            let mut discs = [
+            // Discs stream from their paths. Cartridges are copied in
+            // retro_load_game, so the frontend can release its copy then.
+            let mut content = [
                 ContentInfoOverride {
-                    extensions: c"cue|iso".as_ptr(),
+                    extensions: c"cue|iso|m3u".as_ptr(),
                     need_fullpath: true,
+                    persistent_data: false,
+                },
+                ContentInfoOverride {
+                    extensions: c"bin|md|gen|smd|sms|gg|sg|sc".as_ptr(),
+                    need_fullpath: false,
                     persistent_data: false,
                 },
                 ContentInfoOverride {
@@ -562,8 +582,9 @@ pub extern "C" fn retro_set_environment(callback: Option<Environment>) {
                     persistent_data: false,
                 },
             ];
-            environment(callback, SET_CONTENT_INFO_OVERRIDE, &mut discs);
-            options::declare(callback);
+            environment(callback, SET_CONTENT_INFO_OVERRIDE, &mut content);
+            let legacy = options::declare(callback);
+            core().legacy_options = legacy;
         })
     });
 }
@@ -578,9 +599,14 @@ setter!(retro_set_input_state, input_state, InputState);
 pub extern "C" fn retro_init() {
     boundary(|| {
         lifecycle(|| {
-            let mut core = core();
-            core.session = None;
-            core.initialized = true;
+            let cb = {
+                let mut c = core();
+                c.session = None;
+                c.initial_disk = None;
+                c.initialized = true;
+                c.callbacks.environment
+            };
+            disk::register(cb);
         })
     });
 }
@@ -605,16 +631,26 @@ pub extern "C" fn retro_api_version() -> c_uint {
 /// `library_version`: the crate version, followed by the revision a build
 /// system passes as `GIT_VERSION` (see `scripts/build-libretro.sh`).
 fn library_version() -> *const c_char {
-    static VERSION: OnceLock<std::ffi::CString> = OnceLock::new();
-    VERSION
-        .get_or_init(|| {
-            let v = match option_env!("BLASTCORE_GIT_VERSION").unwrap_or("") {
-                "" => env!("CARGO_PKG_VERSION").to_owned(),
-                git => format!("{} {git}", env!("CARGO_PKG_VERSION")),
-            };
-            std::ffi::CString::new(v).unwrap_or_default()
-        })
-        .as_ptr()
+    const BASE: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
+    const REV: &[u8] = match option_env!("BLASTCORE_GIT_VERSION") {
+        Some(rev) => rev.as_bytes(),
+        None => &[],
+    };
+    // Libretro may query this before init. Store the terminated string
+    // in the library itself, independent of the lifetime of any session.
+    static VERSION: [u8; BASE.len() + REV.len() + 2] = {
+        let mut bytes = [0; BASE.len() + REV.len() + 2];
+        let (base, suffix) = bytes.split_at_mut(BASE.len());
+        base.copy_from_slice(BASE);
+        if !REV.is_empty() {
+            let (text, _) = suffix.split_at_mut(1 + REV.len());
+            let (separator, revision) = text.split_at_mut(1);
+            separator[0] = b' ';
+            revision.copy_from_slice(REV);
+        }
+        bytes
+    };
+    VERSION.as_ptr().cast()
 }
 
 #[unsafe(no_mangle)]
@@ -626,7 +662,7 @@ pub unsafe extern "C" fn retro_get_system_info(info: *mut SystemInfo) {
                 info.write(SystemInfo {
                     library_name: c"Blastcore".as_ptr(),
                     library_version: library_version(),
-                    valid_extensions: c"bin|md|gen|smd|sms|gg|sg|sc|cue|iso".as_ptr(),
+                    valid_extensions: c"bin|md|gen|smd|sms|gg|sg|sc|cue|iso|m3u".as_ptr(),
                     need_fullpath: false,
                     block_extract: false,
                 })
@@ -715,8 +751,10 @@ fn update_options(callback: Option<Environment>) {
                     settings.setup,
                     s.sys_dir.as_deref(),
                 )
-            } else if let (Some(path), Some(sys_dir)) = (s.path.as_deref(), s.sys_dir.as_deref()) {
-                Machine::load_cd_with(path, sys_dir, settings.setup)
+            } else if let (Some(list), Some(dir)) = (&s.disks, s.sys_dir.as_deref()) {
+                let open = disk::drive(&mut s.machine)
+                    .is_some_and(|cd| cd.status == crate::scd::cd::CD_OPEN);
+                list.boot(dir, settings.setup, open)
             } else {
                 None
             };
@@ -819,7 +857,11 @@ fn frame_skip(callback: Option<Environment>) -> bool {
 pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
     boundary(|| {
         lifecycle(|| {
-            core().session = None;
+            let initial = {
+                let mut c = core();
+                c.session = None;
+                c.initial_disk.take()
+            };
             if !core().initialized || info.is_null() {
                 return false;
             }
@@ -832,22 +874,28 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
             let callback = core().callbacks.environment;
             let settings = Settings::read(callback);
             let mut rom = Vec::new();
-            let mut sys_dir = None;
-            let machine = if let Some(path) = path.filter(|p| is_cd_image(p)) {
-                sega_cd(callback, path, settings.setup).map(|(m, dir)| {
-                    sys_dir = Some(dir);
-                    m
-                })
-            } else {
-                if info.data.is_null() || !(0x200..=MAX_ROM_BYTES + 512).contains(&info.size) {
-                    return false;
-                }
-                // SAFETY: frontend guarantees size readable bytes for this call.
-                rom = unsafe { std::slice::from_raw_parts(info.data.cast::<u8>(), info.size) }
-                    .to_vec();
-                sys_dir = system_dir(callback);
-                cartridge(&rom, path, settings.setup, sys_dir.as_deref())
-            };
+            let sys_dir = system_dir(callback);
+            let mut disks = None;
+            let machine =
+                if let Some(path) = path.filter(|p| is_cd_image(p) || disk::is_playlist(p)) {
+                    let Some(dir) = sys_dir.as_deref() else {
+                        return false;
+                    };
+                    let Some(list) = disk::List::open(path, initial) else {
+                        return false;
+                    };
+                    let machine = list.boot(dir, settings.setup, false);
+                    disks = Some(list);
+                    machine
+                } else {
+                    if info.data.is_null() || !(0x200..=MAX_ROM_BYTES + 512).contains(&info.size) {
+                        return false;
+                    }
+                    // SAFETY: frontend guarantees size readable bytes for this call.
+                    rom = unsafe { std::slice::from_raw_parts(info.data.cast::<u8>(), info.size) }
+                        .to_vec();
+                    cartridge(&rom, path, settings.setup, sys_dir.as_deref())
+                };
             let Some(mut machine) = machine else {
                 return false;
             };
@@ -877,7 +925,9 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 machine,
                 halted: false,
                 state_size,
+                state_scratch: Vec::new(),
                 cd,
+                disks,
                 rom,
                 path: path.map(str::to_owned),
                 sys_dir,
@@ -897,17 +947,6 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
             true
         })
     })
-}
-
-/// Sega CD: read the CUE/ISO image from `path` and boot the user's BIOS for
-/// the disc region from the frontend system directory (GPGX file names).
-fn sega_cd(
-    callback: Option<Environment>,
-    path: &str,
-    setup: crate::machine::Setup,
-) -> Option<(Machine, std::path::PathBuf)> {
-    let dir = system_dir(callback)?;
-    Some((Machine::load_cd_with(path, &dir, setup)?, dir))
 }
 
 /// A cartridge, with the Mega-CD attached in Mode 1 when it wants one and a
@@ -938,7 +977,13 @@ fn system_dir(callback: Option<Environment>) -> Option<std::path::PathBuf> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_unload_game() {
-    boundary(|| lifecycle(|| core().session = None));
+    boundary(|| {
+        lifecycle(|| {
+            let mut c = core();
+            c.session = None;
+            c.initial_disk = None;
+        })
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1065,6 +1110,21 @@ fn draw_crosshair(frame: &mut [u32], width: usize, x: i16, y: i16, color: u32) {
     }
 }
 
+/// One input snapshot per frontend user where supported. Preserve the
+/// legacy per-button callback for frontends without the bitmask API.
+fn joypad(state: InputState, masks: bool, user: c_uint, map: &[(c_uint, u16)]) -> u16 {
+    // SAFETY: registered synchronous callback, queried outside the state lock.
+    let query = |id| unsafe { state(user, DEVICE_JOYPAD, 0, id) };
+    let bits = masks.then(|| query(JOYPAD_MASK) as u16);
+    map.iter().fold(0, |out, &(id, bit)| {
+        let down = match bits {
+            Some(b) => b & (1 << id) != 0,
+            None => query(id) != 0,
+        };
+        if down { out | bit } else { out }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_run() {
     boundary(|| {
@@ -1083,7 +1143,7 @@ pub extern "C" fn retro_run() {
                 // SAFETY: registered callback, no state lock is held.
                 unsafe { poll() };
             }
-            let (settings, taps, gun, sms, act, xe, jcart) = {
+            let (settings, taps, gun, sms, act, xe, jcart, mouse, pen, unplugged) = {
                 let core = core();
                 let Some(s) = &core.session else { return };
                 match &s.machine {
@@ -1097,6 +1157,9 @@ pub extern "C" fn retro_run() {
                             io.activator,
                             io.xe,
                             g.hw.cart.has_jcart(),
+                            io.mouse,
+                            g.hw.pico.is_some(),
+                            io.empty,
                         )
                     }
                     Machine::Ms(m) => (
@@ -1107,6 +1170,9 @@ pub extern "C" fn retro_run() {
                         [false; 2],
                         [false; 2],
                         false,
+                        [false; 2],
+                        m.hw.tablet.is_some(),
+                        core.ports.map(|p| p == Some(DEVICE_NONE)),
                     ),
                 }
             };
@@ -1114,25 +1180,23 @@ pub extern "C" fn retro_run() {
             // Paddle or board position and the board's own buttons.
             let mut sms_in = [(128u8, 128u8, 0u16); 2];
             // Frontend users in order: (multitap pad?, pad index).
-            let mut users = Vec::new();
-            if let Some(devs) = sms {
-                for (p, &d) in devs.iter().enumerate() {
-                    if d == Device::MasterTap {
-                        users.extend((0..4).map(|i| (true, p * 4 + i)));
-                    } else {
-                        users.push((false, p));
-                    }
+            let mut routes = [(false, 0); USERS];
+            let mut count = 0;
+            for (p, &tap) in taps.iter().enumerate() {
+                if tap == Tap::WayPlay && p == 1 {
+                    continue; // 4-Way Play occupies both ports.
                 }
-            } else {
-                for (p, &t) in taps.iter().enumerate() {
-                    match t {
-                        Tap::None => users.push((false, p)),
-                        Tap::TeamPlayer => users.extend((0..4).map(|i| (true, p * 4 + i))),
-                        Tap::WayPlay if p == 0 => users.extend((0..4).map(|i| (true, i))),
-                        Tap::WayPlay => {}
+                if tap != Tap::None || sms.is_some_and(|dev| dev[p] == Device::MasterTap) {
+                    for i in 0..4 {
+                        routes[count] = (true, p * 4 + i);
+                        count += 1;
                     }
+                } else {
+                    routes[count] = (false, p);
+                    count += 1;
                 }
             }
+            let users = &routes[..count];
             let mut pads = [0u16; 2];
             let mut tap_pads = [0u16; 8];
             let mut jcart_pads = [0u16; 2];
@@ -1140,7 +1204,11 @@ pub extern "C" fn retro_run() {
             let mut pointer = (0, 0, false);
             let mut mice = [(0i16, 0i16, 0u16); 2];
             if let Some(state) = callbacks.input_state {
+                let masks = callbacks.input_bitmasks;
                 for (port, m) in mice.iter_mut().enumerate() {
+                    if !mouse[port] {
+                        continue;
+                    }
                     let u = users
                         .iter()
                         .position(|&u| u == (false, port))
@@ -1164,14 +1232,16 @@ pub extern "C" fn retro_run() {
                         buttons,
                     );
                 }
-                // SAFETY: registered callback, no state lock is held.
-                pointer = unsafe {
-                    (
-                        state(0, DEVICE_POINTER, 0, 0),
-                        state(0, DEVICE_POINTER, 0, 1),
-                        state(0, DEVICE_POINTER, 0, 2) != 0,
-                    )
-                };
+                if pen {
+                    // SAFETY: registered callback, no state lock is held.
+                    pointer = unsafe {
+                        (
+                            state(0, DEVICE_POINTER, 0, 0),
+                            state(0, DEVICE_POINTER, 0, 1),
+                            state(0, DEVICE_POINTER, 0, 2) != 0,
+                        )
+                    };
+                }
                 // Gun 1 takes port B's user; the second Justifier takes the next free one.
                 let gun_user = users.iter().position(|&u| u == (false, 1)).unwrap_or(1);
                 let gun_count = match gun {
@@ -1216,15 +1286,31 @@ pub extern "C" fn retro_run() {
                     }
                 }
                 for (user, &(tap, i)) in users.iter().enumerate() {
+                    // An empty port keeps its user number. It must not
+                    // deliver stale button state, including SMS Pause.
+                    if !tap
+                        && (unplugged[i]
+                            || mouse[i]
+                            || (i == 1 && gun != Gun::None)
+                            || sms.is_some_and(|d| {
+                                matches!(d[i], Device::Phaser | Device::GraphicBoard)
+                            }))
+                    {
+                        continue;
+                    }
                     let pad = if tap { &mut tap_pads[i] } else { &mut pads[i] };
                     if !tap && act[i] {
                         // Activator: RetroPad button id k drives IR sensor k + 1.
-                        for id in 0..16 {
-                            // SAFETY: registered callback, no state lock is held.
-                            if unsafe { state(user as c_uint, DEVICE_JOYPAD, 0, id) } != 0 {
-                                *pad |= 1 << id;
+                        const SENSORS: [(c_uint, u16); 16] = {
+                            let mut map = [(0, 0); 16];
+                            let mut i = 0;
+                            while i < 16 {
+                                map[i] = (i as u32, 1 << i);
+                                i += 1;
                             }
-                        }
+                            map
+                        };
+                        *pad = joypad(state, masks, user as c_uint, &SENSORS);
                         continue;
                     }
                     if !tap && xe[i] {
@@ -1250,30 +1336,14 @@ pub extern "C" fn retro_run() {
                             (2, 0x400),
                             (3, 0x800),
                         ];
-                        for (id, bit) in map {
-                            // SAFETY: registered callback, no state lock is held.
-                            if unsafe { state(u, DEVICE_JOYPAD, 0, id) } != 0 {
-                                *pad |= bit;
-                            }
-                        }
+                        *pad = joypad(state, masks, u, &map);
                         continue;
                     }
-                    for &(id, bit) in &PAD_MAP {
-                        // SAFETY: registered callback, no state lock is held.
-                        if unsafe { state(user as c_uint, DEVICE_JOYPAD, 0, id) } != 0 {
-                            *pad |= bit;
-                        }
-                    }
+                    *pad = joypad(state, masks, user as c_uint, &PAD_MAP);
                 }
                 if jcart {
-                    let base = users.len() as c_uint;
                     for (k, pad) in jcart_pads.iter_mut().enumerate() {
-                        for &(id, bit) in &PAD_MAP {
-                            // SAFETY: registered callback, no state lock is held.
-                            if unsafe { state(base + k as c_uint, DEVICE_JOYPAD, 0, id) } != 0 {
-                                *pad |= bit;
-                            }
-                        }
+                        *pad = joypad(state, masks, (users.len() + k) as c_uint, &PAD_MAP);
                     }
                 }
             }
@@ -1437,6 +1507,11 @@ pub extern "C" fn retro_run() {
                     unsafe { sample(lr[0], lr[1]) };
                 }
             }
+            // Machine::run lends us the completed audio buffer by value
+            // so callbacks run outside the mutex. Reuse its allocation.
+            if let Some(session) = core().session.as_mut() {
+                session.machine.recycle_audio(audio);
+            }
         })
     });
 }
@@ -1470,24 +1545,44 @@ pub extern "C" fn retro_get_region() -> c_uint {
     boundary(|| core().session.as_ref().is_some_and(|s| s.machine.pal()) as c_uint)
 }
 
+impl Session {
+    fn serialized_size(&self) -> usize {
+        self.state_size
+            + if self.disks.is_some() {
+                disk::HEADER
+            } else {
+                0
+            }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_serialize_size() -> usize {
-    boundary(|| core().session.as_ref().map_or(0, |s| s.state_size))
+    boundary(|| core().session.as_ref().map_or(0, Session::serialized_size))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
     boundary(|| {
-        let core = core();
-        let Some(s) = core.session.as_ref() else {
+        let mut core = core();
+        let Some(s) = core.session.as_mut() else {
             return false;
         };
-        let state = s.machine.save_state();
-        if data.is_null() || size < state.len() {
+        if data.is_null() || size < s.serialized_size() {
             return false;
         }
-        // SAFETY: frontend supplies size writable bytes.
-        unsafe { ptr::copy_nonoverlapping(state.as_ptr(), data.cast::<u8>(), state.len()) };
+        let state = &mut s.state_scratch;
+        s.machine.save_state_into(state);
+        let header = s.disks.as_ref().map(disk::List::header);
+        let prefix = header.as_ref().map_or(&[][..], |h| &h[..]);
+        let len = prefix.len() + state.len();
+        if size < len {
+            return false;
+        }
+        // SAFETY: the frontend supplies size writable bytes.
+        let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) };
+        out[..prefix.len()].copy_from_slice(prefix);
+        out[prefix.len()..].copy_from_slice(state);
         true
     })
 }
@@ -1504,14 +1599,18 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
                 return false;
             }
             // SAFETY: frontend supplies size readable bytes.
-            let capped =
-                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size.min(s.state_size)) };
-            let ok = s.machine.load_state_padded(capped)
-                || (size > s.state_size
-                    && size <= s.state_size.saturating_mul(2)
-                    && s.machine.load_state(unsafe {
-                        std::slice::from_raw_parts(data.cast::<u8>(), size)
-                    }));
+            let limit = s.serialized_size();
+            let capped = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size.min(limit)) };
+            let ok = if let Some(list) = &mut s.disks {
+                list.restore(&mut s.machine, capped)
+            } else {
+                s.machine.load_state_padded(capped)
+                    || (size > limit
+                        && size <= limit.saturating_mul(2)
+                        && s.machine.load_state(unsafe {
+                            std::slice::from_raw_parts(data.cast::<u8>(), size)
+                        }))
+            };
             if let Some(m) = &mut s.cd {
                 m.refresh(&s.machine);
             }

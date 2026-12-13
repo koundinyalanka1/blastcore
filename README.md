@@ -15,8 +15,9 @@ from the user's BIOS (`bios_CD_U.bin`, `_E` or `_J` in the frontend system
 directory, chosen by disc region) and reads data tracks from `.cue` or `.iso`
 images, with CD-DA audio tracks and the graphics ASIC. Disc images are read a
 sector at a time from their files rather than loaded whole, and libretro
-frontends are asked to pass them by path. CHD is not supported (see the
-roadmap).
+frontends are asked to pass them by path. The libretro core also supports
+[multi-disc playlists](#multi-disc-sega-cd-games). CHD is not supported.
+
 Genesis ports take 6- or 3-button pads, the Mega Mouse, a Sega Team Player or
 the EA 4-Way Play, a Sega Activator or an XE-1AP, and port B also takes a Menacer or Justifiers light gun,
 selected as libretro port devices. Master System ports also take the Paddle
@@ -88,8 +89,9 @@ and save states. `scripts/check-rcheevos.sh` builds rcheevos from
 `local-media/rcheevos` (it skips if that is absent), maps memory with
 `rc_libretro` and triggers a local achievement on Mega Drive, Master System,
 Game Gear, SG-1000 and a synthetic Sega CD disc. `scripts/check-retroarch.sh`
-runs the core in RetroArch headless on every system (Sega CD from a cue sheet
-and from a bare ISO) and saves/loads a state.
+runs the core in RetroArch headless on every system. It saves and loads states,
+boots a CUE and an ISO directly, and checks disc changes and state restoration
+with a two-disc playlist.
 RetroPad mapping: Y/B/A map to
 A/B/C, L/X/R to X/Y/Z, Start to Start and Select to Mode. Artifacts are in
 `target/libretro-check/`; the core is `blastcore_libretro.so` on Linux and
@@ -101,6 +103,32 @@ same values) and its cheat code formats. `make -f Makefile.libretro` builds it
 the way the RetroPal app's core builder does, for Android, iOS or the host, and
 `scripts/check-mobile.sh` verifies the Android and iOS libraries. The plan for
 replacing Genesis Plus GX in RetroPal is in [docs/RETROPAL.md](docs/RETROPAL.md).
+
+## Multi-disc Sega CD games
+
+In a libretro frontend such as RetroArch, load a UTF-8 `.m3u` file with one
+image per line. Paths are relative to the playlist. Labels are optional.
+
+```text
+#EXTM3U
+#EXTINF:-1,Part one
+Disc 1/Game.cue
+#EXTINF:-1,Part two
+Disc 2/Game.iso
+```
+
+Keep every image and its tracks available. The core opens them at startup
+and reads sectors as needed. Empty playlists, nested playlists and missing
+images fail to load. Use **Disc Control** to eject, select a disc and close
+the tray. Swapping keeps the running machine and its backup RAM intact.
+
+New libretro Sega CD states restore the tray and disc selection. Keep the
+same images in the same order. States store the slot and a fingerprint of
+sampled disc data, so they cannot recreate files or manually added slots.
+Load older single-disc states by opening the original CUE or ISO directly.
+Older cores cannot read the new CD states. On a fresh launch RetroArch can
+resume the last manual selection, even if a state later selected another disc.
+Playlist support is limited to libretro.
 
 ## Optional test ROMs
 

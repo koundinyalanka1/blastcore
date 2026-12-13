@@ -493,11 +493,25 @@ impl Cd {
     /// The drive part of the sub-CPU's peripheral reset (GPGX `cdd_reset`):
     /// it stops at the start of the disc, with the fader at full volume.
     pub fn drive_reset(&mut self) {
-        self.status = if self.disc.is_some() { CD_TOC } else { NO_DISC };
-        (self.index, self.lba, self.latency, self.pending) = (0, 0, 0, 0);
-        (self.dm, self.scan_dir) = (1, 0);
+        self.set_tray_open(self.status == CD_OPEN);
         self.fader = [0x400; 2];
         self.fader_reg = 0;
+    }
+
+    /// A tray change cancels seeks and silences buffered audio immediately.
+    /// Keep the CDC, its RAM and the fader intact across a disc change.
+    pub(crate) fn set_tray_open(&mut self, open: bool) {
+        self.status = if open {
+            CD_OPEN
+        } else if self.disc.is_some() {
+            CD_TOC
+        } else {
+            NO_DISC
+        };
+        (self.index, self.lba, self.latency, self.pending) = (0, 0, 0, 0);
+        (self.dm, self.scan_dir) = (1, 0);
+        self.cdda.fill(0);
+        self.cdda_pos = 0;
     }
 
     pub fn cdc_reset(&mut self) {
@@ -524,6 +538,11 @@ impl Cd {
 
     /// Execute the command in `cmd` (sub `$FF8042-$FF804B`) and update `rs`.
     pub fn process(&mut self, rs: &mut [u8; 10], cmd: &[u8; 10]) {
+        if self.status == CD_OPEN && cmd[0] != 0x0c {
+            // A disc resting in the open tray cannot be read or played.
+            *rs = [CD_OPEN, 0, 0, 0, 0, 0, 0, 0, 0, !CD_OPEN & 15];
+            return;
+        }
         let rs8 = if self.data_track() { 4 } else { 0 };
         let track_start = self
             .disc
@@ -618,15 +637,11 @@ impl Cd {
                 rs[0] = CD_SCAN;
             }
             0x0c => {
-                self.status = if self.disc.is_some() { CD_TOC } else { NO_DISC };
-                self.dm = 1;
-                self.scan_dir = 0;
+                self.set_tray_open(false);
                 *rs = [CD_STOP, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             }
             0x0d => {
-                self.status = CD_OPEN;
-                self.dm = 1;
-                self.scan_dir = 0;
+                self.set_tray_open(true);
                 rs[0] = CD_OPEN;
             }
             _ => {}
@@ -702,7 +717,7 @@ impl Cd {
             self.cdda.fill(0);
             self.cdda_pos = 0;
         }
-        if self.pending != 0 {
+        if self.pending != 0 && self.status != CD_OPEN {
             let d = |i: usize| (cmd[i] * 10 + cmd[i + 1]) as i32;
             let end = self.disc.as_ref().map_or(0, Disc::end);
             let lba = ((d(2) * 60 + d(4)) * 75 + d(6) - 150).clamp(0, end);

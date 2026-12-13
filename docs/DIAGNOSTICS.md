@@ -80,8 +80,9 @@ balance errors between chips and timing errors. It ignores resampling,
 filtering above 16 kHz and a constant volume difference. The thresholds are
 provisional: they were set on Sonic the Hedgehog, Alex Kidd in Miracle World
 and Columns while the mixer still differed (see the 2026-12-04 log entries).
-The mixer now matches (M8s), and so does the treble response of the PSG and
-the YM2612 (`scripts/check-tones.sh`), so recalibrate them with `AUDIO_LOG`.
+The mixer levels (M8s) and the treble response of the PSG, YM2612 and
+YM2413 now agree within the tone test tolerance. Recheck the per-frame
+thresholds with `AUDIO_LOG` before changing them.
 The attack of a note can exceed the shape threshold on its own.
 
 **Controls.** Port 1 is a pad driven by a script that depends only on the
@@ -119,7 +120,10 @@ per-frame hashes (`HASH_LOG`) to find the first frame the input changed each
 core. Results go to `target/controls_<tag>.tsv`; `SAMPLE=n` spreads n picks
 over each folder. Verdicts: `same` (both cores react on the same frame),
 `differ`, `ours-only`, `ref-only`, and `none` (the input never reached the
-game: lengthen `FRAMES`).
+game within the window). For `none`, extend `FRAMES` past the title screen.
+A difference in the first response is meaningful only in context. If RAM
+already diverged before the first input on frame 240, check timing, cartridge
+mapping and the game's random seed before changing controller handling.
 
 Environment:
 
@@ -231,11 +235,13 @@ see `src/cheats.rs`.
 
 ## Tone sweeps (`scripts/check-tones.sh`)
 
-`bash scripts/check-tones.sh [our-core-library]` plays two authored ROMs in
+`bash scripts/check-tones.sh [our-core-library]` plays three authored ROMs in
 both cores through `core_diff` with `WAV_DIR`. `tests/roms/sms_tones.asm`
 steps the Master System PSG through 17 tone periods, from 500 Hz to 16 kHz.
 `tests/roms/genesis_tones.s` does the same with the Mega Drive's PSG, then
-plays a YM2612 sine at the same frequencies. The script finds each tone by its
+plays a YM2612 sine at the same frequencies. `tests/roms/sms_fm_tones.asm`
+uses a Japanese cartridge header to enable the YM2413 and plays a sustained
+sine with a silent modulator at 17 frequencies. The script finds each tone by its
 zero-crossing rate, measures its fundamental in both outputs and prints the
 level in GPGX's output minus Blastcore's. It fails when one differs by more
 than `TOLERANCE` dB (default 0.3). The WAV files stay in `target/tones/`.
@@ -243,12 +249,92 @@ than `TOLERANCE` dB (default 0.3). The WAV files stay in `target/tones/`.
 GPGX renders the PSG and the YM2612 as band-limited steps at 44,100 Hz, and its
 step kernel rolls off the treble. Against Blastcore's unfiltered output, a
 tone was 2.2 dB quieter at 8 kHz and 5.8 dB quieter at 16 kHz.
-`src/chips/treble.rs` reproduces that response at Blastcore's native rates;
-with it, the largest difference is 0.17 dB (2026-12-11). Two sources skip the
-filter. GPGX renders the Sega CD's PCM and CD-DA without its band-limited
-kernel, so they only take the filter's delay, which keeps them in time with
-the PSG and FM. The YM2413 has no tone ROM yet, so its response has not been
-measured.
+The YM2413 already loses some high frequencies when the mixer averages
+its output over each sample interval. Its remaining excess was 1.25 dB
+at 8 kHz and 2.02 dB at 16 kHz. `src/chips/treble.rs` applies a separate
+nine-tap filter to the YM2413 with the same four-sample delay as the PSG.
+The largest difference in the 2026-12-12 sweep was 0.10 dB for YM2413 and
+0.17 dB overall. This measures steady tones. Instruments, envelopes, rhythm
+and transitions need their own tests. Sega CD PCM and CD-DA still take only
+the delay because GPGX renders them without its band-limited kernel.
+
+## 68000 address errors
+
+From the repository root, with the optional `m68k-vectors` and `gpgx` fixtures installed, run
+
+```sh
+SST_M68000=local-media/m68000-tests/v1 cargo +stable test --locked --offline --release --lib m68000_vectors -- --ignored --nocapture
+bash scripts/check-address-errors.sh
+```
+
+The first command checks registers, the reported final memory and elapsed
+cycles against SingleStepTests/m68000 v1 at `64b2531` (MAME's microcoded
+model). It requires all 127 files, 261,894 ordinary cases and 55,606
+address-error cases. Set `SST_FILTER=BSR` to isolate a family. An unmatched
+filter fails. For investigation only, `SST_MIN` sets the minimum fraction
+passing in each group, default 1. Run this check without `gpgx-parity`.
+
+The second command builds four tiny cartridges under `target/` using the
+authored smoke ROM header. The vector 3 handler copies its seven stack words
+to work RAM and writes a completion marker. The script checks Blastcore's
+words against the model and prints the local GPGX result for comparison.
+A missing marker means the handler did not finish within three frames.
+
+| Operation | Blastcore result | GPGX `51348f6` |
+| --- | --- | --- |
+| `MOVE.W (A0),D0` at odd A0 | Status `3015` | Status `0015` |
+| `CLR.W (A0)` at odd A0 | Status `4255`, read before clearing | Status `0005`, write |
+| `MOVE.W (1,PC),D0` at `0400` | Status `3036`, stacked PC `0402` | No completion marker |
+| `BSR.S +1` at `0400` | Status `6116`, stacked PC `0403` | No completion marker |
+
+These results cover the tested exception frames and timing. The core does
+not simulate every prefetch or pin-level bus cycle. Physical console
+measurements for these four probes remain open.
+
+### Two input-dependent address errors
+
+Both cores reach guest exception screens with the comparison harness's
+default controller sequence. To reproduce the Blastcore register traces
+on Linux, run from the repository root with the optional homebrew set.
+
+```sh
+CARGO_TARGET_DIR=target/trace cargo +stable build --locked --offline --release --features libretro,trace --lib
+cc -std=gnu11 -O2 -Wall -Wextra -o target/core_hash tests/core_hash.c -ldl
+so=target/trace/release/libblastcore.so
+md=local-media/roms/md
+MD_68KTRACE=target/ping.trace MD_68KTRACE_FRAMES=1179-1181 MD_68KTRACE_REGS=1 \
+  target/core_hash "$so" "$md/pingouinbleu.bin" 1181 >target/ping.hash
+MD_68KTRACE=target/rtg.trace MD_68KTRACE_FRAMES=5413-5415 MD_68KTRACE_REGS=1 \
+  target/core_hash "$so" "$md/returntogenesis.bin" 5415 >target/rtg.hash
+```
+
+Trace frames count from zero. The frame numbers below count from one.
+
+- **Pingouin Bleu, frame 1,181.** At `$00DACA` the guest reads `$6973`
+  from ROM offset `$38980`, inside a string. Multiplying by four gives
+  `$1A5CC`. At `$00DADE` the table lookup at `$27C06 + $1A5CC` wraps
+  to ROM offset `$21D2` and stores `$88888888` at `$FF0D06`. The guest
+  retrieves this object field at `$006BFE`. By `$006C3C`, A2 contains
+  `$34293429`. The word read at `4(A2)` is odd and vector 3 takes
+  control at `$000376`.
+- **Return to Genesis, frame 5,415.** At `$05D102` the guest loads zero
+  from `$FFEF56` into A2. It reads `$02000000` at address 6. Adding four
+  selects the reset vector at address 4 on the 24-bit bus. The next lookup
+  uses the bytes at `$202` as a pointer, `$27004AB9`. The long read at
+  `$05D140` uses that odd address and enters vector 3 at `$00036E`.
+
+For a control run, build `core_diff` as in [Setup](#setup) and disable input.
+
+```sh
+CONTROLS=off target/libretro-check/core_diff "$so" local-media/gpgx_ref.so "$md/pingouinbleu.bin" 1260
+CONTROLS=off target/libretro-check/core_diff "$so" local-media/gpgx_ref.so "$md/returntogenesis.bin" 5494
+```
+
+Both control runs matched GPGX on video, audio and RAM through the last
+frame without reaching these screens. The traces identify invalid pointer
+chains. They leave open why each object acquired its value. Minimize the
+controller sequence and compare object initialization before changing
+emulation or attributing either failure to the game.
 
 ## Z80 instruction trace (Master System, Game Gear, SG-1000)
 
@@ -304,36 +390,61 @@ The script builds this tree's release core and, once per revision, `BASE`
 ROM runs in both builds through `tests/core_hash.c`, which prints for every
 frame the hashes of the exact picture bytes, the audio samples, and the
 exposed memory (`SAVE_RAM`, `SYSTEM_RAM`, `VIDEO_RAM`) under `core_diff`'s
-controller script. The base build's hashes are cached, so a rerun only runs
-the new build. Any ROM whose files differ is listed with the first differing
-frame of each kind; the exit status is 1 if any differs.
+controller script. The cache keys include the ROM path and contents, base
+library, harness source and comparison settings. Replacing a ROM at the
+same path triggers a fresh baseline run. Failed runs cannot populate the
+cache. The script lists the first differing frame for each output and
+returns a nonzero status for differences or failed comparisons.
 
 The first argument is a folder (searched like the sweeps), a `.txt` or `.list`
 file with one ROM path per line, or one ROM. `STATE_EVERY=n` saves and reloads
 a state every n frames in both builds, and `REWIND=a,b` saves after frame `a`
 and loads it back after frame `b`, which also checks that save states
-round-trip exactly. `CONTROLS`, `SEED` and `OPTS="key=value;..."` (core
+round-trip exactly. `CONTROLS`, `SEED`, `BITMASKS=1` (one joypad query per user) and `OPTS="key=value;..."` (core
 options) pass through.
 
 `SKIP=k` turns video off through `GET_AUDIO_VIDEO_ENABLE` on every frame but
-each k-th, as frameskip does, and `HASH_STATE=1` adds the whole serialized
-state to each frame's memory hash. Together they check that a frame run
-without drawing leaves the machine exactly as a drawn one: the base build
-draws every frame, so audio and state must match on every frame and the
-picture on every frame that is shown:
+each k-th. `HASH_STATE=1` adds the whole serialized state to each frame's
+memory hash. The script sends the same skip schedule to both builds. To
+compare skipped frames against fully drawn ones within a build, run the
+two `skipped_frames_leave_the_machine_as_drawn_ones` tests. They compare
+audio and state on every frame and the picture on each drawn frame.
 
 ```sh
 SKIP=3 HASH_STATE=1 bash scripts/check-exact.sh roms.txt 3000
+cargo +stable test --locked --offline --lib skipped_frames_leave_the_machine_as_drawn_ones
 ```
 
-Speed is measured with `tests/core_bench.c`, which plays into the game and
-then reports the mean time of `retro_run` with video on and with video off
-(`GET_AUDIO_VIDEO_ENABLE`, as frameskip asks), and of a state save and load:
+### Measuring frame time
+
+`tests/core_bench.c` runs the game through a warmup, then reports the mean
+time of `retro_run` with video on and with video off, followed by save and
+load costs. All three frame passes have the requested length and run in
+sequence, so the video-on and video-off passes cover different scenes.
+Use `DETAIL=1` to see the median and 95th percentile for the drawn frames.
+The default clock measures elapsed time. `CPU_TIME=1` uses process CPU time,
+which excludes time waiting for the scheduler.
 
 ```sh
-cc -std=gnu11 -O2 -o target/exact/core_bench tests/core_bench.c -ldl
-target/exact/core_bench target/exact/new.dylib rom.bin 3000
-target/exact/core_bench "$GPGX_CORE" rom.bin 3000
+cc -std=gnu11 -O2 -Wall -Wextra -o target/core_bench tests/core_bench.c -ldl
+FMT=rgb565 DETAIL=1 target/core_bench target/release/libblastcore.so rom.bin 3000
+FMT=rgb565 DETAIL=1 target/core_bench local-media/gpgx_ref.so rom.bin 3000
+```
+
+For a paired comparison, save a copy of the previous release library as
+`target/before.so` before rebuilding. Set `PAIR` to the second library.
+Each core gets the same controller sequence and both draw every frame.
+Their execution order alternates every frame. The reported change is the
+second build's mean time relative to the first. Negative means less time.
+Repeat with library order reversed. Use `core_hash` separately to compare
+output. CPU time on the build host does not measure device presentation
+latency, audio buffering or sustained thermal performance.
+
+```sh
+FMT=rgb565 CPU_TIME=1 PAIR=target/release/libblastcore.so \
+  target/core_bench target/before.so rom.bin 1200
+FMT=rgb565 CPU_TIME=1 PAIR=target/before.so \
+  target/core_bench target/release/libblastcore.so rom.bin 1200
 ```
 
 ## Typical workflow
@@ -366,7 +477,7 @@ records the case here so sweeps do not treat it as a regression:
 | 68000 odd-PC address error | Broken translations jumping to odd PCs (e.g. `Translations/Prince of Persia (U) [T+Rus].bin` at `$057E4B`) | Real 68000 traps vector 3 (Address Error) on an odd instruction fetch. GPGX `core/m68k/m68kconf.h:73` compiles Musashi with `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` and continues executing at an odd PC. | `tests::misaligned_and_unmapped_fetches_do_not_advance_pc` |
 | Level-2 EXT IRQ ack preserves pending H-INT | `Lethal Enforcers II - Gun Fighters (UJ) [!].bin` (`ram@803` when sweeping gun aim hits line 204) | On real VDP hardware, acknowledging a level-2 external (light-gun) interrupt clears only EXT and leaves a pending H-INT latched. GPGX `core/vdp_ctrl.c:1531-1569` (`vdp_68k_irq_ack(int int_level)`) ignores `int_level`, so a level-2 ack falls into its `else` branch and clears `hint_pending = 0`, dropping the next frame's line-261 H-INT. | `genesis::tests::level2_ext_ack_preserves_pending_hint` |
 | Master System line interrupt raised on a line boundary, cancelled by a status read in the next instruction | `sms/porkpolis.sms` (`ram@24`: a return address on the stack at `$DFEE`) | When the line counter underflows with the Z80 exactly on the line boundary, GPGX `core/system.c:1204-1208` and `:1404-1408` (`system_frame_sms`) runs one more instruction (`z80_run(Z80.cycles + 1)`), then sets `Z80.irq_state = ASSERT_LINE` whatever that instruction did. If it read the status port, `vdp_z80_ctrl_r` (`core/vdp_ctrl.c:1438-1441`) has just cleared `hint_pending` and the IRQ, so GPGX takes an interrupt with none pending: Pork Polis's handler starts with `IN A,($BF)` on the boundary of line 182 and runs a second time after its `EI; RETI`. On the hardware the read, in that instruction's I/O cycle, clears the pending interrupt before the Z80 samples its interrupt input on the last cycle. | `sms::tests::a_status_read_on_the_line_boundary_cancels_the_line_interrupt` |
-| 68000 address error: bits 15-5 of the stacked status word, and the exception's time | `md/pingouinbleu.bin` (`ram@1181`) and `md/returntogenesis.bin` (`ram@5415`). Under the scripted controls both crash into an "ADDRESS ERROR !" screen in both cores, at the same PC, and print the status word as `FUNC` (Pingouin Bleu: `$D075` here, `$0015` in GPGX) | The SingleStepTests/m68000 vectors, generated with MAME's microcoded 68000, stack the opcode's bits 15-5 above R/W, I/N and the function code (`$5655` for `ADDQ.W #3,(A0)`, `$5650`, at an odd address), and take 58 to 80 cycles: the instruction's cycles up to the access that faults, then the exception. GPGX `core/m68k/m68kcpu.h:1240-1252` (`m68ki_stack_frame_buserr`) leaves those bits clear. Its `:1380` charges 50 cycles less the instruction's table time ("undo the instruction's cycles"), but the `longjmp` out of the instruction already skipped that charge (`core/m68k/m68kcpu.c:311`), so an address error costs less than 50. Blastcore adds 50 to the cycles the instruction has used. Both cores stack all 32 bits of the access address. | `cpu::m68000::tests::an_address_error_stacks_the_whole_address_and_the_opcode_bits`; the double fault in `rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault` |
+| 68000 address error: bits 15-5 of the stacked status word, and the exception's time | `md/pingouinbleu.bin` (`ram@1181`) and `md/returntogenesis.bin` (`ram@5415`). Under the scripted controls both crash into an "ADDRESS ERROR !" screen in both cores, at the same PC, and print the status word as `FUNC` (Pingouin Bleu: `$D075` here, `$0015` in GPGX) | The SingleStepTests/m68000 vectors, generated with MAME's microcoded 68000, stack the opcode's bits 15-5 above R/W, I/N and the function code (`$5655` for `ADDQ.W #3,(A0)`, `$5650`, at an odd address), and take 58 to 80 cycles: the instruction's cycles up to the access that faults, then the exception. GPGX `core/m68k/m68kcpu.h:1240-1252` (`m68ki_stack_frame_buserr`) leaves those bits clear. Its `:1380` charges 50 cycles less the instruction's table time ("undo the instruction's cycles"), but the `longjmp` out of the instruction already skipped that charge (`core/m68k/m68kcpu.c:311`), so an address error costs less than 50. Blastcore adds 50 to the cycles the instruction has used. Both cores stack all 32 bits of the access address. | `cpu::m68000::tests::an_address_error_stacks_the_whole_address_and_the_opcode_bits`; the double fault in `rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault`, plus [four exception probes](#68000-address-errors) |
 | 68000 `CHK` trap time for a negative Dn | None in the homebrew set | In the SingleStepTests/m68000 vectors (MAME's microcoded 68000) a trap takes 38 cycles plus the operand's when Dn is above the bound, or when Dn is negative and the bound less Dn overflows 16 bits, and 40 plus the operand's for any other negative Dn; all 1,523 `CHK` cases fit. GPGX `core/m68k/m68kops.h:5594-5599` (`m68k_op_chk_16_d` and the other modes) adds 2 cycles to its 38 (`core/m68k/m68kcpu.h:598`, vector 6) for every negative Dn, so it takes 40 for a negative Dn above a negative bound and where the subtraction overflows. | `cpu::m68000::tests::a_chk_trap_takes_38_or_40_cycles_by_how_it_compared` |
 
 ### Parity builds (`gpgx-parity`)
@@ -384,6 +495,7 @@ bash scripts/sweep-gpgx.sh local-media/roms 10000 par target/sweep_par.so
 
 | GPGX behaviour the feature reproduces | Code |
 | --- | --- |
+| Master System Mode 4 uses sprite table order for the first collision and excludes the last four active sprites from SMS1 horizontal zoom. The normal build uses the first collision along the scanline and zooms the first four slots on SMS1 and Mark III. | `src/sms/vdp.rs` (`mode4_line`). The synthetic tests cover sparse lists, zoom widths, collision timing and skipped frames. Hardware verification is open. |
 | Z80: no `R` increment on interrupt or NMI acknowledge (table above) | `src/cpu/z80.rs` (`step_inner`) |
 | Z80: `INI` and `IND` take 4 more T-states, after the read (table above) | `src/cpu/z80.rs` (`gpgx_extra`) |
 | Master System: the IRQ line stays high after the instruction that follows a line interrupt raised on a line boundary, until a status read or an interrupt-enable change recomputes it (table above) | `src/sms/mod.rs` (`sticky`) |

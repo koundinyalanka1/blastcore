@@ -93,7 +93,8 @@ class SegaNetStatus {
 /// sends its state (including SRAM and port devices) before the first frame.
 /// A guest saves its own SRAM when it joins and does not write the host's
 /// over it afterwards ([SegaPlayer.saveSram] and [SegaPlayer.close] skip the
-/// write until a local state is loaded). The host rejects a guest
+/// write until a local state is loaded). Guest snapshots keep the host's
+/// battery RAM isolated when reloaded. The host rejects a guest
 /// ([SegaNetEndReason.rejected]) whose game differs, compared as loaded (the
 /// whole ROM, or a Sega CD's BIOS and a sample of its disc), whose Blastcore
 /// build speaks another netplay protocol version, that comes once the session
@@ -114,13 +115,14 @@ extension SegaNetplay on SegaPlayer {
   }
 
   /// Joins `host`, `host:port` or `[ipv6]:port` over UDP, as [users] (0 =
-  /// next free player).
+  /// next free player). Returns false if saving local progress fails.
   bool joinNetplay(String address, {int users = 0}) =>
       Native.withStrings([address], (s) => Native.instance.netJoin(handle, s[0], users));
 
   /// Netplay whose packets [send] carries (for example through a relay
   /// server); feed packets received for this session to [receive]. A guest's
   /// host is endpoint 0. Returns a pump that must be cancelled on leaving.
+  /// Throws [StateError] if a guest cannot save its local progress.
   Timer relayNetplay({
     required bool host,
     required void Function(int endpoint, Uint8List packet) send,
@@ -130,6 +132,9 @@ extension SegaNetplay on SegaPlayer {
   }) {
     final native = Native.instance;
     native.netRelay(handle, host, devices, users, delay);
+    if (!host && netplay.state == SegaNetState.idle) {
+      throw StateError('Could not start relay netplay. Check the local battery save.');
+    }
     return Timer.periodic(const Duration(milliseconds: 2), (t) {
       if (isClosed) return t.cancel();
       final ep = calloc<Uint32>();

@@ -10,6 +10,7 @@
 //! | --- | --- | --- | --- | --- |
 //! | Mega Drive PSG or FM | -0.73 dB | -2.03 dB | -3.18 dB | -5.23 dB |
 //! | Master System PSG | -0.76 dB | -2.16 dB | -3.45 dB | -5.80 dB |
+//! | Master System YM2413 | -0.53 dB | -1.25 dB | -1.64 dB | -2.02 dB |
 //!
 //! On the Mega Drive the PSG and the FM differ from GPGX by the same amount, so
 //! one filter serves both. A symmetric 9-tap filter at each system's own rate
@@ -36,6 +37,10 @@ pub type Taps = [i32; DELAY + 1];
 pub const MEGA_DRIVE: Taps = [37024, 14457, -2338, 2114, 23];
 /// At 44,744 Hz, for the PSG of the Master System, Game Gear and SG-1000.
 pub const MASTER_SYSTEM: Taps = [42730, 11054, -968, 1658, -341];
+/// At 44,744 Hz, the YM2413 already loses treble as its 49,716 Hz
+/// samples are averaged across each output interval. Fit the remaining
+/// difference measured with sms_fm_tones.asm, keeping unity gain at DC.
+pub const YM2413: Taps = [54918, 4248, 103, 1073, -115];
 /// The delay alone, for tests that check the mix itself (`DcBlock::bypass`),
 /// so every source keeps its timing.
 pub const FLAT: Taps = [1 << SHIFT, 0, 0, 0, 0];
@@ -81,6 +86,31 @@ impl Treble {
         self.pos = p + 1;
         let round = |s: i64| ((s + (1 << (SHIFT - 1))) >> SHIFT) as i32;
         (round(sum[0]), round(sum[1]))
+    }
+
+    /// Store a mono filter in the Master System v13 stereo delay. The left
+    /// values are the four pending samples older builds play. Their unused
+    /// right values were zero, exactly the padding for the missing history.
+    pub fn save_mono_delay(&self, w: &mut StateWriter) {
+        let mut delay = super::blip::Delay::<DELAY>::new();
+        let p = self.pos % (TAPS - 1);
+        for i in p..p + DELAY {
+            delay.push((self.ring[i + DELAY].0, self.ring[i].0));
+        }
+        delay.save(w);
+    }
+
+    pub fn load_mono_delay(&mut self, r: &mut StateReader) {
+        let mut delay = super::blip::Delay::<DELAY>::new();
+        delay.load(r);
+        let mut history = [0; TAPS - 1];
+        for i in 0..DELAY {
+            (history[i + DELAY], history[i]) = delay.push((0, 0));
+        }
+        self.clear();
+        for x in history {
+            self.output(&FLAT, x, 0);
+        }
     }
 
     pub fn save(&self, w: &mut StateWriter) {
@@ -168,9 +198,16 @@ mod tests {
             (11186.1, -3.45),
             (15980.1, -5.80),
         ];
+        let opll = [
+            (4005.4, -0.53),
+            (8010.9, -1.25),
+            (11215.2, -1.64),
+            (15985.3, -2.02),
+        ];
         for (taps, rate, points) in [
             (&MEGA_DRIVE, 53_693_175.0 / 1008.0, md),
             (&MASTER_SYSTEM, 3_579_545.0 / 80.0, sms),
+            (&YM2413, 3_579_545.0 / 80.0, opll),
         ] {
             for (freq, want) in points {
                 let got = gain_db(taps, rate, freq);
@@ -185,7 +222,7 @@ mod tests {
 
     #[test]
     fn a_level_passes_exactly_after_the_delay() {
-        for taps in [&MEGA_DRIVE, &MASTER_SYSTEM, &FLAT] {
+        for taps in [&MEGA_DRIVE, &MASTER_SYSTEM, &YM2413, &FLAT] {
             assert_eq!(taps[0] + 2 * taps[1..].iter().sum::<i32>(), 1 << SHIFT);
             let mut t = Treble::new();
             let out: Vec<_> = (0..20).map(|_| t.output(taps, 4200, -4200)).collect();
@@ -217,7 +254,7 @@ mod tests {
                 _ => (next() >> 12, next() >> 12),
             })
             .collect();
-        for taps in [&MEGA_DRIVE, &MASTER_SYSTEM] {
+        for taps in [&MEGA_DRIVE, &MASTER_SYSTEM, &YM2413] {
             let mut t = Treble::new();
             for (i, &(l, r)) in input.iter().enumerate() {
                 if i % 50 == 13 {
@@ -243,6 +280,37 @@ mod tests {
                     "{i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mono_filter_and_v13_delay_exchange_the_pending_samples() {
+        use crate::chips::blip::Delay;
+        let mut old = Delay::<DELAY>::new();
+        for x in 1..=7 {
+            old.push((x, 0));
+        }
+        let mut w = StateWriter::new();
+        old.save(&mut w);
+        let mut t = Treble::new();
+        t.load_mono_delay(&mut StateReader::new(&w.buf));
+        let mut expected = Treble::new();
+        for x in 4..=7 {
+            expected.output(&FLAT, x, 0);
+        }
+        for x in 8..=20 {
+            assert_eq!(t.output(&YM2413, x, 0), expected.output(&YM2413, x, 0));
+        }
+        let mut w = StateWriter::new();
+        t.save_mono_delay(&mut w);
+        old.load(&mut StateReader::new(&w.buf));
+        for x in 17..=20 {
+            assert_eq!(old.push((0, 0)).0, x);
+        }
+        t.clear();
+        t.load_mono_delay(&mut StateReader::new(&w.buf));
+        for x in 21..=30 {
+            assert_eq!(t.output(&YM2413, x, 0), expected.output(&YM2413, x, 0));
         }
     }
 

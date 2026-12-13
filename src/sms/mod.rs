@@ -1174,8 +1174,8 @@ pub struct Sms {
     /// GPGX's treble response for the PSG; only its delay when `hp` is
     /// bypassed.
     treble: Treble,
-    /// Holds the FM back by the treble filter's delay.
-    fm_align: Delay<{ treble::DELAY }>,
+    /// FM needs less treble correction and the same delay as the PSG.
+    fm_treble: Treble,
     pause: bool,
     /// The AC-coupled output stage.
     pub hp: DcBlock,
@@ -1409,7 +1409,7 @@ impl Sms {
             psg_blip: Blip::new(),
             fm_delay: Delay::new(),
             treble: Treble::new(),
-            fm_align: Delay::new(),
+            fm_treble: Treble::new(),
             pause: false,
             hp: DcBlock::new(0),
             audio: Vec::new(),
@@ -1477,7 +1477,7 @@ impl Sms {
         self.psg_blip.clear();
         self.fm_delay.clear();
         self.treble.clear();
-        self.fm_align.clear();
+        self.fm_treble.clear();
         self.pause = false;
         self.audio.clear();
         h.psg = if h.model == Model::Sg1000 {
@@ -1499,6 +1499,9 @@ impl Sms {
         let h = &mut self.hw;
         let enabled = h.model == Model::MasterSystem && enabled.unwrap_or(h.fm_auto);
         if h.fm_enabled != enabled {
+            self.fm_treble.clear();
+            self.fm_delay.clear();
+            self.fm_sum = 0;
             h.fm_enabled = enabled;
             h.fm = Ym2413::default();
             h.audio_control = 0;
@@ -1667,8 +1670,6 @@ impl Sms {
             if self.sample_cyc >= SAMPLE_CYCLES {
                 self.sample_cyc -= SAMPLE_CYCLES;
                 let (bl, br) = self.psg_blip.step();
-                // The YM2413 skips the filter: Blastcore averages its samples
-                // over each output sample, which already loses some treble.
                 let taps = if self.hp.bypass {
                     &treble::FLAT
                 } else {
@@ -1682,8 +1683,13 @@ impl Sms {
                     0
                 };
                 let (fm, _) = self.fm_delay.push((fm_in, 0));
-                let (fm, _) = self.fm_align.push((fm, 0));
                 if h.fm_enabled {
+                    let taps = if self.hp.bypass {
+                        &treble::FLAT
+                    } else {
+                        &treble::YM2413
+                    };
+                    let (fm, _) = self.fm_treble.output(taps, fm, 0);
                     let mute_psg = if h.mark3 {
                         h.audio_control & 1 != 0
                     } else {
@@ -1716,7 +1722,16 @@ impl Sms {
     }
 
     pub fn save_state(&self) -> Vec<u8> {
-        let mut w = StateWriter::new();
+        let mut out = Vec::new();
+        self.save_state_into(&mut out);
+        out
+    }
+
+    pub(crate) fn save_state_into(&self, out: &mut Vec<u8>) {
+        let mut w = StateWriter {
+            buf: std::mem::take(out),
+        };
+        w.buf.clear();
         w.buf.extend_from_slice(STATE_MAGIC);
         self.z80.save(&mut w);
         let h = &self.hw;
@@ -1753,8 +1768,8 @@ impl Sms {
         w.bytes(&h.gg_io);
         w.bool(h.bios);
         self.treble.save(&mut w);
-        self.fm_align.save(&mut w);
-        w.buf
+        self.fm_treble.save_mono_delay(&mut w);
+        *out = w.buf;
     }
 
     /// Restore a state; RAM allocations keep their addresses for frontends.
@@ -1779,17 +1794,17 @@ impl Sms {
         }
         let legacy = version == 6;
         let mut r = StateReader::new(&data[8..]);
-        let rom = std::mem::take(&mut self.hw.rom);
-        let mut next = self.clone();
-        self.hw.rom = rom;
+        // Stage chip state without copying the ROM, output buffers or RAM.
+        // Keep the live machine intact until all fields have validated.
+        let mut next = self.clone_for_restore();
         if version >= 10 {
             next.z80.load(&mut r);
         } else {
             next.z80.load_legacy(&mut r);
         }
         let h = &mut next.hw;
-        r.bytes_into(&mut h.ram);
-        r.bytes_into(&mut h.sram);
+        let ram = r.bytes_exact(self.hw.ram.len());
+        let sram = r.bytes_exact(self.hw.sram.len());
         r.bytes_into(&mut h.banks);
         h.ram_ctrl = r.u8();
         h.io_ctrl = r.u8();
@@ -1818,6 +1833,9 @@ impl Sms {
         if version >= 10 {
             next.sample_cyc = third;
             next.fm_sum = a;
+            // Even the largest valid YM2413 sample can contribute for at
+            // most one output interval. Leave room for the next mix step.
+            r.bad |= a.unsigned_abs() > 160_000 * SAMPLE_CYCLES;
         } else {
             next.sample_cyc = (third.min(4)) * 16;
             next.fm_sum = 0;
@@ -1865,10 +1883,10 @@ impl Sms {
         }
         next.hw.bios = version >= 12 && r.bool();
         next.treble.clear();
-        next.fm_align.clear();
+        next.fm_treble.clear();
         if version >= 13 {
             next.treble.load(&mut r);
-            next.fm_align.load(&mut r);
+            next.fm_treble.load_mono_delay(&mut r);
         }
         if r.bad
             || (!r.at_end() && !(allow_zero_pad && r.trailing_zero()))
@@ -1878,14 +1896,31 @@ impl Sms {
         {
             return false;
         }
-        self.hw.ram.copy_from_slice(&next.hw.ram);
-        self.hw.sram.copy_from_slice(&next.hw.sram);
+        self.hw.ram.copy_from_slice(ram);
+        self.hw.sram.copy_from_slice(sram);
         next.hw.rom = std::mem::take(&mut self.hw.rom);
-        next.hw.rebank();
         next.hw.ram = std::mem::take(&mut self.hw.ram);
         next.hw.sram = std::mem::take(&mut self.hw.sram);
+        next.hw.rebank();
+        next.hw.vdp.frame = std::mem::take(&mut self.hw.vdp.frame);
         next.audio = std::mem::take(&mut self.audio);
         *self = next;
         true
+    }
+
+    fn clone_for_restore(&mut self) -> Self {
+        use std::mem::take;
+        let rom = take(&mut self.hw.rom);
+        let ram = take(&mut self.hw.ram);
+        let sram = take(&mut self.hw.sram);
+        let frame = take(&mut self.hw.vdp.frame);
+        let audio = take(&mut self.audio);
+        let next = self.clone();
+        self.hw.rom = rom;
+        self.hw.ram = ram;
+        self.hw.sram = sram;
+        self.hw.vdp.frame = frame;
+        self.audio = audio;
+        next
     }
 }

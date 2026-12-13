@@ -3,7 +3,7 @@
 # differential work into the ignored local-media/ folder. Needs git, network
 # access once, and make plus a C compiler for the GPGX build. Nothing here is
 # committed, and the offline baseline (scripts/check.sh) never requires it.
-# Existing checkouts are left as they are; delete one to fetch it again.
+# Existing checkouts are verified in place. Move one aside to fetch it again.
 #
 # usage: bash scripts/setup-local-media.sh [component...]
 #   rcheevos      rcheevos sources for scripts/check-rcheevos.sh
@@ -30,17 +30,32 @@ Z80EMU_REV=1c418fa0d719abab9273131113defbe276101d95
 SST_M68000_REV=64b253116a3de04aaac4346c43680960dc9b67e5
 
 fetch() { # dir url rev: shallow checkout of one commit
-    local dir=$1 url=$2 rev=$3
-    if [[ -d $dir/.git ]]; then
-        echo "have $dir ($(git -C "$dir" rev-parse --short HEAD))"
-        return
+    local dir=$1 url=$2 rev=$3 actual tmp
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        echo "fetch $url @ ${rev:0:12} -> $dir"
+        mkdir -p "$(dirname "$dir")"
+        # Only publish a checkout once the fetch and checkout both succeed.
+        tmp=$(mktemp -d "$dir.fetch.XXXXXXXX")
+        git init -q "$tmp"
+        git -C "$tmp" remote add origin "$url"
+        git -C "$tmp" fetch -q --depth 1 origin "$rev"
+        git -C "$tmp" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        mv "$tmp" "$dir"
     fi
-    echo "fetch $url @ ${rev:0:12} -> $dir"
-    rm -rf "$dir"
-    git init -q "$dir"
-    git -C "$dir" remote add origin "$url"
-    git -C "$dir" fetch -q --depth 1 origin "$rev"
-    git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    if [[ ! -e $dir/.git ]] || ! actual=$(git -C "$dir" rev-parse --verify HEAD 2>/dev/null); then
+        echo "Incomplete checkout: $dir. Move it aside and rerun setup." >&2
+        return 1
+    fi
+    if [[ $actual != "$rev" ]]; then
+        echo "$dir is at $actual, expected $rev. Move it aside to fetch the pinned revision." >&2
+        return 1
+    fi
+    # Local instrumentation is allowed. Missing tracked files are not.
+    if ! git -C "$dir" diff --no-renames --quiet --diff-filter=D HEAD --; then
+        echo "Missing tracked files in $dir. Restore them or move the checkout aside." >&2
+        return 1
+    fi
+    echo "have $dir (${actual:0:12})"
 }
 
 rcheevos() { fetch "$media/rcheevos" https://github.com/RetroAchievements/rcheevos "$RCHEEVOS_REV"; }

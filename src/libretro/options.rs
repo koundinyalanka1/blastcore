@@ -11,7 +11,6 @@ use crate::machine::Setup;
 use crate::sms::Console;
 use std::ffi::{CStr, CString, c_uint, c_void};
 use std::ptr;
-use std::sync::OnceLock;
 
 struct Def {
     key: &'static CStr,
@@ -337,60 +336,53 @@ struct SyncOptionsV2Intl([*const CoreOptionsV2; 2]);
 unsafe impl Sync for SyncOptionsV2Intl {}
 static V2_OPTIONS_INTL: SyncOptionsV2Intl = SyncOptionsV2Intl([&V2_OPTIONS.0, ptr::null()]);
 
-struct Tables {
+pub(super) struct LegacyOptions {
     variables: Vec<Variable>,
     _strings: Vec<CString>,
 }
 
-// SAFETY: the tables are immutable after construction and every pointer in
-// them refers to 'static data or to the owned strings kept alongside.
-unsafe impl Send for Tables {}
-unsafe impl Sync for Tables {}
+// SAFETY: each pointer is either static or points into an owned CString
+// allocation. Moving the owner preserves addresses, and no data is mutated.
+unsafe impl Send for LegacyOptions {}
 
-fn tables() -> &'static Tables {
-    static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        // SET_VARIABLES: "Description; default|other|...".
-        let strings: Vec<CString> = DEFS
-            .iter()
-            .map(|d| {
-                let mut s = format!(
-                    "{}; {}",
-                    d.desc.to_string_lossy(),
-                    d.default.to_string_lossy()
-                );
-                for &(v, _) in d.values.iter().filter(|&&(v, _)| v != d.default) {
-                    s.push('|');
-                    s.push_str(&v.to_string_lossy());
-                }
-                CString::new(s).unwrap_or_default()
-            })
-            .collect();
-        let mut variables: Vec<_> = DEFS
-            .iter()
-            .zip(&strings)
-            .map(|(d, s)| Variable {
-                key: d.key.as_ptr(),
-                value: s.as_ptr(),
-            })
-            .collect();
-        variables.push(Variable {
-            key: ptr::null(),
-            value: ptr::null(),
-        });
-        Tables {
-            variables,
-            _strings: strings,
-        }
-    })
+fn legacy_options() -> LegacyOptions {
+    // SET_VARIABLES: "Description; default|other|...".
+    let strings: Vec<CString> = DEFS
+        .iter()
+        .map(|d| {
+            let mut s = format!(
+                "{}; {}",
+                d.desc.to_string_lossy(),
+                d.default.to_string_lossy()
+            );
+            for &(v, _) in d.values.iter().filter(|&&(v, _)| v != d.default) {
+                s.push('|');
+                s.push_str(&v.to_string_lossy());
+            }
+            CString::new(s).unwrap_or_default()
+        })
+        .collect();
+    let mut variables: Vec<_> = DEFS
+        .iter()
+        .zip(&strings)
+        .map(|(d, s)| Variable {
+            key: d.key.as_ptr(),
+            value: s.as_ptr(),
+        })
+        .collect();
+    variables.push(Variable {
+        key: ptr::null(),
+        value: ptr::null(),
+    });
+    LegacyOptions {
+        variables,
+        _strings: strings,
+    }
 }
 
 /// Declare the options to the frontend (from `retro_set_environment`).
-pub(super) fn declare(callback: Option<Environment>) {
-    let Some(env) = callback else {
-        return;
-    };
-    let t = tables();
+pub(super) fn declare(callback: Option<Environment>) -> Option<LegacyOptions> {
+    let env = callback?;
     let mut version: c_uint = 0;
     if environment(callback, GET_CORE_OPTIONS_VERSION, &mut version) && version >= 2 {
         // SAFETY: `V2_OPTIONS_INTL.0[0]` is a valid static pointer to `V2_OPTIONS.0`.
@@ -402,17 +394,19 @@ pub(super) fn declare(callback: Option<Environment>) {
             definitions: v2.definitions,
         };
         if environment(callback, SET_CORE_OPTIONS_V2, &mut options) {
-            return;
+            return None;
         }
     }
-    // SAFETY: SET_VARIABLES takes a pointer to a null-terminated array that
-    // the frontend only reads; the tables live for the whole process.
+    let t = legacy_options();
+    // SAFETY: the frontend only reads this terminated array. Core keeps
+    // the table and strings until deinit or environment replacement.
     unsafe {
         env(
             SET_VARIABLES,
             t.variables.as_ptr().cast_mut().cast::<c_void>(),
         )
     };
+    Some(t)
 }
 
 fn get(callback: Option<Environment>, key: &CStr) -> Option<String> {

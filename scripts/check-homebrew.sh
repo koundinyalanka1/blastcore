@@ -6,12 +6,12 @@
 # every frame (scripts/sweep-gpgx.sh, results in target/sweep_homebrew.tsv).
 # The last frame of each ROM is kept under target/sweep_homebrew/ and drawn
 # side by side in target/sweep_homebrew/montage.png (needs python3-PIL).
-set -uo pipefail
+set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
 frames=${FRAMES:-10000}
 [[ -f $GPGX_CORE ]] || { echo "SKIP: Genesis Plus GX core not found ($GPGX_CORE)"; exit 0; }
-cargo +stable build --locked --offline --features libretro --release --lib 2>/dev/null
+cargo +stable build --locked --offline --features libretro --release --lib
 rm -rf target/sweep_homebrew
 LAST=1 bash scripts/sweep-gpgx.sh local-media/roms "$frames" homebrew
 python3 - target/sweep_homebrew "$frames" <<'PY' 2>/dev/null || true

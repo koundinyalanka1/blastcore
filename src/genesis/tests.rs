@@ -55,7 +55,15 @@ fn genesis_state_round_trip_is_deterministic() {
     let snap = a.save_state();
     let mut b = Genesis::new(SMOKE, None).unwrap();
     let (ram, sram) = (b.hw.ram.as_ptr(), b.hw.cart.sram.as_ptr());
+    let frame = b.hw.vdp.frame.as_ptr();
+    b.hw.vdp.frame[0] = 0x123456;
+    let initial = b.save_state();
+    assert!(!b.load_state(&snap[..snap.len() - 1]));
+    assert_eq!(b.save_state(), initial, "failed load changed the machine");
+    assert_eq!(b.hw.vdp.frame.as_ptr(), frame);
     assert!(b.load_state(&snap));
+    assert_eq!(b.hw.vdp.frame.as_ptr(), frame);
+    assert_eq!(b.hw.vdp.frame[0], 0x123456);
     assert_eq!((ram, sram), (b.hw.ram.as_ptr(), b.hw.cart.sram.as_ptr()));
     assert!(!b.load_state(&snap[..snap.len() - 1]));
     a.audio.clear();

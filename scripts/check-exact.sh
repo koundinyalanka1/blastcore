@@ -10,7 +10,7 @@
 # files; a .txt or .list file names one ROM per line. Frames default to 3000.
 # Environment: BASE=<revision> (default HEAD) is built once from a clean
 # export into target/exact/; JOBS (parallel runs, default: CPU count);
-# CONTROLS, SEED, OPTS, STATE_EVERY, REWIND, SKIP and HASH_STATE pass through
+# CONTROLS, SEED, OPTS, BITMASKS, STATE_EVERY, REWIND, SKIP and HASH_STATE pass through
 # to core_hash (see tests/core_hash.c). The base build's hashes are cached under
 # target/exact/.
 # Exit status 1 if any ROM differs. Optional: needs ROMs, never used by the
@@ -41,12 +41,11 @@ if [ ! -f "$old" ]; then
 fi
 
 # The cache depends on everything that changes the base build's hashes.
-key=$(printf '%s|%s|%s|%s|%s|%s|%s' "$base" "$frames" "${CONTROLS:-}" "${SEED:-}" "${OPTS:-}" \
-    "${STATE_EVERY:-}" "${REWIND:-}" | cksum | cut -d' ' -f1)
-# Newer variables join the key only when set, so older caches stay valid.
-if [ -n "${SKIP:-}${HASH_STATE:-}" ]; then
-    key=$(printf '%s|%s|%s' "$key" "${SKIP:-}" "${HASH_STATE:-}" | cksum | cut -d' ' -f1)
-fi
+# Include the harness source and the actual base library. A revised
+# hashing algorithm must never be compared against a previous run's output.
+key=$(printf '%s\0' "$base" "$frames" "${CONTROLS:-}" "${SEED:-}" "${OPTS:-}" "${BITMASKS:-}" \
+    "${STATE_EVERY:-}" "${REWIND:-}" "${SKIP:-}" "${HASH_STATE:-}" \
+    "$(git hash-object tests/core_hash.c)" "$(git hash-object "$old")" | git hash-object --stdin)
 cache=$dir/cache-${base:0:12}-$key out=$dir/run-$key
 rm -rf "$out"
 mkdir -p "$cache" "$out"
@@ -61,19 +60,30 @@ else
     esac
 fi > "$list"
 total=$(tr -cd '\0' < "$list" | wc -c | tr -d ' ')
+[[ $total -gt 0 && $frames =~ ^[1-9][0-9]*$ ]] || { echo "Need ROMs and a positive frame count" >&2; exit 2; }
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 echo "$total ROMs, $frames frames each: $(git rev-parse --short "$base") against this tree" >&2
 export EXACT_OLD=$old EXACT_NEW=$new EXACT_CACHE=$cache EXACT_OUT=$out EXACT_FRAMES=$frames \
     EXACT_BIN=$dir/core_hash
 xargs -0 -n 1 -P "$jobs" bash -c '
+    set -euo pipefail
     rom=$1
-    id=$(printf "%s" "$rom" | cksum | cut -d" " -f1)
+    # The extension selects the system. A file replaced at the same path
+    # needs a fresh comparison even if its length and timestamp did not change.
+    id=$({ printf "%s\0" "$rom"; cat < "$rom"; } | git hash-object --stdin)
     # Renamed when complete, so a stopped run leaves no short cache entry.
     [ -s "$EXACT_CACHE/$id" ] || {
-        "$EXACT_BIN" "$EXACT_OLD" "$rom" "$EXACT_FRAMES" > "$EXACT_CACHE/$id.part" 2>/dev/null
-        mv "$EXACT_CACHE/$id.part" "$EXACT_CACHE/$id"
+        part=$EXACT_CACHE/$id.part.$$
+        "$EXACT_BIN" "$EXACT_OLD" "$rom" "$EXACT_FRAMES" > "$part" || {
+            echo "Baseline run failed for $rom" >&2
+            exit 1
+        }
+        mv "$part" "$EXACT_CACHE/$id"
     }
-    "$EXACT_BIN" "$EXACT_NEW" "$rom" "$EXACT_FRAMES" > "$EXACT_OUT/$id" 2>/dev/null || true
+    "$EXACT_BIN" "$EXACT_NEW" "$rom" "$EXACT_FRAMES" > "$EXACT_OUT/$id" || {
+        printf "FAILED\t%s\n" "$rom"
+        exit 1
+    }
     if cmp -s "$EXACT_CACHE/$id" "$EXACT_OUT/$id"; then
         printf "same\t%s\n" "$rom"
     else
@@ -87,7 +97,7 @@ xargs -0 -n 1 -P "$jobs" bash -c '
                   m ? \" memory@\" m : \"\", e ? \" end@\" e : \"\" }")
         printf "DIFF\t%s\t%s\n" "$rom" "${res# }"
     fi
-' _ < "$list" | tee "$out/summary.tsv" | grep -v '^same' || true
+' _ < "$list" | tee "$out/summary.tsv" | awk '!/^same/'
 same=$(grep -c '^same' "$out/summary.tsv" || true)
 echo "$same of $total identical over $frames frames (details in $out)"
 [ "$same" = "$total" ]

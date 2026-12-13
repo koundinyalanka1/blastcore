@@ -2,7 +2,7 @@
 //!
 //! Timing follows the MC68000 user's manual tables (base time plus effective
 //! address time). Bus accesses are logical word/byte transfers; prefetch is not
-//! modelled except that the stacked PC of group-0 frames approximates it.
+//! modelled except for the pipeline state visible in address-error frames.
 
 use crate::state::{StateReader, StateWriter};
 
@@ -42,20 +42,25 @@ pub fn base_cycles(op: u16) -> u32 {
         fn write8(&mut self, _: u32, _: u8) {}
         fn write16(&mut self, _: u32, _: u16) {}
     }
-    static TABLE: std::sync::OnceLock<Box<[u16]>> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        (0..=u16::MAX)
-            .map(|op| {
-                let mut cpu = M68000 {
-                    trial: true,
-                    ..M68000::new()
-                };
-                cpu.pc = 0x1000;
-                cpu.step(&mut Zero(op)) as u16
-            })
-            .collect()
-    });
-    t[op as usize] as u32
+    // Only a subset of instructions need the timing of a complete access.
+    // Cache one trial per opcode on demand. A racing trial computes the
+    // same value, and the entry publishes no other data. Static storage
+    // also goes away with the library when a frontend unloads it.
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static TABLE: [AtomicU16; 65536] = [const { AtomicU16::new(0) }; 65536];
+    let entry = &TABLE[op as usize];
+    let cycles = entry.load(Ordering::Relaxed);
+    if cycles != 0 {
+        return u32::from(cycles);
+    }
+    let mut cpu = M68000 {
+        trial: true,
+        pc: 0x1000,
+        ..M68000::new()
+    };
+    let cycles = cpu.step(&mut Zero(op)) as u16;
+    entry.store(cycles, Ordering::Relaxed);
+    u32::from(cycles)
 }
 
 const C: u16 = 1;
@@ -364,9 +369,40 @@ impl M68000 {
         Ok(match op {
             Op::D(r) => self.d[r] & mask(sz),
             Op::A(r) => self.a[r] & mask(sz),
-            Op::M(a) => self.rd(bus, a, sz)?,
+            Op::M(a) => self.rd(bus, a, sz).map_err(|mut e| {
+                if !cfg!(feature = "gpgx-parity") {
+                    self.read_fault(a, sz);
+                    // PC-relative operands use the program function code.
+                    e.program = matches!(self.ir & 0x3f, 0x3a | 0x3b);
+                }
+                e
+            })?,
             Op::I(v) => v,
         })
+    }
+
+    /// The PC saved by the 68000 reflects its prefetch stage at the
+    /// failing word transfer. Normal instructions need no prefetch queue.
+    #[cold]
+    fn read_fault(&mut self, addr: u32, sz: u32) {
+        let mode = (self.ir >> 3) & 7;
+        let reg = self.ir & 7;
+        // Paired memory operations account for both operands separately.
+        if mode == 1 {
+            return;
+        }
+        // Charge only the first word, even for a long operand. The decoder
+        // has already charged any immediate data preceding this operand.
+        self.cycles += Self::ea_time(mode, reg, false);
+        match (mode, reg) {
+            // The increment commits on the final word of a read.
+            (3, _) if sz == 4 => self.a[reg as usize] = addr,
+            (4, _) if sz == 2 => self.pc = self.pc.wrapping_add(2),
+            // Displacement and index words (including PC relative) are still
+            // in the pipeline. Absolute address extensions have advanced it.
+            (5 | 6, _) | (7, 2 | 3) => self.pc = self.pc.wrapping_sub(2),
+            _ => {}
+        }
     }
 
     fn write_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32, v: u32) -> R<()> {
@@ -377,6 +413,41 @@ impl M68000 {
             Op::I(_) => {}
         }
         Ok(())
+    }
+
+    /// ADDX/SUBX predecrement and CMPM postincrement use two address
+    /// registers. On a fault keep the first operand's completed transfers.
+    fn pair_read<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        reg: u16,
+        sz: u32,
+        predec: bool,
+        second: bool,
+    ) -> R<(Op, u32)> {
+        let op = self.ea(bus, if predec { 4 } else { 3 }, reg, sz)?;
+        let value = self.read_op(bus, op, sz).map_err(|mut e| {
+            if !cfg!(feature = "gpgx-parity") {
+                self.pc = self.pc.wrapping_add(2);
+                self.cycles += if predec { 6 } else { 4 };
+                if second {
+                    self.cycles += sz * 2;
+                }
+                if predec && sz == 4 {
+                    // Low word first, before committing the full decrement.
+                    self.a[reg as usize] = e.addr.wrapping_add(4);
+                    e.addr = e.addr.wrapping_add(2);
+                } else if !predec {
+                    self.a[reg as usize] = if second {
+                        e.addr
+                    } else {
+                        e.addr.wrapping_add(2)
+                    };
+                }
+            }
+            e
+        })?;
+        Ok((op, value))
     }
 
     fn read_ea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<u32> {
@@ -531,19 +602,31 @@ impl M68000 {
         let fc = if old & 0x2000 != 0 { 4 } else { 0 } | if e.program { 2 } else { 1 };
         // Bits 15-5 of the status word repeat the opcode's (MAME's microcoded
         // 68000, in SingleStepTests); Musashi, and so GPGX, leaves them clear.
+        // MOVE.W to -(An) has already latched the next instruction word.
+        let ir = if !cfg!(feature = "gpgx-parity")
+            && e.write
+            && !e.not_inst
+            && self.ir & 0xf1c0 == 0x3100
+        {
+            bus.read16(self.pc.wrapping_sub(2) & 0xff_ffff)
+        } else {
+            self.ir
+        };
         let opcode = if cfg!(feature = "gpgx-parity") {
             0
         } else {
-            self.ir & 0xffe0
+            ir & 0xffe0
         };
         let status =
             opcode | if e.write { 0 } else { 0x10 } | if e.not_inst { 0x08 } else { 0 } | fc;
         let frame = (|| -> R<()> {
-            self.push(bus, 4, self.pc)?;
-            self.push(bus, 2, u32::from(old))?;
-            self.push(bus, 2, u32::from(self.ir))?;
-            self.push(bus, 4, e.addr)?;
-            self.push(bus, 2, u32::from(status))?;
+            // The low halves reach the bus before the high halves. The
+            // interleaved writes are visible if the stack points at I/O.
+            self.push(bus, 2, self.pc)?;
+            self.push(bus, 4, u32::from(old) << 16 | self.pc >> 16)?;
+            self.push(bus, 2, u32::from(ir))?;
+            self.push(bus, 2, e.addr)?;
+            self.push(bus, 4, u32::from(status) << 16 | e.addr >> 16)?;
             let new_pc = self.rd(bus, 12, 4)?;
             self.jump(new_pc)
         })();
@@ -944,16 +1027,69 @@ impl M68000 {
             _ => Self::ea_time(dmode, dreg, false),
         };
         self.cycles += dst_time + if long && dmode >= 2 { 4 } else { 0 };
-        let x = self.sr & X;
-        self.set_nz(v, sz);
-        self.sr |= x;
+        let old = self.sr;
+        self.set_nz_keep_x(v, sz);
+        let dst_pc = self.pc;
         let dst = self.ea(bus, dmode, dreg, sz)?;
+        if !cfg!(feature = "gpgx-parity")
+            && sz > 1
+            && let Op::M(addr) = dst
+            && addr & 1 != 0
+        {
+            self.move_write_fault(dst_pc, old, v);
+        }
         if sz == 4 && dmode == 4 {
             let Op::M(addr) = dst else { unreachable!() };
             self.wr(bus, addr.wrapping_add(2), 2, v & 0xffff)?;
             return self.wr(bus, addr, 2, v >> 16);
         }
         self.write_op(bus, dst, sz, v)
+    }
+
+    /// MOVE can fault on the first destination word after completing the
+    /// source. The bus order, address update and partial flags depend on
+    /// which half of the operand is in the ALU (SingleStepTests MOVE.w/l).
+    #[cold]
+    fn move_write_fault(&mut self, dst_pc: u32, old: u16, value: u32) {
+        let long = self.ir >> 12 == 2;
+        let dmode = self.ir >> 6 & 7;
+        let reg = (self.ir >> 9 & 7) as usize;
+        let source = self.ir & 0x3f;
+        let memory = (0x10..0x3c).contains(&source);
+        let absolute_long = dmode == 7 && reg == 1;
+        self.pc = dst_pc.wrapping_add(2);
+        if absolute_long {
+            if memory {
+                // The second address word overlaps the source prefetch.
+                self.cycles -= 4;
+            } else {
+                self.pc = self.pc.wrapping_add(2);
+            }
+        }
+        if dmode == 3 {
+            // A failed store never commits the postincrement.
+            self.a[reg] = self.a[reg].wrapping_sub(if long { 4 } else { 2 });
+        }
+        if dmode == 4 {
+            // The predecrement form prefetches before writing. On a long
+            // transfer the low word faults before the decrement commits.
+            self.cycles += 4;
+            if long {
+                self.a[reg] = self.a[reg].wrapping_add(4);
+            }
+        }
+        if long {
+            self.cycles -= 4; // No second word.
+            if memory && (matches!(dmode, 2 | 3) || absolute_long) {
+                self.set_nz_keep_x(value & 0xffff, 2);
+            } else if !memory {
+                match dmode {
+                    2 | 3 => self.sr = old,
+                    5 | 6 => self.sr |= old & (V | C),
+                    _ => {}
+                }
+            }
+        }
     }
 
     // ----------------------------------------------------------- group 4
@@ -983,7 +1119,12 @@ impl M68000 {
             }
             0x4e58..=0x4e5f => {
                 let r = reg as usize;
-                let v = self.rd(bus, self.a[r], 4)?;
+                let v = self.rd(bus, self.a[r], 4).inspect_err(|_| {
+                    if !cfg!(feature = "gpgx-parity") {
+                        self.pc = self.pc.wrapping_add(2);
+                        self.cycles += 4;
+                    }
+                })?;
                 self.a[7] = self.a[r].wrapping_add(4);
                 self.a[r] = v;
                 self.cycles += 8;
@@ -1057,6 +1198,15 @@ impl M68000 {
                 unreachable!()
             };
             let jsr = op & 0x40 == 0;
+            // JSR prefetches the target before pushing the return address.
+            // JMP still has the PC immediately after the opcode at this point.
+            if addr & 1 != 0 && !cfg!(feature = "gpgx-parity") {
+                self.cycles += Self::jmp_time(mode, reg);
+                if !jsr {
+                    self.pc = self.inst_pc.wrapping_add(2);
+                }
+                return self.jump(addr);
+            }
             self.cycles += Self::jmp_time(mode, reg) + if jsr { 8 } else { 0 };
             if jsr {
                 self.push(bus, 4, self.pc)?;
@@ -1089,9 +1239,16 @@ impl M68000 {
                 }
                 let long = sz == 4;
                 let dst = self.ea(bus, mode, reg, sz)?;
-                // CLR's dummy read is not modelled (as in GPGX), so it has no
-                // side effects on I/O such as the VDP control port.
+                // CLR checks alignment on its read before changing flags.
+                // Keep the existing suppression of aligned dummy I/O reads.
                 let d = if (op >> 9) & 3 == 1 {
+                    if !cfg!(feature = "gpgx-parity")
+                        && sz > 1
+                        && let Op::M(addr) = dst
+                    {
+                        self.align(addr, false)
+                            .inspect_err(|_| self.read_fault(addr, sz))?;
+                    }
                     0
                 } else {
                     self.read_op(bus, dst, sz)?
@@ -1304,6 +1461,27 @@ impl M68000 {
         reg: u16,
         to_regs: bool,
     ) -> R<()> {
+        self.movem_transfer(bus, op, mode, reg, to_regs)
+            .map_err(|mut e| {
+                if !cfg!(feature = "gpgx-parity") {
+                    e.program = mode == 7 && matches!(reg, 2 | 3);
+                    // MOVEM has fetched its mask and prefetched one further
+                    // word before the first transfer in either direction.
+                    self.pc = self.pc.wrapping_add(2);
+                    self.cycles = 12 + Self::movem_time(mode, reg);
+                }
+                e
+            })
+    }
+
+    fn movem_transfer<B: M68kBus>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+        to_regs: bool,
+    ) -> R<()> {
         let sz = if op & 0x40 != 0 { 4 } else { 2 };
         let list = self.fetch(bus)?;
         let r = reg as usize;
@@ -1401,6 +1579,11 @@ impl M68000 {
                 }
                 let r = reg as usize;
                 let cnt = (self.d[r] as u16).wrapping_sub(1);
+                // DBcc prefetches before committing the decrement.
+                if !cfg!(feature = "gpgx-parity") && disp & 1 != 0 && cnt != 0xffff {
+                    self.cycles += 6;
+                    return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
+                }
                 self.d[r] = (self.d[r] & 0xffff_0000) | u32::from(cnt);
                 if cnt == 0xffff {
                     self.cycles += 10;
@@ -1469,14 +1652,23 @@ impl M68000 {
         if word {
             disp = sext16(self.fetch(bus)?);
         }
+        let target = base.wrapping_add(disp);
         if cc == 1 {
             self.push(bus, 4, self.pc)?;
             self.cycles += 14;
-            return self.jump(base.wrapping_add(disp));
+            // Unlike JSR, BSR has pushed the return address and advanced
+            // the PC to the branch target before the first target fetch.
+            if !cfg!(feature = "gpgx-parity") {
+                self.pc = target;
+            }
+            return self.jump(target);
         }
         if self.cond(cc) {
             self.cycles += 6;
-            return self.jump(base.wrapping_add(disp));
+            if !cfg!(feature = "gpgx-parity") {
+                self.pc = base;
+            }
+            return self.jump(target);
         } else {
             self.cycles += if word { 8 } else { 4 };
         }
@@ -1748,10 +1940,8 @@ impl M68000 {
                 self.d[rx] = (self.d[rx] & !mask(sz)) | r;
                 self.cycles += if long { 4 } else { 0 };
             } else {
-                let s_op = self.ea(bus, 4, reg, sz)?;
-                let s = self.read_op(bus, s_op, sz)?;
-                let d_op = self.ea(bus, 4, rx as u16, sz)?;
-                let d = self.read_op(bus, d_op, sz)?;
+                let (_, s) = self.pair_read(bus, reg, sz, true, false)?;
+                let (d_op, d) = self.pair_read(bus, rx as u16, sz, true, true)?;
                 let r = if is_add {
                     self.add(s, d, sz, x, true)
                 } else {
@@ -1842,10 +2032,8 @@ impl M68000 {
             return Ok(());
         }
         if mode == 1 {
-            let s_op = self.ea(bus, 3, reg, sz)?;
-            let s = self.read_op(bus, s_op, sz)?;
-            let d_op = self.ea(bus, 3, rx as u16, sz)?;
-            let d = self.read_op(bus, d_op, sz)?;
+            let (_, s) = self.pair_read(bus, reg, sz, false, false)?;
+            let (_, d) = self.pair_read(bus, rx as u16, sz, false, true)?;
             self.sub(s, d, sz, false, false, true);
             self.cycles += if long { 16 } else { 8 };
             return Ok(());

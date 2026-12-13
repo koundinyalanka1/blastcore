@@ -1,6 +1,7 @@
 /* C API of the threaded Blastcore player (cargo feature "player").
  * Emulation and presentation run on their own threads; the host's audio
- * callback pulls PCM. All functions are thread-safe and accept a null player.
+ * callback pulls PCM. Calls may run concurrently and accept a null player.
+ * Finish all host calls before smp_close. Never close from either callback.
  * Buttons use the Genesis mask below; SMS-family pads read B as button 1,
  * C as button 2 and START as Pause/Start. */
 #ifndef SEGA_PLAYER_H
@@ -28,7 +29,8 @@ enum { SMP_DEVICE_PAD = 0, SMP_DEVICE_PAD3 = 1, SMP_DEVICE_TEAM_PLAYER = 2,
 /* Called on the emulation thread after every frame (run rc_client_do_frame
  * here). The machine stays locked during the call: smp_read_memory works, but
  * smp_close and the functions that use the machine (states, SRAM, reset, port
- * devices, user count, console ID) would deadlock. */
+ * devices, user count, console ID) would deadlock. A read from another
+ * player returns 0 if that machine is busy. */
 typedef void (*smp_frame_cb)(void* user, uint64_t frame);
 /* Called on the presenter thread when a new frame is ready. */
 typedef void (*smp_present_cb)(void* user, uint32_t width, uint32_t height);
@@ -73,6 +75,8 @@ void smp_set_frame_callback(smp_player* p, smp_frame_cb cb, void* user);
  * keeps running locally when the session ends. A guest saves its battery RAM
  * when it joins, then plays on the host's and does not write that to its own
  * save (smp_save_sram and smp_close skip it) until it loads a local state.
+ * Guest snapshots keep this protection after loading. If the initial local
+ * save fails, smp_net_join returns false and a relay join stays idle.
  * The host rejects a guest of another protocol version or game, compared as
  * loaded: the whole ROM, or a Sega CD's boot ROM and a sample of its disc. */
 enum { SMP_NET_IDLE = 0, SMP_NET_CONNECTING = 1, SMP_NET_SYNCING = 2, SMP_NET_RUNNING = 3,

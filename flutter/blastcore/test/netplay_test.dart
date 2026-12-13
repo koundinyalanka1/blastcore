@@ -19,6 +19,21 @@ void main() {
   setUp(() => dir = Directory.systemTemp.createTempSync('sega_net'));
   tearDown(() => dir.deleteSync(recursive: true));
 
+  test('a guest can retry after a failed battery save', () async {
+    final guest = SegaPlayer.open(rom, systemDir: dir.path, saveDir: dir.path)!;
+    addTearDown(guest.close);
+    final blocker = Directory('${dir.path}/genesis_smoke.srm.tmp')..createSync();
+    expect(guest.joinNetplay('127.0.0.1:7845'), isFalse);
+    expect(() => guest.relayNetplay(host: false, send: (_, _) {}), throwsStateError);
+    expect(guest.netplay.state, SegaNetState.idle);
+
+    blocker.deleteSync();
+    final pump = guest.relayNetplay(host: false, send: (_, _) {});
+    addTearDown(pump.cancel);
+    expect(guest.netplay.state, SegaNetState.connecting);
+    expect(File('${dir.path}/genesis_smoke.srm').existsSync(), isTrue);
+  });
+
   test('two players stay in sync over UDP', () async {
     final host = SegaPlayer.open(rom, systemDir: dir.path)!;
     final guest = SegaPlayer.open(rom, systemDir: dir.path)!;

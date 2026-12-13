@@ -19,7 +19,7 @@ for src in genesis_*.s pico_*.s scd_sub.s scd_boot.s; do
   rm -f "${src%.s}.o"
   echo "built $out ($(wc -c < "$out" | tr -d ' ') bytes)"
 done
-for src in sms_smoke.asm gg_smoke.asm sg_smoke.asm sms_tones.asm; do
+for src in sms_smoke.asm gg_smoke.asm sg_smoke.asm sms_tones.asm sms_fm_tones.asm; do
   out="${src%.asm}.bin"
   z80asm -I. -o "$out" "$src"
   echo "built $out ($(wc -c < "$out" | tr -d ' ') bytes)"
