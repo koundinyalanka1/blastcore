@@ -395,7 +395,8 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
-   - Rebuild RetroPal's Blastcore libraries. RetroPal's `main` pins Blastcore `0198c3c` since `911704f` (2026-12-14), but its committed Android jniLibs are still the `4ca94e6` build. Rebuild release Android jniLibs (`python3 scripts/core_builder.py build --platform android --core blastcore`, which also rewrites RetroPal's notices) and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
+   - Build RetroPal's iOS Blastcore frameworks. RetroPal's `main` pins Blastcore `0198c3c` since `911704f` and ships Android jniLibs of that build since `0f1d397` (2026-12-14). Build the `iphoneos` frameworks on macOS and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
+   - For a later pin, rebuild RetroPal's Android jniLibs with `python3 scripts/core_builder.py build --platform android --core blastcore`, or with `CORE_FILTER=blastcore bash scripts/build_libretro_cores.sh --pinned` where the Obelisk submodule is not initialized. Both rewrite RetroPal's notices; commit the libraries with the pin.
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
@@ -406,6 +407,38 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-14 · RetroPal ships Android libraries of `0198c3c`
+
+RetroPal's `0f1d397` replaces its three Blastcore Android libraries
+(armeabi-v7a, arm64-v8a and x86_64), which were still the `4ca94e6` build after
+the pin moved (next entry), with libraries built from the pinned `0198c3c`. It
+also updates the RetroPal test that reads the shipped library and the Blastcore
+section of RetroPal's `docs/IMPLEMENTATION_PROGRESS.md`. Host: Linux x86-64 with
+4 CPUs, Rust 1.100.1, Android NDK r30 (`30.0.16248370`, from Google's
+repository with its SHA-1 checked) and Flutter 3.50.1.
+
+- **Build:** RetroPal's own script built the libraries. `core_builder.py`, its usual entry point, first checks the Obelisk submodule, which this session leaves uninitialized, so the script ran directly with `--pinned`. It passed the licence audit and verified each library's exports, build ID, 16 KB alignment, stripping and dependencies. Each library embeds `bin|md|gen|smd|sms|gg|sg|sc|cue|iso|m3u` and `0198c3c`, and the arm64-v8a library exports the same 25 symbols as the `4ca94e6` build. The `libc++_shared.so` copies and the notices the script rewrites came out identical to RetroPal's committed files.
+- **Extension test:** RetroPal's `test/core_extensions_against_binaries_test.dart` expects the new string and lists `m3u` among Blastcore's documented gaps, because RetroPal does not import Sega CD.
+- **Through RetroPal's frontend:** a scratch harness, not committed to either repository, compiles RetroPal's `native/` sources the way `native/test` does. It drives a Linux build of `0198c3c` through `yage_core_set_core`, `yage_core_load_rom`, `yage_core_run_frame` and RetroPal's state files. Each ROM runs 900 frames with Start and A presses and must produce sound and, in one of the frames sampled every 30, more than one colour. It then saves a state, runs 120 frames, loads the state and runs them again, and both runs must give the same pictures and audio.
+
+Limitations: RetroPal builds its iOS frameworks from the pin when the app is
+packaged on macOS, which this Linux host cannot do. No device, emulator or
+simulator ran the new libraries. RetroPal's frontend still acknowledges
+environment call 65 without applying it, so it buffers each cartridge as before.
+The Yage loader changes of 2026-12-12 that apply it are not in RetroPal's `main`.
+
+| Check | Observed result |
+| --- | --- |
+| RetroPal: `CORE_FILTER=blastcore ANDROID_NDK_HOME=<NDK r30> bash scripts/build_libretro_cores.sh --pinned` | Built all three ABIs from `0198c3c`; licence audit and verification passed. Build IDs: armeabi-v7a `df0983ea…`, arm64-v8a `02c07c54…`, x86_64 `4a164824…`. Notices: 414 for 21 cores, unchanged. |
+| The three libraries searched for their strings; `llvm-nm -D --defined-only` on arm64-v8a against the `4ca94e6` build | The new extension string and `0198c3c` present and the old string absent in each; the same 25 exports. |
+| RetroPal: `flutter analyze` and `flutter test` on Flutter 3.50.1, analytics suppressed | No issues; 1,229 tests passed, 2 skipped. |
+| RetroPal: `python3 -m unittest discover -s scripts`, with the arm64-v8a libraries fetched from Git LFS | 151 tests passed, 9 skipped. The 8 errors that LFS pointer files cause are gone. |
+| RetroPal: `python3 scripts/native_notices.py android --check`, `dart run tool/check_core_catalog.dart`, `scripts/libretro_manifest.py --validate` and `--check-buildable`, `ctest --test-dir build/native-test` | Notices current, 21 Android cores in the catalog, manifest valid and pinned, 15 of 15 native tests passed. |
+| Scratch frontend harness over the 127 homebrew ROMs (62 Mega Drive, 65 Master System) | All 127 passed, with 127 load and unload cycles in one process. Digger Chan shows one colour at frame 900 and ten in earlier samples, the same with `a824acc`. |
+| The same harness built with `-fsanitize=address` and run with `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1` | All 127 passed with no error or leak reported. The frontend is instrumented; the core's heap goes through the tracked `malloc`. |
+| A fresh clone of RetroPal's `main`, then `git lfs pull` of the three libraries | Each library's SHA-256 matches the build. |
+| RetroPal's iOS build, `core_builder.py validate`, device, emulator or simulator runs | **not run**: no Xcode on Linux, and `core_builder.py` stops at the uninitialized Obelisk submodule. |
 
 ### 2026-12-14 · RetroPal pins `0198c3c`
 
@@ -419,7 +452,8 @@ with 4 CPUs, Rust 1.100.1.
 
 Limitation: RetroPal's committed Android libraries are still the `4ca94e6` build.
 There is no Android NDK, Xcode or Flutter here to rebuild them or the iOS
-frameworks, or to run RetroPal's Dart tests.
+frameworks, or to run RetroPal's Dart tests. (Later the same day, RetroPal's
+`0f1d397` shipped the Android libraries and ran its Dart tests; see the entry above.)
 
 | Check | Observed result |
 | --- | --- |
