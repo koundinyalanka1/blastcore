@@ -272,7 +272,7 @@ References: [Mega Drive oscillators and CPU divider](https://github.com/rhargrea
 | Open | M12 | Named releases, published compatibility matrix, commercial-game and live RA qualification. Do not equate homebrew parity with full GX parity. |
 | In progress | M14 | Ship in RetroPal in place of GPGX. Done: artifacts, core options, frameskip, the LCD filter, the sprite limit option, cheats, I2C 24Cxx serial EEPROM and Codemasters J-Cart (M14h), the SVP for Virtua Racing (M14i), and a halved Mega Drive frame time and the render skip for skipped frames (M14k). The RetroPal integration branch now includes FM, NTSC presets and save isolation. Double field is implemented. M14i/l cartridge and CD work, M14k overclock and M14o release qualification remain open ([M14](#m14-ship-in-retropal-and-close-the-meaningful-gpgx-gaps)). |
 
-**Handoff (updated 2026-12-12):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
+**Handoff (updated 2026-12-14):** start with [docs/HANDOFF.md](docs/HANDOFF.md), which has the user's decisions, the state and the ordered next steps.
 
 
 **Current priority: M14.** Continue
@@ -395,7 +395,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
-   - Rebuild RetroPal's Blastcore libraries. RetroPal's `main` pins Blastcore `a824acc` since `37b7756` (2026-12-11), but its committed Android jniLibs are still the `4ca94e6` build. Rebuild release Android jniLibs (`python3 scripts/core_builder.py build --platform android --core blastcore`, which also rewrites RetroPal's notices) and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
+   - Rebuild RetroPal's Blastcore libraries. RetroPal's `main` pins Blastcore `0198c3c` since `911704f` (2026-12-14), but its committed Android jniLibs are still the `4ca94e6` build. Rebuild release Android jniLibs (`python3 scripts/core_builder.py build --platform android --core blastcore`, which also rewrites RetroPal's notices) and `iphoneos` frameworks, and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
@@ -406,6 +406,28 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-14 · RetroPal pins `0198c3c`
+
+RetroPal's `main` pins Blastcore `0198c3c` since `911704f`, up from `a824acc`,
+moved with RetroPal's own `libretro_manifest.py --update`. Host: Linux x86-64
+with 4 CPUs, Rust 1.100.1.
+
+- **Extensions:** the core now advertises `m3u`, and RetroPal's iOS build (`build_ios_native.py`) requires the manifest's `expected_extensions` string, NUL-terminated, in the framework. A release build of `0198c3c` contains `bin|md|gen|smd|sms|gg|sg|sc|cue|iso|m3u` and no longer the old string, so the manifest entry gained `m3u` with the pin. RetroPal's `test/core_extensions_against_binaries_test.dart` reads the shipped Android library, still the `4ca94e6` build, so it keeps the old string until that library is rebuilt.
+- **RetroPal's frontend:** it answers `GET_INPUT_BITMASKS` and builds each port's joypad mask in libretro bit order (`native/yage_input.c`), and it stores the disk control interface (environment calls 13, 57 and 58). It still acknowledges environment call 65 without applying it and does not answer 66; the core needs neither for cartridges. The Yage loader changes of 2026-12-12 (below) are not in RetroPal's `main`.
+- **Notices and documentation:** the Android notices were regenerated with `native_notices.py`'s functions on a clean `0198c3c` checkout and Rust 1.100.1. Only Blastcore's revision and source link changed; the NDK's libc++ notice was carried over. RetroPal's `docs/IMPLEMENTATION_PROGRESS.md` ("Blastcore pin · 14 December 2026") lists what the pin changes there.
+
+Limitation: RetroPal's committed Android libraries are still the `4ca94e6` build.
+There is no Android NDK, Xcode or Flutter here to rebuild them or the iOS
+frameworks, or to run RetroPal's Dart tests.
+
+| Check | Observed result |
+| --- | --- |
+| `BASE=a824acc bash scripts/check-exact.sh local-media/roms 10000` at `0198c3c` | 125 of 127 identical in video and memory: 16 identical throughout and 109 different only in audio. `pingouinbleu` (`video@1190 memory@1181`) and `returntogenesis` (`video@5424 memory@5415`) differ from their address-error crash. |
+| A release libretro build of `0198c3c` (`cargo +stable build --release --features libretro --lib`), searched for the extension strings | Contains `bin\|md\|gen\|smd\|sms\|gg\|sg\|sc\|cue\|iso\|m3u` followed by NUL; the old string followed by NUL is absent. |
+| RetroPal at `911704f`: `python3 scripts/libretro_manifest.py --validate` and `--check-buildable`, `python3 -m unittest scripts/test_libretro_manifest.py`, `python3 scripts/license_audit.py --core blastcore --tree <0198c3c checkout>`, `python3 -m unittest discover -s scripts` | Manifest valid and pinned, 27 manifest tests passed, licence audit passed. The script suite ran 151 tests with 8 errors, all in tests that read other cores' Android libraries (Git LFS pointers here), the same 8 as before the change. Before the pin was committed, four `test_build_ios_native` tests also failed; they require a pin bump to be committed before packaging. |
+| CI `baseline` workflow on `0198c3c` | Passed: `check`, `flutter` and `mobile` on `ubuntu-latest` and `macos-latest`. |
+| RetroPal's Android and iOS core builds, `native_notices.py android --check`, `core_builder.py validate`, `flutter test`, device runs | **not run**: no Android NDK, Xcode or Flutter here. `core_builder.py validate` stops at the uninitialized Obelisk submodule, which this session leaves uninitialized. |
 
 ### 2026-12-12 · Native Yage integration and core unload (M14k, M14l)
 
