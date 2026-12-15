@@ -1364,14 +1364,21 @@ impl Genesis {
         // Only `run_frame` moves to another line.
         let line_mclk = self.frame_line as i64 * LINE_MCLK as i64;
         while self.cpu_mclk < target || std::mem::take(&mut sr_irq) {
-            let held = self.hw.irq_hold.take();
+            // These are rarely set: cleared only when set, they cost no store
+            // on the usual path.
+            let held = self.hw.irq_hold;
+            if held.is_some() {
+                self.hw.irq_hold = None;
+            }
             self.hw.irq_delaying = held.is_some();
             let vdp = self.hw.vdp.ipl();
             self.cpu.ipl = match (held, self.hw.irq_stale) {
                 (Some((before, _)), _) => before,
                 (None, Some((level, at))) if at == vdp => level,
-                _ => {
-                    self.hw.irq_stale = None;
+                (_, stale) => {
+                    if stale.is_some() {
+                        self.hw.irq_stale = None;
+                    }
                     vdp
                 }
             };
@@ -1442,8 +1449,9 @@ impl Genesis {
             if let Some((reset, on)) = bus.z80_ctl {
                 self.z80_control(reset, on, start);
             }
-            let mid = std::mem::take(&mut self.hw.irq_mid);
+            let mid = self.hw.irq_mid;
             if mid {
+                self.hw.irq_mid = false;
                 // The E-clock phase is this instruction's start.
                 self.prev_ipl = self.hw.vdp.ipl();
             }
