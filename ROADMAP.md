@@ -468,16 +468,26 @@ Changes, each its own commit:
   inlined into the scheduler's instruction step, with an out-of-line copy for
   `step`, and the Z80's `exec` and `exec_main` into its `step`; called once per
   instruction, they saved and restored most registers each time.
+- `5ab034c` PSG band-limited steps (`src/chips/blip.rs`): `Blip::set` adds
+  its 32 taps in two contiguous runs instead of through a wrapped index, which
+  the compiler vectorizes (NEON on ARM), and works out one tap for both sides
+  when the left and right deltas are equal (every mono PSG step, and a Game
+  Gear step heard on both sides).
+- `a681b84` tooling: `scripts/arm-count.sh` counts the ARM instructions of a
+  window of frames under qemu-user, for the Android ABIs as RetroPal builds
+  them (DIAGNOSTICS.md, "Counting ARM instructions").
 
 | Check | Observed result and remaining limitation |
 | --- | --- |
-| `BASE=d18e8a6 bash scripts/check-exact.sh <folder> 3000` after each commit, on the 50 commercial and 62 homebrew Mega Drive ROMs; after `8fae1ed` also on the commercial Master System, Game Gear and SG-1000 sets and the 65 homebrew Master System ROMs | Identical on every frame (picture, audio, `SAVE_RAM`, `SYSTEM_RAM`, `VIDEO_RAM`) each time: 112 of 112, and 377 of 377 after `8fae1ed`. |
-| `STATE_EVERY=7 BASE=d18e8a6 bash scripts/check-exact.sh <commercial Mega Drive> 2000` after `3e5a599`, `53ae4c7`, `d8cb8b8` and `8fae1ed` | 50 of 50 identical with a state saved and loaded every 7 frames. |
+| `BASE=d18e8a6 bash scripts/check-exact.sh <folder> 3000` after each commit, on the 50 commercial and 62 homebrew Mega Drive ROMs; after `8fae1ed` and `5ab034c` also on the commercial Master System, Game Gear and SG-1000 sets and the 65 homebrew Master System ROMs | Identical on every frame (picture, audio, `SAVE_RAM`, `SYSTEM_RAM`, `VIDEO_RAM`) each time: 112 of 112, and 327 of 327 after `8fae1ed` and after `5ab034c`. |
+| `STATE_EVERY=7 BASE=d18e8a6 bash scripts/check-exact.sh <folder> 2000` on the commercial Mega Drive set after `3e5a599`, `53ae4c7`, `d8cb8b8` and `8fae1ed`, and on the Game Gear set after `5ab034c` | 50 of 50 identical each time, with a state saved and loaded every 7 frames. |
 | RetroPal's 600-frame trace probe (`scripts/probe_blastcore.py`'s method: `core_hash`, `CONTROLS=auto SEED=1 STATE_EVERY=300`, the 200 ROMs) against `docs/measurements/blastcore-600-frame-traces.txt` | 200 of 200 hashes match after each commit. |
-| Host instructions per frame (`valgrind --tool=callgrind --toggle-collect=retro_run tests/core_bench`, 200 frames, RGB565 output, which costs about 3.6% of a frame that RetroPal does not pay because it takes XRGB8888) | Sonic 2: `d18e8a6` 11.45 M → `3e5a599` 10.11 M → `4ba7ac0` 9.50 M → `53ae4c7` 9.09 M → `d8cb8b8` 8.44 M → `8fae1ed` **8.01 M** (−30%). `8fae1ed` alone: Master System Sonic −1.2%, Game Gear Sonic Chaos −1.9%, SG-1000 Bomb Jack −3.6%. The library grew 17 KB. |
+| Host instructions per frame (`valgrind --tool=callgrind --toggle-collect=retro_run tests/core_bench`, 200 frames, RGB565 output, which costs about 3.6% of a frame that RetroPal does not pay because it takes XRGB8888) | Sonic 2: `d18e8a6` 11.45 M → `3e5a599` 10.11 M → `4ba7ac0` 9.50 M → `53ae4c7` 9.09 M → `d8cb8b8` 8.44 M → `8fae1ed` **8.01 M** (−30%). `8fae1ed` alone: Master System Sonic −1.2%, Game Gear Sonic Chaos −1.9%, SG-1000 Bomb Jack −3.6%. The library grew 17 KB. `5ab034c` alone: Sonic Chaos −6.0%, Master System Sonic +0.2%, Bomb Jack +0.35% (x86 runs the scalar loop well; the change is for ARM, next row). |
+| ARM instructions per frame of `5ab034c` against `8fae1ed` (`NDK=<r30> BASE=8fae1ed bash scripts/arm-count.sh <rom> <warm> <frames>`, and `ARCH=a32`) | ARM64, frames 3000 to 3029 in play: Sonic 2 9.45 M → **9.35 M** (−1.1%), Master System Sonic 2.59 M → **2.55 M** (−1.3%), Sonic Chaos 2.72 M → **2.68 M** (−1.6%), Bomb Jack 2.40 M → **2.37 M** (−1.0%). Sonic Chaos's title music (frames 300 to 359): 5.35 M → **3.88 M** (−27%); 32-bit ARM, frames 300 to 319: 6.70 M → **6.05 M** (−9.8%, without NEON, see below). On x86, CPU time over 3000 frames did not move beyond noise (0.245 to 0.262 ms per frame for either build). Instruction counts, not device timings. |
 | `CPU_TIME=1 tests/core_bench <core> <rom> 3000` (Blastcore with XRGB8888 as in RetroPal, GPGX with `FMT=rgb565`, its own format), one run each on an idle host | CPU milliseconds per frame with video, `d18e8a6` → `8fae1ed` (GPGX): Sonic 2 1.077 → **0.842** (0.398); Gunstar Heroes 1.045 → **0.790** (0.393); Streets of Rage 2 1.234 → **0.937** (0.477); Comix Zone 1.198 → **0.966** (0.442); Contra: Hard Corps 0.907 → **0.734** (0.327); Phantasy Star IV 0.907 → **0.772** (0.322); Master System Sonic 0.216 → **0.203** (0.112); Game Gear Sonic Chaos 0.256 → **0.251** (0.127); SG-1000 Bomb Jack 0.210 → **0.195** (0.129). A Mega Drive frame now costs 2.0 to 2.4 times GPGX's on this host (2.3 to 2.8 before) and an 8-bit frame 1.5 to 2.0 times. Timings from one x86-64 host; ARM devices are measured in T6. |
 | `cargo +stable test --locked --offline --all-features --lib` and Clippy with all features and with none after each commit; the Slice A commit also on its own | 315 passed (314 before the new mapper test); Clippy clean. |
-| `bash scripts/check.sh` at `8fae1ed` | Baseline passed: formatting, Clippy (all targets and features), 247 default and 315 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| RetroPal's 600-frame probe at `5ab034c` | 200 of 200 hashes match. |
+| `bash scripts/check.sh` at `8fae1ed`, and again at `a681b84` | Baseline passed both times: formatting, Clippy (all targets and features), 247 default and 315 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
 | `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: no build, export or option change; RetroPal's libraries are rebuilt when it moves its pin. |
 
 Findings for later slices:
@@ -493,9 +503,10 @@ Findings for later slices:
   build environment, RetroPal's included, would need it installed. RetroPal's
   minimum is Android 7.0 (API 24), and the NDK documents NEON on every device
   that shipped with API 21 or later.
-- In Sonic Chaos (Game Gear) 30% of a frame is the PSG's band-limited steps
+- In Sonic Chaos (Game Gear) 30% of a frame was the PSG's band-limited steps
   (`Blip::set`): with a tone near the top of its range, the output changes
-  several times per sample.
+  several times per sample. `5ab034c` vectorizes them; on ARM64 that title
+  music now costs 27% fewer instructions.
 
 ### 2026-12-14 · RetroPal ships Android libraries of `0198c3c`
 
