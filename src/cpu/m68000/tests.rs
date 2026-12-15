@@ -32,6 +32,9 @@ fn cached_base_cycles_match_all_zero_bus_trials() {
 struct TestBus {
     mem: Vec<u8>,
     touched: Vec<u32>,
+    /// Whether `read16_fast` answers: alternate cases take both paths of
+    /// the instructions that use it.
+    fast: bool,
 }
 
 impl M68kBus for TestBus {
@@ -51,6 +54,9 @@ impl M68kBus for TestBus {
         let a = addr & 0xff_fffe;
         self.write8(a, (v >> 8) as u8);
         self.write8(a + 1, v as u8);
+    }
+    fn read16_fast(&mut self, addr: u32) -> Option<u16> {
+        self.fast.then(|| self.read16(addr))
     }
 }
 
@@ -134,6 +140,7 @@ fn run_file(path: &PathBuf, bus: &mut TestBus) -> (usize, usize, usize, usize, u
         cpu.a[..7].copy_from_slice(&init.regs[8..15]);
         cpu.set_state(init.regs[17] as u16, init.regs[15], init.regs[16]);
         cpu.pc = pc;
+        bus.fast = !bus.fast;
         let used = cpu.step(bus);
         let f = &fin.regs;
         let mut errs = Vec::new();
@@ -215,6 +222,7 @@ fn m68000_vectors() {
     let mut bus = TestBus {
         mem: vec![0; 1 << 24],
         touched: Vec::new(),
+        fast: false,
     };
     let (mut total, mut passed, mut timed, mut aerrs, mut apassed) = (0, 0, 0, 0, 0);
     for f in &files {

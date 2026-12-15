@@ -641,7 +641,7 @@ fn main_bus_16bit_io_does_not_double_read_and_z80_bus_requires_not_reset() {
     g.hw.io.write(1, 0x20); // TH low -> wait=2
     let mut bus = MainBus {
         hw: &mut g.hw,
-        z80_ctl: None,
+        z80_ctl: 0,
         z80: false,
     };
     let w = bus.read16(0xa1_0002);
@@ -671,7 +671,7 @@ fn unused_addresses_read_the_prefetch_but_the_z80_reads_ff() {
     let mut g = Genesis::new(SMOKE, None).unwrap();
     let mut bus = MainBus {
         hw: &mut g.hw,
-        z80_ctl: None,
+        z80_ctl: 0,
         z80: false,
     };
     bus.hw.pc = 0x100; // "SEGA"
@@ -697,7 +697,7 @@ fn the_multi_game_mapper_switches_only_to_a_page_with_a_reset_vector() {
     let mut g = Genesis::new(&rom, None).unwrap();
     let mut bus = MainBus {
         hw: &mut g.hw,
-        z80_ctl: None,
+        z80_ctl: 0,
         z80: false,
     };
     bus.write8(0xa1_3002, 0);
@@ -708,7 +708,7 @@ fn the_multi_game_mapper_switches_only_to_a_page_with_a_reset_vector() {
     let state = g.save_state();
     let mut bus = MainBus {
         hw: &mut g.hw,
-        z80_ctl: None,
+        z80_ctl: 0,
         z80: false,
     };
     bus.write8(0xa1_3000, 0);
@@ -796,7 +796,7 @@ fn with_checksums(mut rom: Vec<u8>, chk: u16, real: u16, fix: usize) -> Vec<u8> 
 fn main_bus(g: &mut Genesis) -> MainBus<'_> {
     MainBus {
         hw: &mut g.hw,
-        z80_ctl: None,
+        z80_ctl: 0,
         z80: false,
     }
 }
@@ -1620,6 +1620,200 @@ fn cram_dma_ending_past_hblank_does_not_remap_current_line() {
     );
 }
 
+/// A ROM whose program at $200 points A0 at the VDP's control port and A4
+/// at its data port, sets D1 to `d1` and runs `code`. It fills a 64 KiB
+/// page, which the wait-loop check reads code from.
+fn wait_rom(code: &[u16], d1: u8) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1_0000];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    // LEA ($C00004).l,A0; LEA ($C00000).l,A4; MOVEQ #d1,D1
+    let start = [
+        0x41f9,
+        0x00c0,
+        0x0004,
+        0x49f9,
+        0x00c0,
+        0x0000,
+        0x7200 | u16::from(d1),
+    ];
+    for (i, w) in start.iter().chain(code).enumerate() {
+        rom[0x200 + 2 * i..0x202 + 2 * i].copy_from_slice(&w.to_be_bytes());
+    }
+    rom
+}
+
+#[test]
+fn wait_loops_fast_forward_exactly_within_a_call() {
+    // Each loop runs on line 0 with the display on, outside VBlank, and
+    // ends in STOP #$2700 if it exits. Whether some pass must be skipped:
+    let forms: [(&[u16], bool); 10] = [
+        // TST.W ($FF0000).l; BEQ.S
+        (&[0x4a79, 0x00ff, 0x0000, 0x67f8], true),
+        // MOVE.W ($C00004).l,D1; BTST #3,D1; BEQ.S (Soleil)
+        (&[0x3239, 0x00c0, 0x0004, 0x0801, 0x0003, 0x67f4], true),
+        // MOVE.W (A0),D0; MOVE.W D0,D1; BTST #3,D1; BEQ.S (SGDK). The
+        // varying status bits reach D1 after the loop's first instruction,
+        // so the last whole pass before the target runs as usual.
+        (&[0x3010, 0x3200, 0x0801, 0x0003, 0x67f6], true),
+        // BTST #3,($C00005).l; BEQ.S
+        (&[0x0839, 0x0003, 0x00c0, 0x0005, 0x67f6], true),
+        // CMP.B 8(A4),D1; BNE.S: the V counter against line $70.
+        (&[0xb22c, 0x0008, 0x66fa], true),
+        // MOVE.W (A0),D0; ANDI.W #4,D0; BNE.S: HBlank ends within a call.
+        (&[0x3010, 0x0240, 0x0004, 0x66f8], false),
+        // BTST #7,($C00005).l; BEQ.S: the VINT flag may rise within one.
+        (&[0x0839, 0x0007, 0x00c0, 0x0005, 0x67f6], false),
+        // CMP.B 9(A4),D1; BNE.S: the H counter.
+        (&[0xb22c, 0x0009, 0x66fa], false),
+        // MOVE.W D1,D2; MOVE.W (A0),D1; BTST #3,D1; BEQ.S and ANDI.W
+        // #$FFFF,D1; MOVE.W (A0),D1; ...: the first instruction reads D1's
+        // varying bits.
+        (&[0x3401, 0x3210, 0x0801, 0x0003, 0x67f6], false),
+        (&[0x0241, 0xffff, 0x3210, 0x0801, 0x0003, 0x67f4], false),
+    ];
+    for (code, skips) in forms {
+        let mut prog = code.to_vec();
+        prog.extend_from_slice(&[0x4e72, 0x2700]);
+        let rom = wait_rom(&prog, 0x70);
+        let run = |skip: bool, start: u32, target: u32| {
+            let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+            g.hw.vdp.regs[1] = 0x44;
+            g.hw.idle.off = !skip;
+            g.cpu_mclk = start;
+            g.hw.refresh = start + 300;
+            g.run_until(target);
+            let c = &g.cpu;
+            let cpu = (
+                c.d,
+                c.a,
+                c.sr(),
+                c.pc,
+                c.total_cycles,
+                g.cpu_mclk,
+                g.hw.refresh,
+            );
+            (cpu, g.save_state(), g.hw.idle.skipped)
+        };
+        let mut skipped = 0;
+        for start in (0..700).step_by(53) {
+            for target in (start + 1300..start + 2000).step_by(31) {
+                let (fast, slow) = (run(true, start, target), run(false, start, target));
+                assert_eq!(fast.0, slow.0, "{code:04x?} from {start} to {target}");
+                assert!(fast.1 == slow.1, "{code:04x?} from {start} to {target}");
+                skipped += fast.2;
+            }
+        }
+        // Trace builds log every instruction instead.
+        let skips = skips && !cfg!(feature = "trace");
+        assert_eq!(skipped > 0, skips, "{code:04x?}");
+    }
+}
+
+#[test]
+fn wait_loops_leave_the_last_status_read_to_run() {
+    // A VRAM fill ends within the call while NOP; BTST #3,($C00005).l;
+    // BEQ.S waits for VBlank. Once the fill has ended, a status read clears
+    // the DMA busy flag, so the last read before the target must run, also
+    // when it falls in the last whole pass.
+    for len in [1u16, 2, 3] {
+        let prog = [
+            // MOVE.W #$8154,(A0): display, DMA and mode 5 on. Then
+            // increment 2, length `len` and a fill.
+            0x30bc,
+            0x8154,
+            0x30bc,
+            0x8f02,
+            0x30bc,
+            0x9300 | len,
+            0x30bc,
+            0x9400,
+            0x30bc,
+            0x9780,
+            // MOVE.L #$40000080,(A0): VRAM write at 0 with DMA.
+            0x20bc,
+            0x4000,
+            0x0080,
+            // MOVE.W #$1234,(A4): the fill starts.
+            0x38bc,
+            0x1234,
+            // NOP; BTST #3,($C00005).l; BEQ.S; STOP #$2700
+            0x4e71,
+            0x0839,
+            0x0003,
+            0x00c0,
+            0x0005,
+            0x67f4,
+            0x4e72,
+            0x2700,
+        ];
+        let rom = wait_rom(&prog, 0);
+        let run = |skip: bool, start: u32, target: u32| {
+            let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+            g.hw.idle.off = !skip;
+            g.cpu_mclk = start;
+            g.hw.refresh = start + 300;
+            g.run_until(target);
+            (g.save_state(), g.hw.idle.skipped)
+        };
+        let mut skipped = 0;
+        for start in (0..200).step_by(67) {
+            for target in (start + 1100..3400).step_by(7) {
+                let (fast, slow) = (run(true, start, target), run(false, start, target));
+                assert!(fast.0 == slow.0, "fill of {len} from {start} to {target}");
+                skipped += fast.1;
+            }
+        }
+        assert!(skipped > 0 || cfg!(feature = "trace"), "fill of {len}");
+    }
+}
+
+#[test]
+fn wait_loops_fast_forward_whole_frames_exactly() {
+    // Each waits for VBlank to end, then for it to start (the V counter
+    // forms: for line $E0, then line 0), counts the frame at $FF0010 and
+    // waits again.
+    let waits: [&[u16]; 3] = [
+        // SGDK: MOVE.W (A0),D0; MOVE.W D0,D1; BTST #3,D1; BNE.S/BEQ.S
+        &[
+            0x3010, 0x3200, 0x0801, 0x0003, 0x66f6, 0x3010, 0x3200, 0x0801, 0x0003, 0x67f6,
+        ],
+        // MOVE.W ($C00004).l,D1; BTST #3,D1; BNE.S/BEQ.S
+        &[
+            0x3239, 0x00c0, 0x0004, 0x0801, 0x0003, 0x66f4, 0x3239, 0x00c0, 0x0004, 0x0801, 0x0003,
+            0x67f4,
+        ],
+        // CMP.B 8(A4),D1; BNE.S; CMPI.B #0,8(A4); BNE.S
+        &[0xb22c, 0x0008, 0x66fa, 0x0c2c, 0x0000, 0x0008, 0x66f8],
+    ];
+    for wait in waits {
+        // MOVE.W #$8144,($C00004).l: display on.
+        let mut prog = vec![0x33fc, 0x8144, 0x00c0, 0x0004];
+        prog.extend_from_slice(wait);
+        // ADDQ.W #1,($FF0010).l; BRA.W back to the waits.
+        let back = -(2 * wait.len() as i16 + 8);
+        prog.extend_from_slice(&[0x5279, 0x00ff, 0x0010, 0x6000, back as u16]);
+        let rom = wait_rom(&prog, 0xe0);
+        let mut fast = Genesis::new(&rom, None).unwrap();
+        let mut slow = Genesis::new(&rom, None).unwrap();
+        slow.hw.idle.off = true;
+        for frame in 0..6 {
+            fast.run_frame();
+            slow.run_frame();
+            assert!(
+                fast.save_state() == slow.save_state(),
+                "{wait:04x?} frame {frame}"
+            );
+        }
+        let skipped = fast.hw.idle.skipped;
+        assert!(
+            skipped > 1000 || cfg!(feature = "trace"),
+            "{wait:04x?}: {skipped}"
+        );
+        assert!(ram_word(&fast, 0x10) >= 4, "{wait:04x?}: frames counted");
+    }
+}
+
 #[test]
 fn stop_wakeup_advances_to_exact_target_mclk() {
     // Program that enters STOP #$2000 right away and lets VINT wake it at target = 788.
@@ -1633,7 +1827,7 @@ fn stop_wakeup_advances_to_exact_target_mclk() {
     rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
     let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
     g.cpu_mclk = 100;
-    g.refresh = 10_000;
+    g.hw.refresh = 10_000;
     // Step STOP #$2000, then idle to non-28-aligned target 788.
     g.run_until(788);
     assert_eq!(
@@ -1657,7 +1851,7 @@ fn delayed_irq_across_movem_advances_prev_start_by_variable_cycles() {
     rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
     let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
     g.cpu_mclk = 100;
-    g.refresh = 10_000;
+    g.hw.refresh = 10_000;
     // Execute MOVE #$2000, SR first (16 cycles = 112 MCLK -> cpu_mclk = 212).
     g.run_until(101);
     let movem_start = g.cpu_mclk;
@@ -1687,7 +1881,7 @@ fn delayed_irq_through_a_looping_dbf_takes_the_phase_two_cycles_early() {
     rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
     let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
     g.cpu_mclk = 100;
-    g.refresh = 10_000;
+    g.hw.refresh = 10_000;
     g.run_until(101);
     g.cpu.d[0] = 5;
     let dbf_start = g.cpu_mclk;
@@ -1717,7 +1911,7 @@ fn an_interrupt_an_sr_write_unmasks_is_taken_before_the_run_ends() {
     rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
     let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
     g.cpu_mclk = 100;
-    g.refresh = 10_000;
+    g.hw.refresh = 10_000;
     g.hw.vdp.regs[1] = 0x20;
     g.hw.vdp.raise_vint();
     // The MOVE to SR starts one cycle before the end of the run.
@@ -1746,7 +1940,7 @@ fn a_move_l_enabling_a_pending_vblank_takes_it_with_its_own_start_phase() {
     rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
     let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
     g.cpu_mclk = 100;
-    g.refresh = 10_000;
+    g.hw.refresh = 10_000;
     g.cpu.a[0] = 0xc0_0000;
     g.hw.vdp.regs[1] = 0x54;
     g.hw.vdp.raise_vint();
@@ -1775,7 +1969,7 @@ fn an_sr_write_let_through_ahead_of_a_delayed_vblank() {
     rom[0x240..0x242].copy_from_slice(&[0x4e, 0x73]);
     let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
     g.cpu_mclk = 100;
-    g.refresh = 10_000;
+    g.hw.refresh = 10_000;
     g.cpu.a[5] = 0xc0_0004;
     g.hw.vdp.regs[0] = 0x14;
     g.hw.vdp.regs[1] = 0x54;
@@ -2169,7 +2363,7 @@ fn svp_dram_dma_reaches_vram_one_word_late() {
     }
     let mut bus = MainBus {
         hw: &mut g.hw,
-        z80_ctl: None,
+        z80_ctl: 0,
         z80: false,
     };
     // DMA on, increment 2, 4 words from $300000 to VRAM $0000.

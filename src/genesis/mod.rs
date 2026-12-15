@@ -1,6 +1,7 @@
 //! Sega Genesis / Mega Drive system: 68000 + Z80 buses, scheduler and audio mix.
 
 pub mod cart;
+mod idle;
 pub mod io;
 pub mod svp;
 pub mod vdp;
@@ -176,6 +177,16 @@ pub struct Hw {
     z80_irq: bool,
     line_cycle: u32,
     stall: u32,
+    /// Master clock (within the current line) of the next 68000 bus refresh.
+    refresh: u32,
+    /// A wait loop of the 68000's being checked for a fast-forward (boxed:
+    /// its size must not move the fields the scheduler uses on every
+    /// instruction).
+    idle: Box<idle::IdleLoop>,
+    /// The master clock the last `run_until` ran the 68000 to: only it runs
+    /// 68000 instructions. With `frame_mclk`, it names the call for the
+    /// wait-loop skip.
+    idle_target: u32,
     /// 68000 PC at the current data read.
     pc: u32,
     /// Frame-relative master clock of the line start and the Z80's position.
@@ -244,6 +255,46 @@ impl Hw {
 }
 
 impl Hw {
+    /// After a short branch back: fast-forwards the wait loop it closes over
+    /// the passes that end before `idle_target`, as further time of the
+    /// branch (`stall`), once the loop qualifies and a full pass has left the
+    /// CPU as it was (see [`idle`]). A branch that waited on the bus, a
+    /// delayed or pending interrupt and the end of the call stop it.
+    #[inline(never)]
+    fn idle_loop(&mut self, cpu: &mut M68000) {
+        let cycles = cpu.inst_cycles();
+        // `line_cycle` is the branch's start.
+        let t = self.line_cycle + cycles * 7;
+        if t >= self.idle_target
+            || self.stall != 0
+            || self.irq_delaying
+            || self.irq_mid
+            || !cpu.next_is_instruction()
+        {
+            return;
+        }
+        let mem = idle::Mem {
+            ram: &self.ram,
+            cart: &self.cart,
+        };
+        // The call's target and line name it: `run_frame` runs a line to at
+        // most two different targets, and the loop is disarmed between
+        // frames.
+        let call = self.frame_mclk + self.idle_target;
+        let Some(pass) = self.idle.arrive(cpu, mem, cycles, call) else {
+            return;
+        };
+        let each = &pass.cycles[..pass.len];
+        let (end, refresh, n) = idle::passes(each, t, self.refresh, self.idle_target, pass.spare);
+        self.stall = end - t;
+        self.refresh = refresh;
+        cpu.total_cycles += u64::from(n) * each.iter().map(|&c| u64::from(c)).sum::<u64>();
+        #[cfg(test)]
+        {
+            self.idle.skipped += u64::from(n);
+        }
+    }
+
     /// Run the YM2612 to frame master clock `t`: every sample that starts
     /// before it (GPGX `fm_update`).
     fn ym_to(&mut self, t: u32) {
@@ -661,7 +712,11 @@ impl Hw {
 /// Defers Z80 BUSREQ/RESET writes from the 68000 bus to the scheduler.
 struct MainBus<'a> {
     hw: &'a mut Hw,
-    z80_ctl: Option<(bool, bool)>,
+    /// The step's last BUSREQ or RESET write ([`Hw::sys_write8`]'s pair):
+    /// bit 0 set for one, bit 1 its `reset` and bit 2 its `on`; 0 for none.
+    /// A byte that starts at 0 like `z80`, so the scheduler builds the bus
+    /// with one store and tests the write with one load.
+    z80_ctl: u8,
     /// The Z80 through its bank window: unused addresses read $FF (GPGX
     /// `zbank_unused_r`), not the 68000's prefetch.
     z80: bool,
@@ -690,18 +745,25 @@ impl M68kBus for MainBus<'_> {
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
         let a = addr & 0xff_fffe;
+        if let Some(w) = self.read16_fast(a) {
+            return w;
+        }
+        self.read16_full(a)
+    }
+
+    #[inline]
+    fn read16_fast(&mut self, a: u32) -> Option<u16> {
         let hw = &*self.hw;
-        let fast = if a >= 0xe0_0000 {
+        let w = if a >= 0xe0_0000 {
             let i = (a & 0xffff) as usize;
             Some((hw.ram[i + 1] as u16) << 8 | hw.ram[i] as u16)
         } else {
             hw.cart.fast_read16(a)
         };
-        if let Some(w) = fast {
+        if let Some(w) = w {
             debug_assert_eq!(w, self.read16_full(a), "fast read16 at {a:06X}");
-            return w;
         }
-        self.read16_full(a)
+        w
     }
 
     #[inline]
@@ -741,6 +803,14 @@ impl M68kBus for MainBus<'_> {
 
     fn data_pc(&mut self, pc: u32) {
         self.hw.pc = pc;
+    }
+
+    #[inline]
+    fn loop_branch(&mut self, cpu: &mut M68000) {
+        // Trace builds log every instruction instead.
+        if !cfg!(feature = "trace") && self.hw.idle.candidate(cpu.pc) {
+            self.hw.idle_loop(cpu);
+        }
     }
 
     fn irq_ack(&mut self, level: u8) -> Option<u8> {
@@ -938,8 +1008,8 @@ impl MainBus<'_> {
                 hw.io.write((a >> 1) & 0xf, v)
             }
             0xa1_1100..=0xa1_12ff => {
-                if let Some(ctl) = Hw::sys_write8(a, v) {
-                    self.z80_ctl = Some(ctl);
+                if let Some((reset, on)) = Hw::sys_write8(a, v) {
+                    self.z80_ctl = 1 | u8::from(reset) << 1 | u8::from(on) << 2;
                 }
             }
             0xa1_30f0..=0xa1_30ff if a & 1 != 0 => hw.cart.write_reg(a, v),
@@ -1000,8 +1070,8 @@ impl MainBus<'_> {
                 hw.io.write((a >> 1) & 0xf, v as u8)
             }
             0xa1_1100..=0xa1_12ff => {
-                if let Some(ctl) = Hw::sys_write8(a, (v >> 8) as u8) {
-                    self.z80_ctl = Some(ctl);
+                if let Some((reset, on)) = Hw::sys_write8(a, (v >> 8) as u8) {
+                    self.z80_ctl = 1 | u8::from(reset) << 1 | u8::from(on) << 2;
                 }
             }
             0xa1_30f0..=0xa1_30ff => hw.cart.write_reg(a | 1, v as u8),
@@ -1084,7 +1154,7 @@ impl ZBus<'_> {
                 }
                 MainBus {
                     hw,
-                    z80_ctl: None,
+                    z80_ctl: 0,
                     z80: true,
                 }
                 .read8(addr)
@@ -1113,7 +1183,7 @@ impl ZBus<'_> {
             }
             MainBus {
                 hw,
-                z80_ctl: None,
+                z80_ctl: 0,
                 z80: true,
             }
             .write8(addr, v);
@@ -1145,8 +1215,6 @@ pub struct Genesis {
     /// An interrupt it unmasked is taken at its start, as in GPGX.
     prev_start: u32,
     prev_ipl: u8,
-    /// Master clock (within the current line) of the next 68000 bus refresh.
-    refresh: u32,
 }
 
 impl Genesis {
@@ -1192,6 +1260,9 @@ impl Genesis {
             z80_irq: false,
             line_cycle: 0,
             stall: 0,
+            refresh: 0,
+            idle: Box::new(idle::IdleLoop::new()),
+            idle_target: 0,
             pc: 0,
             frame_mclk: 0,
             z80_cycle: 0,
@@ -1231,7 +1302,6 @@ impl Genesis {
             frame_line: 0,
             prev_start: 0,
             prev_ipl: 0xff,
-            refresh: 0,
         };
         g.reset();
         Ok(g)
@@ -1343,14 +1413,14 @@ impl Genesis {
         self.z80.reset();
         let mut bus = MainBus {
             hw: &mut self.hw,
-            z80_ctl: None,
+            z80_ctl: 0,
             z80: false,
         };
         self.cpu.reset(&mut bus);
         // The reset exception itself takes 40 CPU cycles.
         self.cpu_mclk = crate::sms::power_on_mclk(self.hw.vdp.total_lines(), pal) + 40 * 7;
         self.z80_mclk = self.cpu_mclk / 15 * 15;
-        self.refresh = (self.cpu_mclk / REFRESH_MCLK + 1) * REFRESH_MCLK;
+        self.hw.refresh = (self.cpu_mclk / REFRESH_MCLK + 1) * REFRESH_MCLK;
         self.prev_start = 0;
         self.prev_ipl = 0xff;
         self.fresh = true;
@@ -1363,6 +1433,8 @@ impl Genesis {
         let mut sr_irq = false;
         // Only `run_frame` moves to another line.
         let line_mclk = self.frame_line as i64 * LINE_MCLK as i64;
+        // Wait loops fast-forward within this call only (`idle`).
+        self.hw.idle_target = target;
         while self.cpu_mclk < target || std::mem::take(&mut sr_irq) {
             // These are rarely set: cleared only when set, they cost no store
             // on the usual path.
@@ -1390,8 +1462,8 @@ impl Genesis {
                 let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, self.cpu_mclk);
                 crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
             }
-            if fetch && held.is_none() && self.cpu_mclk >= self.refresh {
-                self.refresh = self.cpu_mclk + REFRESH_MCLK;
+            if fetch && held.is_none() && self.cpu_mclk >= self.hw.refresh {
+                self.hw.refresh = self.cpu_mclk + REFRESH_MCLK;
                 self.cpu_mclk += 2 * 7;
             }
             let start = self.cpu_mclk;
@@ -1423,7 +1495,7 @@ impl Genesis {
             self.hw.line_cycle = self.cpu_mclk;
             let mut bus = MainBus {
                 hw: &mut self.hw,
-                z80_ctl: None,
+                z80_ctl: 0,
                 z80: false,
             };
             // Nothing since `fetch` was computed changes the CPU's state.
@@ -1432,22 +1504,24 @@ impl Genesis {
             } else {
                 self.cpu.step(&mut bus)
             };
+            let z80_ctl = bus.z80_ctl;
             let c = c.max(4);
             // Only an instruction spanning the next refresh can defer it.
             // The variable part never exceeds the instruction's own cycles.
             let elapsed = c * 7;
             if fetch
-                && start + elapsed >= self.refresh
-                && refresh_skip(self.cpu.opcode(), c).is_some_and(|v| start + v * 7 >= self.refresh)
+                && start + elapsed >= self.hw.refresh
+                && refresh_skip(self.cpu.opcode(), c)
+                    .is_some_and(|v| start + v * 7 >= self.hw.refresh)
             {
-                self.refresh += REFRESH_MCLK;
+                self.hw.refresh += REFRESH_MCLK;
             }
             if held.is_some() && fetch {
                 let at = handler_cycles(self.cpu.opcode(), c) * 7;
                 self.prev_start = start.wrapping_add_signed(at);
             }
-            if let Some((reset, on)) = bus.z80_ctl {
-                self.z80_control(reset, on, start);
+            if z80_ctl != 0 {
+                self.z80_control(z80_ctl & 2 != 0, z80_ctl & 4 != 0, start);
             }
             let mid = self.hw.irq_mid;
             if mid {
@@ -1472,7 +1546,7 @@ impl Genesis {
                 self.hw.line_cycle = self.cpu_mclk;
                 let mut bus = MainBus {
                     hw: &mut self.hw,
-                    z80_ctl: None,
+                    z80_ctl: 0,
                     z80: false,
                 };
                 let e = self.cpu.step(&mut bus) * 7;
@@ -1683,7 +1757,7 @@ impl Genesis {
                 s.run(&self.hw.cart.rom);
             }
             self.cpu_mclk -= LINE_MCLK;
-            self.refresh = self.refresh.saturating_sub(LINE_MCLK);
+            self.hw.refresh = self.hw.refresh.saturating_sub(LINE_MCLK);
             self.prev_start = self.prev_start.wrapping_sub(LINE_MCLK);
             self.z80_mclk -= LINE_MCLK;
             if let Some(s) = &mut self.hw.scd {
@@ -1698,6 +1772,7 @@ impl Genesis {
         self.hw.io.end_frame(total as u32 * LINE_MCLK);
         self.fresh = false;
         self.frames += 1;
+        self.hw.idle.new_frame();
     }
 
     /// GPGX `lightgun_refresh`: on the aimed line, raise level 2 and latch the HV counter.
@@ -1781,7 +1856,7 @@ impl Genesis {
             self.z80_mclk,
             snd.ym_next,
             snd.psg_next,
-            self.refresh,
+            self.hw.refresh,
         ] {
             w.u32(v);
         }
@@ -1967,7 +2042,7 @@ impl Genesis {
         self.hw.io.jcart_pads = jcart_pads;
         [self.hw.z80_busreq, self.hw.z80_reset, self.hw.z80_irq] = flags;
         self.hw.z80_bank = bank;
-        [self.cpu_mclk, self.z80_mclk, _, _, self.refresh] = clocks;
+        [self.cpu_mclk, self.z80_mclk, _, _, self.hw.refresh] = clocks;
         (self.prev_start, self.prev_ipl) = prev;
         (self.hw.irq_hold, self.hw.irq_stale) = (hold, stale);
         self.hw.z80_dma_wait = z80_dma_wait;

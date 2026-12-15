@@ -25,6 +25,17 @@ pub trait M68kBus {
     fn opcode(&mut self, _op: u16) {}
     /// The program counter at the next data read, for open-bus prefetch bits.
     fn data_pc(&mut self, _pc: u32) {}
+    /// A short BRA or Bcc has just been taken back over at most 16 bytes,
+    /// from `cpu.inst_pc()` to `cpu.pc`, `cpu.inst_cycles()` CPU cycles into
+    /// the instruction: the close of a possible wait loop, which the bus's
+    /// scheduler may fast-forward (the Mega Drive's `idle`).
+    fn loop_branch(&mut self, _cpu: &mut M68000) {}
+    /// The word at even `addr` if the bus can read it inline and without a
+    /// side effect (the Mega Drive's work RAM and plain ROM pages), as
+    /// `read16` would; `None` leaves the read to `read16`.
+    fn read16_fast(&mut self, _addr: u32) -> Option<u16> {
+        None
+    }
 }
 
 /// An opcode's cycle count with zeroed registers and memory: the fixed
@@ -685,6 +696,16 @@ impl M68000 {
     /// The opcode the last `step` decoded.
     pub fn opcode(&self) -> u16 {
         self.ir
+    }
+
+    /// The address of the instruction the last `step` decoded.
+    pub fn inst_pc(&self) -> u32 {
+        self.inst_pc
+    }
+
+    /// The CPU cycles of the current instruction so far.
+    pub fn inst_cycles(&self) -> u32 {
+        self.cycles
     }
 
     /// Execute one instruction (or interrupt entry) and return CPU cycles used.
@@ -1678,7 +1699,50 @@ impl M68000 {
         self.write_op(bus, dst, sz, r)
     }
 
+    /// Bcc and BRA, the commonest branches, with a byte displacement or a
+    /// word one the bus reads inline. They make no call but the wait-loop
+    /// hook's, so they save no registers; BSR and other word displacements
+    /// go to `op_branch_long`.
     fn op_branch<B: M68kBus>(&mut self, bus: &mut B, op: u16) -> R<()> {
+        let cc = (op >> 8) & 15;
+        if cc == 1 {
+            return self.op_branch_long(bus, op);
+        }
+        if op & 0xff == 0 {
+            // `fetch` of the displacement: the opcode fetch left the PC even.
+            let base = self.pc;
+            let Some(disp) = bus.read16_fast(base & 0xff_ffff) else {
+                return self.op_branch_long(bus, op);
+            };
+            if !self.cond(cc) {
+                self.pc = base.wrapping_add(2);
+                self.cycles += 8;
+                return Ok(());
+            }
+            self.cycles += 6;
+            if cfg!(feature = "gpgx-parity") {
+                self.pc = base.wrapping_add(2);
+            }
+            return self.jump(base.wrapping_add(sext16(u32::from(disp))));
+        }
+        if !self.cond(cc) {
+            self.cycles += 4;
+            return Ok(());
+        }
+        self.cycles += 6;
+        self.jump(self.pc.wrapping_add(sext8(u32::from(op))))?;
+        // A short branch back: a displacement of -18 to -2 (-1 makes the
+        // target odd, which `jump` refused).
+        if op as u8 >= 0xee {
+            bus.loop_branch(self);
+        }
+        Ok(())
+    }
+
+    /// BSR, and Bcc and BRA with a word displacement the bus does not read
+    /// inline.
+    #[inline(never)]
+    fn op_branch_long<B: M68kBus>(&mut self, bus: &mut B, op: u16) -> R<()> {
         let cc = (op >> 8) & 15;
         let base = self.pc;
         let mut disp = sext8(u32::from(op));
@@ -1703,9 +1767,8 @@ impl M68000 {
                 self.pc = base;
             }
             return self.jump(target);
-        } else {
-            self.cycles += if word { 8 } else { 4 };
         }
+        self.cycles += 8;
         Ok(())
     }
 

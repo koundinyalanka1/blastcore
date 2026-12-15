@@ -391,7 +391,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - The YM2413 sine sweep now passes. Check envelopes, rhythm channels and instrument changes in music and compare timing before adjusting thresholds.
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, after five exact speed-ups), a Mega Drive frame takes 2.0 to 2.4 times GPGX's and a Master System, Game Gear or SG-1000 frame 1.5 to 2.0 times. Earlier figures (3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
+   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, after five exact speed-ups), a Mega Drive frame takes 2.0 to 2.4 times GPGX's and a Master System, Game Gear or SG-1000 frame 1.5 to 2.0 times. The wait-loop skip that followed (2026-12-15) cut a Mega Drive frame's host instructions by a further 15% on average on that set (19% on the homebrew set, none slower), so the Mega Drive ratio is lower now; measure it again. Earlier figures (3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -407,6 +407,106 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-15 · Wait loops fast-forwarded with identical output (M14k)
+
+Scope: a game-neutral speed-up with identical output. Games that have
+finished a frame's work spin in a short loop until the next frame, and the
+68000 ran every pass of it. Method as in the entries below: host
+instructions per frame over frames 3000 to 3299 and ARM64 instructions per
+frame over frames 3000 to 3029, from a state saved at frame 3000, against
+`eb9ee6c`; exactness with `scripts/check-exact.sh`.
+
+Findings (a scratch build that logged every short loop and its passes, not
+committed; callgrind's and qemu's per-instruction counts):
+- Many games wait by polling, and nothing in the loop changes state: a work
+  RAM flag that the VBlank handler changes (Phantasy Star IV `TST.B
+  ($EF12).w; BNE.S`, 547 passes a frame; Columns, Alex Kidd, College Slam),
+  the VDP status for VBlank (SGDK's `MOVE.W ($C00004).l,D0; BTST #3,D0;
+  BEQ.S`, 3,007 passes a frame in `30yearsofnintendont`; Soleil) or the V
+  counter (BasiEgaXorz's `CMP.B 8(A4),D1; BNE.S`, 4,851 passes a frame in
+  `barbarian`).
+- Others do work while they wait and cannot be skipped exactly: Castlevania:
+  Bloodlines and David Robinson's Supreme Court step a random number
+  generator, Comix Zone switches tasks. Gunstar Heroes calls a dispatcher
+  (`JSR`) and Road Rash II compares the whole HV counter; neither is
+  covered yet. Such games pay for the hook and gain nothing from the skip:
+  a first version made 9 commercial and 13 homebrew games up to 0.75%
+  slower on the host, and Grand Slam Tennis 0.39% slower on ARM64.
+- Where that cost came from: a hook that took the cycles as an argument
+  turned `self.cycles += 6` into a load, add and store; a larger loop record
+  moved fields the scheduler uses on every instruction to another
+  addressing form; disarming the loop on each `run_until` call cost three
+  instructions per call (263 a frame). Copying the deferred Z80 write (an
+  `Option<(bool, bool)>`) out of the bus after each step, which saved an
+  instruction on x86-64, took two byte loads on ARM64 where the old code
+  took one. Moving word-displacement
+  branches out of line cost ARM64 about six instructions each (Castlevania
+  runs 925 a frame). The homebrew games under 64 KiB had no fast page, so
+  the check could not read their loops; the entry below fixed that.
+
+Changes:
+- `src/cpu/m68000.rs`: a taken Bcc or BRA back over at most 16 bytes calls
+  the bus's new `loop_branch` hook. Bcc and BRA now run in a function that
+  makes no call but the hook's and saves no registers: those with a byte
+  displacement, and those with a word displacement that the bus reads
+  inline through its new `read16_fast` (the Mega Drive's work RAM and plain
+  ROM pages). BSR and the other word displacements moved to
+  `op_branch_long`. The conformance test's bus answers `read16_fast` on
+  every other case, so both paths run against the vectors.
+- `src/genesis/idle.rs` (new), `src/genesis/mod.rs`: the Mega Drive bus
+  checks the loop once and keeps the result with its code. It qualifies
+  with at most four instructions before the branch (TST, CMP, CMPI, BTST,
+  AND and ANDI to a data register, MOVE to a data register, NOP, branches
+  out that are not taken), operands in registers, immediate data, work RAM,
+  the VDP status or the HV counter, and code in work RAM or plain ROM. A
+  pass over D0 to D7 and the flags marks the bits that may differ from pass
+  to pass (the status's DMA, HBlank, sprite, VINT and FIFO bits and the H
+  counter); a loop qualifies only if no branch depends on them and no pass
+  reads them before writing them. Once a whole pass within one `run_until`
+  call has left the registers and the status register as they were, outside
+  those bits, the scheduler advances the clock, the bus refresh and the
+  cycle count over the whole passes that end before the call's target, and
+  runs the rest as usual. The last whole pass also runs as usual when it
+  writes varying bits that its first instruction does not, or reads the
+  status after its first instruction: a status read clears the DMA busy flag
+  once a fill or copy has ended, so the last read before the target must
+  happen. A review of the first version found that case
+  (`wait_loops_leave_the_last_status_read_to_run`).
+- Why the output cannot change: within one call, nothing but the 68000
+  writes work RAM or changes its interrupt level (the Z80, the Mega-CD and
+  the SVP catch up after the call; DMA writes video memory); the VBlank,
+  interlace and PAL flags, the status's prefetch bits and the V counter
+  change only between calls; a status read clears the sprite flags and the
+  pending command word, which only drawing a line and a control port write
+  set. Trace builds skip nothing.
+- Speed details: the bus keeps a deferred BUSREQ or RESET write in one byte
+  that starts at zero, so the scheduler builds the bus for each step with
+  one store and tests the write with one load; the bus refresh time moved
+  into the hardware record, where the scheduler and the skip both read it;
+  the call's target and line name a `run_until` call, and the loop is
+  disarmed between frames instead of on every call; loops found not to
+  qualify are remembered for 64 frames; the loop record is boxed.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib wait_loops`, `passes_match_instruction_by_instruction` | Ten loop forms, five that skip and five that must not (HBlank, the VINT flag, the H counter, and two that read varying bits first), from 14 starts to 23 targets each with the skip on and off: the same registers, clocks, refresh and whole state. A fill DMA that ends within the call while the loop reads the status in its second instruction, 3 lengths from 3 starts to every 7th target. Three VBlank waits over 6 whole frames, the state compared each frame. `passes` against a pass-by-pass model in 20,000 random cases. Four injected bugs each fail a test: no spare pass, the HBlank bit taken as stable, no check for varying bits read first, and no spare pass for a late status read. |
+| `SST_M68000=local-media/m68000-tests/v1 cargo test --release --lib m68000_vectors -- --ignored` | 261,894 of 261,894 in state and cycles and 55,606 of 55,606 address errors (Bcc 1,830 and 670, BSR 1,229 and 1,271), with the inline displacement read on every other case. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `STATE_EVERY=7` on both over 2000 frames; `HASH_STATE=1`, which also hashes each frame's save state, over 3000 frames with the YM2612 speed-up that follows applied on top | 112 of 112 identical on every frame; 112 of 112 with a state saved and loaded every 7 frames; 112 of 112 with every frame's state identical. |
+| RetroPal's 600-frame trace probe (as in the entries below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=eb9ee6c bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −15.00% (Williams Arcade's Greatest Hits −35.16%, Robocop 3 −31.61%, World Cup Italia 90 −30.35%, Soleil −29.31%, Phantasy Star IV −27.74%; least Wolverine −0.06%, David Robinson's Supreme Court −0.12%, Castlevania −0.18%), homebrew mean −18.90% (pingouinrose −44.73% to mega-cheril-perils −0.10%). |
+| ARM64, frames 3000 to 3029, as `NDK=<r30> BASE=eb9ee6c bash scripts/arm-count.sh <rom> 3000 30` builds and counts them, from the state `eb9ee6c` saves at frame 3000, on the 112 Mega Drive ROMs | Every game faster, none slower: mean −18.50%; commercial mean −16.22% (Williams Arcade's Greatest Hits −38.37%, Robocop 3 −34.25%, World Cup Italia 90 −32.62%, Phantasy Star IV −32.49%; least Wolverine −0.15%, David Robinson's Supreme Court −0.17%, Castlevania −0.26%), homebrew mean −20.34% (pingouinrose −46.81% to genpoker −0.26%). Instruction counts, not device timings. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 251 default and 319 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here; no build, export or option change. |
+
+Remaining limitations: loops that call a subroutine, compare the whole HV
+counter, load an address register at their head (`goldrush`,
+`returntogenesis`) or have more than four instructions run as before. A
+loop is skipped only within one `run_until` call, so its passes in the
+first part of each call run in full. The Mega-CD's main 68000 runs its
+code from the boot ROM, program RAM and word RAM, which the check does not
+read, so its loops pay for the hook without a skip; the sub 68000 has no
+hook. Neither is measured.
 
 ### 2026-12-15 · Small cartridges read through the fast path (M14k)
 
