@@ -1600,20 +1600,11 @@ impl Sms {
                 // The SG-1000 PSG's wait states follow the write.
                 let wait = self.hw.line_cycle - start;
                 self.hw.line_cycle += c;
-                match self.hw.audio_write.take() {
-                    Some(w) => {
-                        // GPGX writes at the access time, after the sound
-                        // ticks strictly before it (measured, ROADMAP
-                        // 2026-12-04).
-                        let at = (self.hw.access() - start).clamp(1, c) - 1;
-                        self.clock_audio(audio + at);
-                        self.hw.write_sound(w);
-                        if matches!(w, AudioWrite::Psg(_) | AudioWrite::Stereo(_)) {
-                            self.push_psg();
-                        }
-                        audio = c - at + wait;
-                    }
-                    None => audio += c + wait,
+                // A test with no store on the usual path.
+                if self.hw.audio_write.is_some() {
+                    audio = self.sound_write(audio, start, c, wait);
+                } else {
+                    audio += c + wait;
                 }
             }
             if audio > 0 {
@@ -1626,6 +1617,27 @@ impl Sms {
             .vdp
             .gpgx_end_frame(self.hw.model == Model::MasterSystem);
         self.frames += 1;
+    }
+
+    /// The pending sound write of the instruction that started at `start`,
+    /// took `c` cycles and waited `wait` before them, with the sound chips
+    /// `audio` cycles behind that start: runs them up to the write, makes
+    /// it, and returns how far behind the instruction's end they are.
+    fn sound_write(&mut self, audio: u32, start: u32, c: u32, wait: u32) -> u32 {
+        // GPGX writes at the access time, after the sound ticks strictly
+        // before it (measured, ROADMAP 2026-12-04).
+        let at = (self.hw.access() - start).clamp(1, c) - 1;
+        self.clock_audio(audio + at);
+        // Taken only now, after the catch-up: a write taken before it and
+        // held across it cost the instruction loop two stack spills per
+        // instruction (ROADMAP 2026-12-15).
+        if let Some(w) = self.hw.audio_write.take() {
+            self.hw.write_sound(w);
+            if matches!(w, AudioWrite::Psg(_) | AudioWrite::Stereo(_)) {
+                self.push_psg();
+            }
+        }
+        c - at + wait
     }
 
     fn push_psg(&mut self) {
