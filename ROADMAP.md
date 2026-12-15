@@ -391,7 +391,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - The YM2413 sine sweep now passes. Check envelopes, rhythm channels and instrument changes in music and compare timing before adjusting thresholds.
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, after five exact speed-ups), a Mega Drive frame takes 2.0 to 2.4 times GPGX's and a Master System, Game Gear or SG-1000 frame 1.5 to 2.0 times. The wait-loop skip that followed (2026-12-15) cut a Mega Drive frame's host instructions by a further 15% on average on that set (19% on the homebrew set, none slower), so the Mega Drive ratio is lower now; measure it again. Earlier figures (3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
+   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -407,6 +407,21 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-15 · Speed against GPGX measured again (M14k)
+
+Scope: the cost of a frame against Genesis Plus GX after the wait-loop skip
+and the YM2612, memory, renderer and scheduler entries above, on the games
+of the earlier measurement (the 30% entry below). No code change.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `CPU_TIME=1 taskset -c 3 tests/core_bench <core> <rom> 3000`: Blastcore `c00a6f4` with XRGB8888 as in RetroPal, GPGX (`local-media/gpgx_ref.so`) with `FMT=rgb565`, its own format; five runs each, alternating, on an otherwise idle Linux x86-64 cloud host; medians | CPU milliseconds per frame with video, Blastcore against GPGX: Sonic 2 0.605 against 0.407 (1.49 times), Gunstar Heroes 0.704 against 0.391 (1.80), Streets of Rage 2 0.715 against 0.457 (1.56), Comix Zone 0.833 against 0.475 (1.75), Contra: Hard Corps 0.404 against 0.325 (1.24), Phantasy Star IV 0.413 against 0.316 (1.31); Master System Sonic 0.217 against 0.110 (1.97), Game Gear Sonic Chaos 0.256 against 0.120 (2.13), SG-1000 Bomb Jack 0.193 against 0.125 (1.54). |
+| The same, three runs each alternating `d18e8a6`, `eb9ee6c` and `c00a6f4` | Medians: Gunstar Heroes 1.047, 0.827 and 0.670 ms; Sonic 2 1.081, 0.872 and 0.625 ms. CPU time follows the instruction counts of the entries above. Single runs vary by up to a quarter on this host (Gunstar Heroes at `c00a6f4`: 0.547 to 0.691 ms), so a one-run figure, like those of the 30% entry, can be off by as much. |
+
+Remaining limitation: timings from one x86-64 host; ARM devices are
+measured in T6. The 8-bit systems, which these speed-ups did not change,
+now have the highest ratios, at about a third of a Mega Drive frame's cost.
 
 ### 2026-12-15 · 68000 instructions run back to back in the Mega Drive scheduler (M14k)
 
