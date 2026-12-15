@@ -10,13 +10,17 @@
 # (default 3000) of core_bench's controller script and saves a state there,
 # then counts the instructions of the next `frames` frames (default 30) from
 # that state with qemu's in_asm and exec logs (tests/tb_count.c). Counting
-# runs at about a second per frame.
-# Environment: ARCH=a64|a32 (default a64); BASE=<revision> also measures that
-# revision, built once from a clean export under target/arm-count/, and prints
-# the change; NDK=<NDK root> (default $ANDROID_NDK_HOME, then
-# $ANDROID_NDK_ROOT); FMT=rgb565 asks for 16-bit video.
+# runs at about a second per frame. ARCH=host counts this host's
+# instructions instead, with a native build under callgrind (a few frames a
+# second).
+# Environment: ARCH=a64|a32|host (default a64); BASE=<revision> also measures
+# that revision, built once from a clean export under target/arm-count/, and
+# prints the change; NDK=<NDK root> (default $ANDROID_NDK_HOME, then
+# $ANDROID_NDK_ROOT); FMT=rgb565 asks for 16-bit video. Runs for several ROMs
+# may go in parallel.
 # Linux only: needs qemu-user (qemu-aarch64, qemu-arm), the Android NDK and the
-# Rust Android targets. Optional: needs ROMs, never used by the baseline.
+# Rust Android targets, or valgrind for ARCH=host. Optional: needs ROMs, never
+# used by the baseline.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
@@ -27,52 +31,82 @@ arch=${ARCH:-a64}
 case $arch in
   a64) target=aarch64-linux-android clang=aarch64-linux-android24-clang qemu=qemu-aarch64 ;;
   a32) target=armv7-linux-androideabi clang=armv7a-linux-androideabi24-clang qemu=qemu-arm ;;
-  *) echo "arm-count: ARCH is a64 or a32" >&2; exit 2 ;;
+  host) target= qemu= ;;
+  *) echo "arm-count: ARCH is a64, a32 or host" >&2; exit 2 ;;
 esac
-ndk=${NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}
-cc_arm=$(ls "$ndk"/toolchains/llvm/prebuilt/*/bin/$clang 2>/dev/null | head -1)
-[ -n "$cc_arm" ] || { echo "arm-count: set NDK to an Android NDK root" >&2; exit 2; }
-command -v "$qemu" >/dev/null || { echo "arm-count: $qemu not found (qemu-user)" >&2; exit 2; }
+if [ "$arch" = host ]; then
+  command -v valgrind >/dev/null || { echo "arm-count: valgrind not found" >&2; exit 2; }
+else
+  ndk=${NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}
+  cc_arm=$(ls "$ndk"/toolchains/llvm/prebuilt/*/bin/$clang 2>/dev/null | head -1)
+  [ -n "$cc_arm" ] || { echo "arm-count: set NDK to an Android NDK root" >&2; exit 2; }
+  command -v "$qemu" >/dev/null || { echo "arm-count: $qemu not found (qemu-user)" >&2; exit 2; }
+fi
 [ -f "$rom" ] || { echo "arm-count: no ROM at $rom" >&2; exit 2; }
 dir=target/arm-count
 mkdir -p "$dir"
-cc -std=gnu11 -O2 -Wall -Wextra -o "$dir/tb_count" tests/tb_count.c
+tmp=$(mktemp -d "$dir/run.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cc -std=gnu11 -O2 -Wall -Wextra -o "$tmp/tb_count" tests/tb_count.c
 
-# build <source root> <cargo target dir> <output program>
+# build <source root> <cargo target dir> <output program>; replaces the
+# program in one step, for runs in parallel.
 build() {
-  CARGO_TARGET_DIR=$2 cargo +stable rustc --locked --offline --release --lib \
-    --features libretro --target "$target" --crate-type staticlib \
-    --manifest-path "$1/Cargo.toml" >&2
-  # The NDK's static libc.a carries Rust standard library objects of its own;
-  # the core's copies come first and are the ones kept.
-  "$cc_arm" -std=gnu11 -O2 -static -o "$3" tests/arm_count.c \
-    "$2/$target/release/libblastcore.a" -lm -ldl -Wl,--allow-multiple-definition
+  if [ "$arch" = host ]; then
+    CARGO_TARGET_DIR=$2 cargo +stable rustc --locked --offline --release --lib \
+      --features libretro --crate-type staticlib --manifest-path "$1/Cargo.toml" >&2
+    cc -std=gnu11 -O2 -o "$3.$$" tests/arm_count.c "$2/release/libblastcore.a" -lm -ldl -lpthread
+  else
+    CARGO_TARGET_DIR=$2 cargo +stable rustc --locked --offline --release --lib \
+      --features libretro --target "$target" --crate-type staticlib \
+      --manifest-path "$1/Cargo.toml" >&2
+    # The NDK's static libc.a carries Rust standard library objects of its
+    # own; the core's copies come first and are the ones kept.
+    "$cc_arm" -std=gnu11 -O2 -static -o "$3.$$" tests/arm_count.c \
+      "$2/$target/release/libblastcore.a" -lm -ldl -Wl,--allow-multiple-definition
+  fi
+  mv -f "$3.$$" "$3"
 }
 
 # count <program> <state file>: instructions per frame of the window
 count() {
-  [ -f "$2" ] || "$qemu" "$1" "$rom" "$warm" "$2"
+  if [ ! -f "$2" ]; then
+    if [ "$arch" = host ]; then "$1" "$rom" "$warm" "$2.$$"; else "$qemu" "$1" "$rom" "$warm" "$2.$$"; fi
+    mv -f "$2.$$" "$2"
+  fi
   local out
-  out=$("$qemu" -d in_asm,exec,nochain -D /dev/fd/3 "$1" "$rom" "$warm" "$2" "$frames" \
-    3>&1 1>/dev/null | "$dir/tb_count" arm_count_mark "$arch") ||
-    { echo "arm-count: counting failed: $out" >&2; exit 1; }
+  if [ "$arch" = host ]; then
+    valgrind --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file="$tmp/cg" \
+      "$1" "$rom" "$warm" "$2" "$frames" >/dev/null 2>"$tmp/cg.err" ||
+      { echo "arm-count: callgrind failed: $(tail -3 "$tmp/cg.err")" >&2; exit 1; }
+    out="total $(grep -E '^(summary|totals):' "$tmp/cg" | head -1 | awk '{print $2}')"
+  else
+    out=$("$qemu" -d in_asm,exec,nochain -D /dev/fd/3 "$1" "$rom" "$warm" "$2" "$frames" \
+      3>&1 1>/dev/null | "$tmp/tb_count" arm_count_mark "$arch") ||
+      { echo "arm-count: counting failed: $out" >&2; exit 1; }
+  fi
   echo $(($(echo "$out" | awk '{print $2}') / frames))
 }
 
 key=$arch-$(cksum < "$rom" | awk '{print $1}')-$warm
 build "$PWD" "$PWD/$dir/target" "$dir/arm_count-new-$arch"
-rm -f "$dir/new-$key.state"
-new=$(count "$dir/arm_count-new-$arch" "$dir/new-$key.state")
+# This tree's state is saved afresh by the program just built, in this run's
+# own directory.
+new=$(count "$dir/arm_count-new-$arch" "$tmp/new-$key.state")
 name=$(basename "$rom")
 if [ -n "${BASE:-}" ]; then
   base=$(git rev-parse --verify "$BASE^{commit}")
   old=$dir/arm_count-${base:0:12}-$arch
+  # One run at a time builds a base revision.
+  exec 9>"$dir/base.lock"
+  flock 9
   if [ ! -f "$old" ]; then
     rm -rf "$dir/src"
     mkdir -p "$dir/src"
     git archive "$base" | tar -x -C "$dir/src"
     build "$PWD/$dir/src" "$PWD/$dir/target-base" "$old"
   fi
+  flock -u 9
   was=$(count "$old" "$dir/${base:0:12}-$key.state")
   awk -v n="$name" -v a="$arch" -v w="$warm" -v f="$frames" -v b="${base:0:12}" -v o="$was" -v c="$new" \
     'BEGIN { printf "%s %s frames %d-%d: %s %d, this tree %d instructions per frame (%+.2f%%)\n",

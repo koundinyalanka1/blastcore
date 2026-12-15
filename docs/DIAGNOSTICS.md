@@ -470,6 +470,16 @@ NDK=~/Android/Sdk/ndk/<version> BASE=HEAD~1 bash scripts/arm-count.sh rom.gg 300
 ARCH=a32 NDK=~/Android/Sdk/ndk/<version> bash scripts/arm-count.sh rom.bin
 ```
 
+`ARCH=host` counts this host's instructions instead, with a native build
+under callgrind (`valgrind`, a few frames a second), which suits a check of
+every game after a speed-up: an exact change makes none of them slower. Runs
+for several ROMs may go in parallel:
+
+```sh
+ls test-media/md/* | tr '\n' '\0' |
+  ARCH=host BASE=HEAD~1 xargs -0 -I{} -P4 bash scripts/arm-count.sh {} 3000 300
+```
+
 An instruction count is not a frame time: it does not weigh cache misses,
 branch mispredictions or the cost of each instruction, so confirm a large
 change on a device. The count is exact for a given build, so it compares

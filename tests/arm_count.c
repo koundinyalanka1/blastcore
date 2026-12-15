@@ -1,12 +1,14 @@
 /* Static libretro harness for scripts/arm-count.sh, which counts the ARM
- * instructions a window of frames executes under qemu-user. The core is
- * linked in as a static library, so the program needs no dynamic linker and
- * runs as it is under qemu-aarch64 or qemu-arm.
+ * instructions a window of frames executes under qemu-user (or the host's
+ * under callgrind). The core is linked in as a static library, so the
+ * program needs no dynamic linker and runs as it is under qemu-aarch64 or
+ * qemu-arm.
  * Usage: arm_count rom warm state [frames]
  * Without the state file, runs `warm` frames from power-on under core_bench's
  * controller script and saves the state there. With it, loads it and runs
- * `frames` frames (default 30) more of the script between two calls of
- * arm_count_mark, the markers tests/tb_count.c counts between.
+ * `frames` frames (default 30) more of the script in arm_count_window,
+ * between two calls of arm_count_mark, the markers tests/tb_count.c counts
+ * between; callgrind collects inside arm_count_window.
  * XRGB8888 video, as RetroPal asks for; FMT=rgb565 asks for 16-bit video.
  * Optional, outside the baseline.
  */
@@ -62,6 +64,13 @@ static void controls(unsigned i) {
 /* tb_count toggles counting each time this runs. */
 __attribute__((noinline)) void arm_count_mark(void) { __asm__ volatile(""); }
 
+/* The counted frames, `warm` to `warm + frames - 1` of the script. */
+__attribute__((noinline)) void arm_count_window(long warm, long frames) {
+    arm_count_mark();
+    for (long i = 0; i < frames; i++) { controls((unsigned)(warm + i)); retro_run(); }
+    arm_count_mark();
+}
+
 static void *slurp(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -105,8 +114,6 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (got != size || !retro_unserialize(state, got)) { fprintf(stderr, "cannot load %s\n", argv[3]); return 2; }
-    arm_count_mark();
-    for (long i = 0; i < frames; i++) { controls((unsigned)(warm + i)); retro_run(); }
-    arm_count_mark();
+    arm_count_window(warm, frames);
     return 0;
 }
