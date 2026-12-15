@@ -408,6 +408,24 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · Fewer stores per 68000 instruction (M14k)
+
+Scope: a game-neutral cut in the Mega Drive scheduler's cost per 68000
+instruction, with identical output. `Genesis::run_until` wrote three rarely
+set interrupt records back on every instruction: the held level
+(`irq_hold.take()`), the stale level (cleared on every path that did not use
+it) and the mid-instruction flag (`mem::take`). `5293ef1`
+(`src/genesis/mod.rs`) tests each and writes it only when it is set.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `BASE=945c34d bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `STATE_EVERY=7` on the commercial set over 2000 frames | 112 of 112 identical on every frame; 50 of 50 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (as in the entry below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=945c34d bash scripts/arm-count.sh <rom> 3000 300` on the 50 commercial Mega Drive games | Every game faster: −0.58% to −1.53%, mean −0.99%. |
+| `NDK=<r30> BASE=945c34d bash scripts/arm-count.sh <rom> 3000 30` (ARM64, frames 3000 to 3029) | Gunstar Heroes −1.07%, Sonic 2 −1.23%, Soleil −1.17%. Instruction counts, not device timings. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 247 default and 315 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: no build, export or option change. |
+
 ### 2026-12-15 · No game slower: every cartridge checked after the speed-ups (M14k)
 
 Scope: check each of the 200 commercial cartridges below for a slowdown from
