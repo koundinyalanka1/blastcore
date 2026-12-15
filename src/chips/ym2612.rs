@@ -238,6 +238,9 @@ pub struct Ym2612 {
     /// sample after a register write, a reset or a state load. Not saved.
     freq: [[(u32, u8); 4]; 6],
     freq_stale: bool,
+    /// Whether any operator has SSG-EG on, worked out with `freq`. Not
+    /// saved.
+    ssg_on: bool,
 }
 
 impl Default for Ym2612 {
@@ -274,6 +277,7 @@ impl Ym2612 {
             dac_on: false,
             freq: [[(0, 0); 4]; 6],
             freq_stale: true,
+            ssg_on: false,
         };
         y.reset();
         y
@@ -346,8 +350,8 @@ impl Ym2612 {
 
     fn apply(&mut self, part: usize, r: u8, v: u8) {
         // The phase increments and key codes follow the CH3 mode, DT/MUL
-        // and the F-numbers and blocks.
-        if matches!(r, 0x27 | 0x30..=0x3f | 0xa0..=0xaf) {
+        // and the F-numbers and blocks; `ssg_on` follows SSG-EG.
+        if matches!(r, 0x27 | 0x30..=0x3f | 0x90..=0x9f | 0xa0..=0xaf) {
             self.freq_stale = true;
         }
         match r {
@@ -718,10 +722,13 @@ impl Ym2612 {
                     self.freq[c][slot] = (self.phase_inc(c, slot, 0), kc);
                 }
             }
+            self.ssg_on = self.ch.iter().flat_map(|c| &c.ops).any(|o| o.ssg & 8 != 0);
         }
 
         // 1. Update SSG-EG transitions before generating the sample.
-        self.update_ssg_eg();
+        if self.ssg_on {
+            self.update_ssg_eg();
+        }
 
         // Hardware AM waveform: 126 -> 0 -> 126 (held at 126 when LFO is off).
         let s = self.lfo_step as u32;
@@ -729,12 +736,13 @@ impl Ym2612 {
         let pm_step = (self.lfo_step >> 2) as usize & 31;
 
         // 2. Compute channel outputs (and advance operator phases).
+        let t = tables();
         let (mut l, mut r) = (0, 0);
         for c in 0..6 {
             let out = if c == 5 && self.dac_on {
                 ((self.dac as i32) - 128) << 6
             } else {
-                self.channel(c, am_wave, pm_step)
+                self.channel(t, c, am_wave, pm_step)
             };
             let o = out.clamp(-8192, 8191) >> 5;
             // In each sample's four output cycles, the Model 1 YM2612 drives a
@@ -781,22 +789,21 @@ impl Ym2612 {
         (l, r)
     }
 
-    fn op_att(o: &Op, am_wave: u32, ams: u8) -> u32 {
+    /// An operator's attenuation: envelope (inverted by SSG-EG), total
+    /// level and, if the operator takes it, the channel's tremolo `am`.
+    #[inline(always)]
+    fn op_att(o: &Op, am: u32) -> u32 {
         let eg_att = if o.ssg & 8 != 0 && o.eg.active() && (o.ssgn ^ (o.ssg & 4)) != 0 {
             0x200u16.wrapping_sub(o.att) & 0x3ff
         } else {
             o.att
         };
-        let mut att = eg_att as u32 + ((o.tl as u32) << 3);
-        if o.am {
-            att += am_wave >> AM_SHIFT[ams as usize];
-        }
-        att
+        eg_att as u32 + ((o.tl as u32) << 3) + am * o.am as u32
     }
 
-    fn channel(&mut self, c: usize, am_wave: u32, pm_step: usize) -> i32 {
-        let ch = self.ch[c];
-        let t = tables();
+    fn channel(&mut self, t: &Tables, c: usize, am_wave: u32, pm_step: usize) -> i32 {
+        let ch = &self.ch[c];
+        let am = am_wave >> AM_SHIFT[ch.ams as usize];
 
         // OP1 (slot 0) feedback: NOT shifted by >> 1 in op_calc1.
         let fb = if ch.fb != 0 {
@@ -805,9 +812,8 @@ impl Ym2612 {
             0
         };
 
-        let eval = |slot: usize, phase_mod: i32, carrier: bool| -> i32 {
-            let o = &ch.ops[slot];
-            let att = Self::op_att(o, am_wave, ch.ams);
+        let eval = |o: &Op, phase_mod: i32, carrier: bool| -> i32 {
+            let att = Self::op_att(o, am);
             if att >= 0x340 {
                 return 0;
             }
@@ -818,11 +824,10 @@ impl Ym2612 {
 
         // Hardware/GPGX slot evaluation order: OP1 (0), OP3 (1), OP2 (2), OP4 (3),
         // with 1-sample MEM pipeline delay on algorithms 0, 1, 2, 3 and 5.
-        let prev_mem = ch.mem_value;
-        let out1 = eval(0, fb, ch.alg == 7);
-        self.ch[c].fb_out = [ch.fb_out[1], out1];
+        let (alg, prev_mem) = (ch.alg, ch.mem_value);
+        let out1 = eval(&ch.ops[0], fb, alg == 7);
 
-        let (m2, c1, next_mem_base) = match ch.alg {
+        let (m2, c1, next_mem_base) = match alg {
             0 => (prev_mem, out1, 0),
             1 => (prev_mem, 0, out1),
             2 => (prev_mem, 0, 0),
@@ -832,19 +837,19 @@ impl Ym2612 {
             _ => (0, 0, 0),
         };
 
-        let out3 = eval(1, m2 >> 1, matches!(ch.alg, 5..=7));
-        let out2 = eval(2, c1 >> 1, matches!(ch.alg, 4..=7));
+        let out3 = eval(&ch.ops[1], m2 >> 1, matches!(alg, 5..=7));
+        let out2 = eval(&ch.ops[2], c1 >> 1, matches!(alg, 4..=7));
 
-        let c2 = match ch.alg {
+        let c2 = match alg {
             0 | 1 | 4 => out3,
             2 => out1 + out3,
             3 => prev_mem + out3,
             5 => out1,
             _ => 0,
         };
-        let out4 = eval(3, c2 >> 1, true);
+        let out4 = eval(&ch.ops[3], c2 >> 1, true);
 
-        self.ch[c].mem_value = match ch.alg {
+        let mem = match alg {
             0 | 2 | 3 => out2,
             1 => next_mem_base + out2,
             5 => next_mem_base,
@@ -853,19 +858,24 @@ impl Ym2612 {
 
         // Advance phase counters AFTER output calculations (LFO PM at 12-bit precision;
         // block and keycode are unmodified by LFO PM).
-        for slot in 0..4 {
-            let inc = if ch.pms != 0 {
+        let incs: [u32; 4] = if ch.pms != 0 {
+            let pms = ch.pms as usize;
+            std::array::from_fn(|slot| {
                 let fnum = self.op_freq(c, slot).0;
-                let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + (ch.pms as usize) * 32 + pm_step;
+                let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + pms * 32 + pm_step;
                 self.phase_inc(c, slot, LFO_PM[idx] as i32)
-            } else {
-                self.freq[c][slot].0
-            };
-            let o = &mut self.ch[c].ops[slot];
+            })
+        } else {
+            std::array::from_fn(|slot| self.freq[c][slot].0)
+        };
+        let ch = &mut self.ch[c];
+        ch.fb_out = [ch.fb_out[1], out1];
+        ch.mem_value = mem;
+        for (o, inc) in ch.ops.iter_mut().zip(incs) {
             o.phase = (o.phase + inc) & 0xfffff;
         }
 
-        match ch.alg {
+        match alg {
             0..=3 => out4,
             4 => out2 + out4,
             5 | 6 => out3 + out2 + out4,
