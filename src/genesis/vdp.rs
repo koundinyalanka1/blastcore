@@ -86,7 +86,7 @@ pub struct Vdp {
     pub vram: Box<[u8; 0x10000]>,
     /// Internal copy of the sprite table: Y, size and link come from here,
     /// updated only by VRAM writes inside the table (GPGX `sat`).
-    sat: Vec<u8>,
+    sat: Box<[u8; 0x400]>,
     /// Sprites for the next line, found one line ahead (GPGX `obj_info`).
     obj: [[Obj; 20]; 2],
     obj_count: [u8; 2],
@@ -170,6 +170,15 @@ pub struct Vdp {
     pub width: usize,
     pub height: usize,
     palette: Vec<u32>,
+    /// The 64 CRAM colours in palette blocks 0 (normal), 1 (shadow) and 2
+    /// (highlight), worked out from `colors_cram` with `colors_mask` for the
+    /// first `colors_blocks` blocks. `lut` holds block 0 again, and the
+    /// backdrop at 64, for lookups by byte. A cache: not saved.
+    colors: [[u32; 64]; 3],
+    colors_cram: [u16; 64],
+    colors_mask: u16,
+    colors_blocks: u8,
+    lut: [u32; 256],
 }
 
 impl Vdp {
@@ -192,7 +201,7 @@ impl Vdp {
         }
         Self {
             vram: vec![0; 0x10000].into_boxed_slice().try_into().unwrap(),
-            sat: vec![0; 0x400],
+            sat: vec![0; 0x400].into_boxed_slice().try_into().unwrap(),
             obj: [[Obj::default(); 20]; 2],
             obj_count: [0; 2],
             sprite_limit: true,
@@ -252,6 +261,11 @@ impl Vdp {
             width: 256,
             height: 192,
             palette,
+            colors: [[0; 64]; 3],
+            colors_cram: [0; 64],
+            colors_mask: 0,
+            colors_blocks: 0,
+            lut: [0; 256],
         }
     }
 
@@ -336,6 +350,7 @@ impl Vdp {
         let base = self.sat_base();
         let slot = ((line + 1) & 1) as usize;
         let (mut count, mut extra, mut link) = (0, 0, 0usize);
+        let links = self.width / 4;
         for _ in 0..total {
             let e = link * 8;
             let y = u16::from_be_bytes([self.sat[e & mask], self.sat[(e + 1) & mask]]) & ymask;
@@ -363,7 +378,7 @@ impl Vdp {
             link = (self.sat[(e + 3) & mask] & 0x7f) as usize;
             // Fewer entries may be parsed, but a link can still reach the
             // whole 64- or 80-entry table (GPGX bounds it by the width).
-            if link == 0 || link >= self.width / 4 {
+            if link == 0 || link >= links {
                 break;
             }
         }
@@ -1066,31 +1081,51 @@ impl Vdp {
         }
         let sh = self.regs[12] & 8 != 0;
         let blank_left = self.regs[0] & 0x20 != 0;
-        // This line's colours for the 64 CRAM entries and the backdrop, by
-        // intensity (palette block 0 normal, 1 shadow, 2 highlight).
-        let mut colors = [[0u32; 64]; 3];
-        let mut backdrop = [bg; 3];
-        for m in 0..if sh { 3 } else { 1 } {
-            let block = &self.palette[m * 512..m * 512 + 512];
-            for (c, &v) in colors[m].iter_mut().zip(&self.cram) {
-                *c = block[rgb(v & mask)];
+        // The colours of the 64 CRAM entries by intensity, worked out again
+        // only when CRAM, its mask or the blocks this line needs change.
+        let blocks = if sh { 3 } else { 1 };
+        if self.colors_blocks < blocks || self.colors_mask != mask || self.colors_cram != self.cram
+        {
+            for m in 0..blocks as usize {
+                let block = &self.palette[m * 512..m * 512 + 512];
+                for (c, &v) in self.colors[m].iter_mut().zip(&self.cram) {
+                    *c = block[rgb(v & mask)];
+                }
             }
-            backdrop[m] = block[rgb(bgc)];
+            self.lut[..64].copy_from_slice(&self.colors[0]);
+            self.colors_cram = self.cram;
+            self.colors_mask = mask;
+            self.colors_blocks = blocks;
         }
         let frame = &mut self.frame[row..row + w];
         let tags = &mut self.last_px[..w];
         if !sh {
             // Separate priority resolution from the palette lookup so the
             // compiler can process many independent pixels per instruction.
+            // A pixel's tag is its CRAM index, or 64 for the backdrop.
+            let mut top = [0u8; MAX_W];
             for x in 0..w {
-                let top = over(s[x], over(a[x], b[x]));
-                tags[x] = if top == 0 { 0x40 } else { (top & 63) as u16 };
+                let t = over(s[x], over(a[x], b[x]));
+                top[x] = if t == 0 { 0x40 } else { t & 63 };
             }
-            colors[0][0] = bg;
-            for (dst, &tag) in frame.iter_mut().zip(tags.iter()) {
-                *dst = colors[0][tag as usize & 63];
+            let top = &top[..w];
+            for (tag, &t) in tags.iter_mut().zip(top) {
+                *tag = t as u16;
+            }
+            self.lut[64] = bg;
+            let lut = &self.lut;
+            let (frame8, frame_rest) = frame.as_chunks_mut::<8>();
+            let (top8, top_rest) = top.as_chunks::<8>();
+            for (dst, t) in frame8.iter_mut().zip(top8) {
+                *dst = t.map(|t| lut[t as usize]);
+            }
+            for (dst, &t) in frame_rest.iter_mut().zip(top_rest) {
+                *dst = lut[t as usize];
             }
         } else {
+            let colors = &self.colors;
+            let bi = (self.regs[7] & 0x3f) as usize;
+            let backdrop = [colors[0][bi], colors[1][bi], colors[2][bi]];
             let t = layer_tables();
             for x in 0..w {
                 let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
@@ -1152,6 +1187,56 @@ impl Vdp {
             row = reverse_nibbles(row);
         }
         (row, ((entry >> 13) as u8) << 4)
+    }
+
+    /// The eight pixels of [`cell_row`](Self::cell_row) as `put_cells` draws
+    /// them in a whole cell, left to right.
+    #[inline(always)]
+    fn cell_pixels(&self, entry: u16, ty: u32, im2: bool) -> [u8; 8] {
+        let rows = if im2 { 16 } else { 8 };
+        let ty = if entry & 0x1000 != 0 {
+            rows - 1 - ty
+        } else {
+            ty
+        };
+        let tile = if im2 {
+            (entry & 0x3ff) as usize * 64
+        } else {
+            (entry & 0x7ff) as usize * 32
+        };
+        let a = (tile + ty as usize * 4) & 0xfffc;
+        let row = u32::from_be_bytes([
+            self.vram[a],
+            self.vram[a + 1],
+            self.vram[a + 2],
+            self.vram[a + 3],
+        ]);
+        // The leftmost pixel ends up in the top byte: big-endian order left
+        // to right, little-endian flipped.
+        let x = spread(row) | (u64::from(entry >> 13) * 0x1010_1010_1010_1010);
+        if entry & 0x800 != 0 {
+            x.to_le_bytes()
+        } else {
+            x.to_be_bytes()
+        }
+    }
+
+    /// Draws whole cells from the name-table row at `names`, starting at
+    /// column `col` and wrapping by `col_mask`.
+    #[inline(always)]
+    fn whole_cells(
+        &self,
+        out: &mut [[u8; 8]],
+        names: usize,
+        mut col: u32,
+        col_mask: u32,
+        ty: u32,
+        im2: bool,
+    ) {
+        for dst in out {
+            *dst = self.cell_pixels(self.word(names + col as usize * 2), ty, im2);
+            col = (col + 1) & col_mask;
+        }
     }
 
     fn plane(&self, which: usize, screen_line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
@@ -1252,6 +1337,14 @@ impl Vdp {
                 let px = x.wrapping_add(skew).wrapping_sub(hs) & wmask;
                 let tx = px & 7;
                 let n = (8 - tx).min(end - x);
+                if n == 8 {
+                    // Aligned: every whole cell left in the run at once.
+                    let n = (end - x) & !7;
+                    let run = &mut out[x as usize..(x + n) as usize];
+                    self.whole_cells(run.as_chunks_mut().0, names, px / 8, wmask / 8, ty, im2);
+                    x += n;
+                    continue;
+                }
                 let (row, attr) = self.cell_row(self.word(names + (px / 8) as usize * 2), ty, im2);
                 put_cells(&mut out[x as usize..(x + n) as usize], row, tx, attr);
                 x += n;
@@ -1288,6 +1381,20 @@ impl Vdp {
         while x < to {
             let tx = x & 7;
             let n = (8 - tx).min(to - x);
+            if n == 8 {
+                let n = (to - x) & !7;
+                let run = &mut out[x as usize..(x + n) as usize];
+                self.whole_cells(
+                    run.as_chunks_mut().0,
+                    names,
+                    x / 8,
+                    u32::MAX,
+                    vline % rows,
+                    im2,
+                );
+                x += n;
+                continue;
+            }
             let (row, attr) =
                 self.cell_row(self.word(names + (x / 8) as usize * 2), vline % rows, im2);
             put_cells(&mut out[x as usize..(x + n) as usize], row, tx, attr);
@@ -1489,7 +1596,7 @@ impl Vdp {
         }
         w.bool(self.vblank_flag);
         w.u16(self.frame_active);
-        w.bytes(&self.sat);
+        w.bytes(&self.sat[..]);
         for (list, &n) in self.obj.iter().zip(&self.obj_count) {
             w.u8(n);
             for o in list {
@@ -1564,7 +1671,7 @@ impl Vdp {
             r.bad = true;
             self.frame_active = self.active_lines();
         }
-        r.bytes_into(&mut self.sat);
+        r.bytes_into(&mut self.sat[..]);
         for (list, n) in self.obj.iter_mut().zip(&mut self.obj_count) {
             *n = r.u8().min(20);
             for o in list {
@@ -1597,16 +1704,21 @@ fn reverse_nibbles(row: u32) -> u32 {
     (r & 0x0f0f_0f0f) << 4 | (r >> 4) & 0x0f0f_0f0f
 }
 
+/// Nibble `i` of `row` to byte `i`.
+#[inline(always)]
+fn spread(row: u32) -> u64 {
+    let x = u64::from(row);
+    let x = (x | x << 16) & 0x0000_ffff_0000_ffff;
+    let x = (x | x << 8) & 0x00ff_00ff_00ff_00ff;
+    (x | x << 4) & 0x0f0f_0f0f_0f0f_0f0f
+}
+
 /// Spread the eight nibbles into separate bytes. Transparent pixels may
 /// carry palette bits: both compositors test just the low nibble for opacity,
 /// and shadow/highlight needs the priority even on transparent pixels.
 #[inline(always)]
 fn put_cells(out: &mut [u8], row: u32, from: u32, attr: u8) {
-    let x = u64::from(row);
-    let x = (x | x << 16) & 0x0000_ffff_0000_ffff;
-    let x = (x | x << 8) & 0x00ff_00ff_00ff_00ff;
-    let x = (x | x << 4) & 0x0f0f_0f0f_0f0f_0f0f;
-    let pixels = (x | (u64::from(attr) * 0x0101_0101_0101_0101)).to_be_bytes();
+    let pixels = (spread(row) | (u64::from(attr) * 0x0101_0101_0101_0101)).to_be_bytes();
     if out.len() == 8 {
         out.copy_from_slice(&pixels);
     } else {
@@ -1899,5 +2011,85 @@ mod sprite_limit_tests {
             "the same flags, masking and next-line sprites"
         );
         assert!(untouched.iter().all(|&p| p == 0x808080), "nothing drawn");
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    fn xorshift(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    /// A display-enabled H40 VDP with random VRAM, so the planes show every
+    /// palette, priority and flip.
+    fn noisy_vdp(seed: &mut u32) -> Vdp {
+        let mut v = Vdp::new(false);
+        v.regs[1] = 0x44;
+        v.regs[12] = 0x81;
+        v.width = 320;
+        for b in v.vram.iter_mut() {
+            *b = xorshift(seed) as u8;
+        }
+        for c in v.cram.iter_mut() {
+            *c = xorshift(seed) as u16 & 0xeee;
+        }
+        v
+    }
+
+    #[test]
+    fn whole_cells_draw_what_cell_rows_draw() {
+        let mut seed = 0x1234_5678;
+        let v = noisy_vdp(&mut seed);
+        for entry in (0..=u16::MAX).step_by(7) {
+            for im2 in [false, true] {
+                for ty in 0..if im2 { 16 } else { 8 } {
+                    let (row, attr) = v.cell_row(entry, ty, im2);
+                    let mut want = [0; 8];
+                    put_cells(&mut want, row, 0, attr);
+                    assert_eq!(
+                        v.cell_pixels(entry, ty, im2),
+                        want,
+                        "{entry:04x} {ty} {im2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_colour_cache_follows_cram_its_mask_and_shadow_highlight() {
+        let mut seed = 0x9e37_79b9;
+        let mut v = noisy_vdp(&mut seed);
+        for step in 0..400 {
+            let r = xorshift(&mut seed);
+            match r % 5 {
+                0 => v.cram[(r >> 8) as usize & 63] = (r >> 16) as u16 & 0xeee,
+                1 => v.regs[0] ^= 4,
+                2 => v.regs[12] ^= 8,
+                3 => v.regs[7] = (r >> 8) as u8 & 0x3f,
+                _ => {
+                    for c in v.cram.iter_mut() {
+                        *c = xorshift(&mut seed) as u16 & 0xeee;
+                    }
+                }
+            }
+            let line = (r >> 24) as u16 % 224;
+            v.render(line);
+            let mut fresh = v.clone();
+            fresh.colors_blocks = 0;
+            fresh.render(line);
+            let row = line as usize * MAX_W;
+            assert_eq!(
+                v.frame[row..row + 320],
+                fresh.frame[row..row + 320],
+                "step {step}"
+            );
+            assert_eq!(v.last_px, fresh.last_px, "step {step}");
+        }
     }
 }

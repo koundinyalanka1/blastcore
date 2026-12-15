@@ -408,6 +408,47 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · Mega Drive line colours kept and whole cells drawn at once (M14k)
+
+Scope: a game-neutral speed-up of the Mega Drive renderer with identical
+output. On ARM64 the compositor and the plane renderer took 1.89 million
+instructions a frame in Castlevania: Bloodlines (frames 3000 to 3029). The
+compositor worked out the colours of all 64 CRAM entries on every line, 192
+with shadow and highlight, and looked each pixel's colour up through a mask;
+the plane renderer handled every cell as a possibly partial one, 52
+instructions a cell.
+
+Changes (`src/genesis/vdp.rs`):
+- The CRAM colours of each palette block are kept with the CRAM contents,
+  CRAM mask and number of blocks they came from, and worked out again only
+  when the line finds one of them different, whichever way CRAM changed
+  (port, DMA, state load or a test's direct write). The backdrop is read
+  from them.
+- Without shadow and highlight, each pixel's tag is worked out as a byte, 16
+  pixels per vector instruction, widened into the 16-bit tags that the
+  mid-line palette remap keeps, and turned into colours through a 256-entry
+  table eight pixels at a time, with no mask.
+- The plane and window loops draw every whole cell of an aligned run at
+  once: one 8-byte store a cell, 30 instructions. The row is read and spread
+  in big-endian order, and a flipped cell is byte-swapped after spreading
+  instead of having its nibbles reversed first. Partial cells take the old
+  path.
+- The internal copy of the sprite table is a fixed-size array, and the link
+  limit is read once a line.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib cell_tests` | `whole_cells_draw_what_cell_rows_draw`: every 7th name-table entry, each row, with and without double interlace, against `cell_row` and `put_cells`. `the_colour_cache_follows_cram_its_mask_and_shadow_highlight`: 400 random CRAM, mask, shadow/highlight and backdrop changes, each line's pixels and tags compared with a render from an empty cache. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1`, which also hashes each frame's save state, over 3000 frames; `STATE_EVERY=7` over 2000 frames | 112 of 112 identical on every frame, 112 of 112 with every frame's state identical, 112 of 112 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (as in the entries below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=eca9654 bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −11.19% (Williams Arcade's Greatest Hits −16.19% to Virtua Racing −5.06%), homebrew mean −12.16% (pingouinbleu −21.98% to mega-cheril-perils −5.09%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `eca9654` | Phantasy Star IV −14.32%, Castlevania −10.26% (the colour cache and table −4.27%, whole cells −3.97%, the big-endian spread −1.74%, the sprite table −0.65%), Streets of Rage 2 −9.99%, Road Rash II −9.93%, Sonic 2 −9.76%, Gunstar Heroes −9.59%, Mickey Mania −8.63%. Instruction counts, not device timings. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 255 default and 323 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here; no build, export or option change. |
+
+Remaining limitation: the shadow and highlight compositor, sprites and the
+Master System renderer are unchanged.
+
 ### 2026-12-15 · Video and Z80 memory as fixed-size arrays (M14k)
 
 Scope: a game-neutral speed-up with identical output. VRAM (64 KiB) and Z80
