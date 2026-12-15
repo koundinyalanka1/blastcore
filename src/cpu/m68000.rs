@@ -206,6 +206,7 @@ impl M68000 {
 
     /// Word and long accesses check alignment on the whole 32-bit address,
     /// which an address error stacks, before the bus sees its low 24 bits.
+    #[inline]
     fn rd<B: M68kBus>(&mut self, bus: &mut B, addr: u32, sz: u32) -> R<u32> {
         bus.data_pc(self.pc);
         if sz > 1 {
@@ -365,6 +366,7 @@ impl M68000 {
         })
     }
 
+    #[inline]
     fn read_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32) -> R<u32> {
         Ok(match op {
             Op::D(r) => self.d[r] & mask(sz),
@@ -450,6 +452,7 @@ impl M68000 {
         Ok((op, value))
     }
 
+    #[inline]
     fn read_ea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<u32> {
         let op = self.ea(bus, mode, reg, sz)?;
         self.read_op(bus, op, sz)
@@ -704,7 +707,7 @@ impl M68000 {
             } else if self.stopped {
                 self.cycles = 4;
             } else {
-                self.instruction(bus);
+                self.instruction_outlined(bus);
             }
         }
         self.total_cycles += u64::from(self.cycles);
@@ -724,6 +727,13 @@ impl M68000 {
         self.instruction(bus);
         self.total_cycles += u64::from(self.cycles);
         self.cycles
+    }
+
+    /// [`M68000::instruction`] in a function of its own, for `step`, so
+    /// that only [`M68000::step_instruction`]'s callers inline the decoder.
+    #[inline(never)]
+    fn instruction_outlined<B: M68kBus>(&mut self, bus: &mut B) {
+        self.instruction(bus)
     }
 
     #[inline(always)]
@@ -781,6 +791,10 @@ impl M68000 {
         Ok(())
     }
 
+    // Always inlined, into `step_instruction`'s callers and
+    // `instruction_outlined`: called once per instruction, the decoder's
+    // register saves and restores cost the Mega Drive about 2% of a frame.
+    #[inline(always)]
     fn execute<B: M68kBus>(&mut self, bus: &mut B, op: u16) -> R<()> {
         let mode = (op >> 3) & 7;
         let reg = op & 7;

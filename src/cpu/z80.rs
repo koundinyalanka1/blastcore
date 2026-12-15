@@ -580,6 +580,9 @@ impl Z80 {
         t
     }
 
+    // `exec` and `exec_main` are always inlined into `step`: as calls, their
+    // register saves and restores cost each system 1% to 4% of a frame.
+    #[inline(always)]
     fn exec<B: Z80Bus>(&mut self, bus: &mut B, _prev_q: u8) -> u32 {
         self.inc_r();
         let mut op = self.fetch_op(bus);
@@ -605,6 +608,7 @@ impl Z80 {
         }
     }
 
+    #[inline(always)]
     fn exec_main<B: Z80Bus>(&mut self, bus: &mut B, op: u8, x: Idx) -> u32 {
         let xx = op >> 6;
         let y = (op >> 3) & 7;
