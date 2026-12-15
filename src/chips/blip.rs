@@ -137,13 +137,33 @@ impl Blip {
         };
         let (dl0, dl1) = split(dl);
         let (dr0, dr1) = split(dr);
-        let base = self.pos;
-        for k in 0..WIDTH {
-            let tap =
-                |d0: i32, d1: i32| d0.wrapping_mul(h0[k]).wrapping_add(d1.wrapping_mul(h1[k]));
-            let slot = &mut self.buf[(base + k) & (WIDTH - 1)];
-            slot[0] = slot[0].wrapping_add(tap(dl0, dl1));
-            slot[1] = slot[1].wrapping_add(tap(dr0, dr1));
+        // Tap k goes to slot (pos + k) mod WIDTH: two contiguous runs, which
+        // the compiler can vectorize (NEON on ARM), unlike the wrapped index.
+        let split_at = WIDTH - self.pos;
+        let (wrapped, ahead) = self.buf.split_at_mut(self.pos);
+        let runs = [
+            (ahead, &h0[..split_at], &h1[..split_at]),
+            (wrapped, &h0[split_at..], &h1[split_at..]),
+        ];
+        let tap =
+            |d0: i32, d1: i32, a: i32, b: i32| d0.wrapping_mul(a).wrapping_add(d1.wrapping_mul(b));
+        if dl == dr {
+            // Equal deltas (a mono PSG, or a Game Gear step heard on both
+            // sides): one tap for both sides.
+            for (slots, h0, h1) in runs {
+                for ((slot, &a), &b) in slots.iter_mut().zip(h0).zip(h1) {
+                    let v = tap(dl0, dl1, a, b);
+                    slot[0] = slot[0].wrapping_add(v);
+                    slot[1] = slot[1].wrapping_add(v);
+                }
+            }
+        } else {
+            for (slots, h0, h1) in runs {
+                for ((slot, &a), &b) in slots.iter_mut().zip(h0).zip(h1) {
+                    slot[0] = slot[0].wrapping_add(tap(dl0, dl1, a, b));
+                    slot[1] = slot[1].wrapping_add(tap(dr0, dr1, a, b));
+                }
+            }
         }
     }
 
