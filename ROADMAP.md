@@ -408,6 +408,56 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · No game slower: every cartridge checked after the speed-ups (M14k)
+
+Scope: check each of the 200 commercial cartridges below for a slowdown from
+the speed-ups, and fix every slower game while keeping the gains. Method:
+host instructions per frame over frames 3000 to 3299 (in play, under
+`core_bench`'s controller script) from a state saved at frame 3000, for
+`d18e8a6` (before the speed-ups) and `356b5d0`. `b892721` adds this
+measurement as `ARCH=host BASE=<rev> bash scripts/arm-count.sh <rom> 3000
+300`; the audit ran with an equivalent scratch harness on the same libretro
+builds, whose counts the committed tool reproduces to 21 instructions per
+frame (Soukoban 2,162,692 against 2,162,713).
+
+Findings at `356b5d0` against `d18e8a6`:
+- Mega Drive: all 50 faster, by 15.6% (Virtua Racing) to 28.3% (Williams
+  Arcade's Greatest Hits).
+- Master System, Game Gear, SG-1000: 143 of 150 faster (means −2.31%,
+  −2.17% and −2.08%), but seven slower: SG-1000 Championship Lode Runner
+  +0.93%, Soukoban +0.82%, The Castle +0.66%, Gulkave +0.49% and Sega Flipper
+  +0.41%, Master System Gauntlet +0.35%, Game Gear Mortal Kombat II +0.29%.
+- Cause, from callgrind's per-instruction costs (`--dump-instr=yes`): since
+  `5ab034c`, `Sms::run_frame`'s Z80 loop ran 36 instead of 34 of its own
+  instructions per Z80 instruction. The loop took the pending sound write
+  (`audio_write.take()`) and kept it across the sound chips' catch-up, and
+  with the larger band-limited step inlined there, the register allocator
+  spilled the write's two bytes to the stack before the test, on every
+  instruction (Soukoban: 13,881 instructions a frame, +27,500 host
+  instructions). ARM64 counts of these games did not change with `5ab034c`
+  (Soukoban 1,912,038 at `8fae1ed` and `356b5d0`); the fix lowers both.
+
+Changes:
+- `b892721` tooling (`scripts/arm-count.sh`, `tests/arm_count.c`,
+  DIAGNOSTICS.md): `ARCH=host` counts the host's instructions under callgrind,
+  inside the harness's new `arm_count_window`; runs for several ROMs may go in
+  parallel.
+- `9fb92ad` Master System, Game Gear and SG-1000 scheduler
+  (`src/sms/mod.rs`): the loop only tests whether a write is pending, with no
+  store on the usual path, and `Sms::sound_write` takes the write after the
+  catch-up. A first version that moved the write path out of line also fixed
+  the seven but made Pacar, with 755 sound writes a frame, 1.5% slower; this
+  one keeps the path inline.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `BASE=356b5d0 bash scripts/check-exact.sh <folder> 3000` on the commercial Master System, Game Gear and SG-1000 sets and the 65 homebrew Master System ROMs; `STATE_EVERY=7` on the Game Gear set over 2000 frames | 215 of 215 identical on every frame (picture, audio, `SAVE_RAM`, `SYSTEM_RAM`, `VIDEO_RAM`); 50 of 50 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (as in the entry below) | 200 of 200 hashes match. |
+| Host instructions per frame of all 150 8-bit games, frames 3000 to 3299 | Every game faster than at both revisions. Against `356b5d0`: Master System −0.46% to −1.44% (mean −0.94%), Game Gear −0.90% to −2.73% (mean −1.17%), SG-1000 −0.67% to −3.22% (mean −1.57%); against `d18e8a6` the means are −3.23%, −3.32% and −3.62%. The seven, against `d18e8a6`: Lode Runner −2.31%, Soukoban −2.37%, The Castle −2.28%, Gulkave −2.38%, Sega Flipper −2.19%, Gauntlet −0.34%, Mortal Kombat II −2.36%; Pacar −2.01%. |
+| `NDK=<r30> BASE=356b5d0 bash scripts/arm-count.sh <rom> 3000 30` (ARM64, frames 3000 to 3029) | Pacar −0.29%, Soukoban −1.42%, Bomb Jack −0.47%, Master System Sonic −0.44%, Gauntlet −0.31%, Game Gear Mortal Kombat II −1.38%, Sonic Chaos −0.45%. Instruction counts, not device timings. |
+| `bash scripts/check.sh` at `9fb92ad` | Baseline passed: formatting, Clippy (all targets and features), 247 default and 315 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: no build, export or option change. |
+
 ### 2026-12-15 · Mega Drive frame cost down 30% with identical output (M14k)
 
 Scope: full speed on RetroPal's low-end phones and TV boxes, with changes
