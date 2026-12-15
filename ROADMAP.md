@@ -391,7 +391,7 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - The YM2413 sine sweep now passes. Check envelopes, rhythm channels and instrument changes in music and compare timing before adjusting thresholds.
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
-   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with homebrew ROMs (2026-12-11), a Mega Drive frame takes 3.3 to 3.5 times GPGX's and a Master System frame 2.4 to 2.6 times. The 2026-12-05 figures, about 2.2 and 5 times, came from Apple silicon and commercial games, before the Master System's `Sms::access` change and Mode 4 renderer (2026-12-10 review follow-ups), so compare ratios only on one host.
+   - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, after five exact speed-ups), a Mega Drive frame takes 2.0 to 2.4 times GPGX's and a Master System, Game Gear or SG-1000 frame 1.5 to 2.0 times. Earlier figures (3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -407,6 +407,95 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-15 · Mega Drive frame cost down 30% with identical output (M14k)
+
+Scope: full speed on RetroPal's low-end phones and TV boxes, with changes
+that hold for every game and stay interpreters (the App Store allows no JIT,
+and Google Play's 16 KB page rule already holds for the shipped libraries).
+Test set: the 200 commercial cartridges RetroPal keeps for Blastcore in its
+private `test-media/Blastcore` (50 each of Mega Drive, Master System, Game
+Gear and SG-1000). Host: Linux x86-64 with 4 CPUs, Rust 1.100.1. No C ABI,
+build, export, core option or save-state format changed.
+
+Baseline against GPGX `51348f6` (`bash scripts/sweep-gpgx.sh <folder> 10000
+<tag>`, 10,000 frames under `core_diff`'s controller script, at `d18e8a6`;
+identical means every frame matched):
+
+| System (50 ROMs each) | Identical | Video | Audio | RAM | `gpgx-parity` build: identical, video, audio, RAM |
+| --- | --- | --- | --- | --- | --- |
+| Mega Drive | 23 | 44 | 25 | 40 | 49, 50, 49, 50 |
+| Master System | 19 | 24 | 20 | 21 | 43, 50, 43, 50 |
+| Game Gear | 29 | 32 | 33 | 29 | 50, 50, 50, 50 |
+| SG-1000 | 18 | 20 | 20 | 19 | 49, 50, 49, 50 |
+
+A `gpgx-parity` build reproduces GPGX's known deviations, so every one of the
+200 games matches GPGX in video and memory on all 10,000 frames, and every
+difference of the normal build in those two outputs comes from the documented
+deliberate differences. Nine games still differ in audio alone: Master System
+`After Burner` (`a=22@1312`), `Aztec Adventure` (`a=214@81`), `Captain Silver`
+(`a=3@1183`), `Galactic Protector` (`a=6@3721`), `Megumi Rescue` (`a=29@282`),
+`Shinobi` (`a=5@790`) and `SpellCaster` (`a=2@4287`), SG-1000 `Q-bert`
+(`a=845@418`, item 4 below) and Mega Drive `David Robinson's Supreme Court`
+(`a=1@6043`). No ROM failed or timed out.
+
+Changes, each its own commit:
+- `3e5a599` Mega Drive bus (`src/genesis/{cart,mod,svp}.rs`): the 68000's
+  reads and writes of work RAM, and its reads of cartridge pages that hold
+  plain ROM through a linear mapping, skip the full address decode. The
+  cartridge keeps each 64 KiB page's ROM offset, rebuilt when a mapper
+  register, the SRAM switch, a reset or a state load changes the mapping;
+  pages that a board, SRAM, the SVP or a Mega-CD decodes first stay on the
+  full path. Debug builds compare every fast read with the full decode, and
+  `the_fast_read_table_follows_every_mapper` walks the table through the
+  mappers and boards.
+- `4ba7ac0` YM2612 (`src/chips/ym2612.rs`): a channel borrows its state
+  instead of copying it, works out its tremolo once, and writes its feedback,
+  memory and phases once; the SSG-EG pass runs only while an operator has
+  SSG-EG on.
+- `53ae4c7` Mega Drive scheduler (`src/cpu/m68000.rs`, `src/genesis/mod.rs`):
+  once the scheduler has found that the next step is an instruction, it runs
+  it through `M68000::step_instruction` instead of testing for a halt, a
+  trace, an interrupt and a stop again, skips the idle test, and works out
+  the line's base time once per run.
+- `d8cb8b8` Mega Drive Z80 (`src/genesis/mod.rs`): its reads and writes of its
+  own RAM take an inline fast path (trace builds keep the full write path for
+  its watch hook); the Z80 loop tests BUSREQ and RESET once per run, since only
+  the 68000 changes them; a YM2612 status read works out its time once; the
+  68000 scheduler stores an interrupt's E-clock reference only on the steps
+  that can acknowledge one.
+- `8fae1ed` CPU cores (`src/cpu/{m68000,z80}.rs`): the 68000 decoder is
+  inlined into the scheduler's instruction step, with an out-of-line copy for
+  `step`, and the Z80's `exec` and `exec_main` into its `step`; called once per
+  instruction, they saved and restored most registers each time.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `BASE=d18e8a6 bash scripts/check-exact.sh <folder> 3000` after each commit, on the 50 commercial and 62 homebrew Mega Drive ROMs; after `8fae1ed` also on the commercial Master System, Game Gear and SG-1000 sets and the 65 homebrew Master System ROMs | Identical on every frame (picture, audio, `SAVE_RAM`, `SYSTEM_RAM`, `VIDEO_RAM`) each time: 112 of 112, and 377 of 377 after `8fae1ed`. |
+| `STATE_EVERY=7 BASE=d18e8a6 bash scripts/check-exact.sh <commercial Mega Drive> 2000` after `3e5a599`, `53ae4c7`, `d8cb8b8` and `8fae1ed` | 50 of 50 identical with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (`scripts/probe_blastcore.py`'s method: `core_hash`, `CONTROLS=auto SEED=1 STATE_EVERY=300`, the 200 ROMs) against `docs/measurements/blastcore-600-frame-traces.txt` | 200 of 200 hashes match after each commit. |
+| Host instructions per frame (`valgrind --tool=callgrind --toggle-collect=retro_run tests/core_bench`, 200 frames, RGB565 output, which costs about 3.6% of a frame that RetroPal does not pay because it takes XRGB8888) | Sonic 2: `d18e8a6` 11.45 M → `3e5a599` 10.11 M → `4ba7ac0` 9.50 M → `53ae4c7` 9.09 M → `d8cb8b8` 8.44 M → `8fae1ed` **8.01 M** (−30%). `8fae1ed` alone: Master System Sonic −1.2%, Game Gear Sonic Chaos −1.9%, SG-1000 Bomb Jack −3.6%. The library grew 17 KB. |
+| `CPU_TIME=1 tests/core_bench <core> <rom> 3000` (Blastcore with XRGB8888 as in RetroPal, GPGX with `FMT=rgb565`, its own format), one run each on an idle host | CPU milliseconds per frame with video, `d18e8a6` → `8fae1ed` (GPGX): Sonic 2 1.077 → **0.842** (0.398); Gunstar Heroes 1.045 → **0.790** (0.393); Streets of Rage 2 1.234 → **0.937** (0.477); Comix Zone 1.198 → **0.966** (0.442); Contra: Hard Corps 0.907 → **0.734** (0.327); Phantasy Star IV 0.907 → **0.772** (0.322); Master System Sonic 0.216 → **0.203** (0.112); Game Gear Sonic Chaos 0.256 → **0.251** (0.127); SG-1000 Bomb Jack 0.210 → **0.195** (0.129). A Mega Drive frame now costs 2.0 to 2.4 times GPGX's on this host (2.3 to 2.8 before) and an 8-bit frame 1.5 to 2.0 times. Timings from one x86-64 host; ARM devices are measured in T6. |
+| `cargo +stable test --locked --offline --all-features --lib` and Clippy with all features and with none after each commit; the Slice A commit also on its own | 315 passed (314 before the new mapper test); Clippy clean. |
+| `bash scripts/check.sh` at `8fae1ed` | Baseline passed: formatting, Clippy (all targets and features), 247 default and 315 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: no build, export or option change; RetroPal's libraries are rebuilt when it moves its pin. |
+
+Findings for later slices:
+- RetroPal's frontend accepts any pixel format the core asks for, so Blastcore
+  hands it XRGB8888 without converting it; `core_bench` with `FMT=rgb565`
+  includes a conversion RetroPal does not pay.
+- Rust's `armv7-linux-androideabi` target is VFPv3-D16 without NEON, unlike
+  the NDK's armeabi-v7a default since r21, so the 32-bit ARM library (the
+  lowest-end TV boxes) has no vector code: 152 vector instructions against
+  about 1,500 when built with NEON. `-C target-feature=+neon` is being phased
+  out for that target (Rust 1.100 warns it will become an error); Rust's
+  `thumbv7neon-linux-androideabi` target is the supported route, but every
+  build environment, RetroPal's included, would need it installed. RetroPal's
+  minimum is Android 7.0 (API 24), and the NDK documents NEON on every device
+  that shipped with API 21 or later.
+- In Sonic Chaos (Game Gear) 30% of a frame is the PSG's band-limited steps
+  (`Blip::set`): with a tone near the top of its range, the output changes
+  several times per sample.
 
 ### 2026-12-14 · RetroPal ships Android libraries of `0198c3c`
 
