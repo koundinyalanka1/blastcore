@@ -1,0 +1,112 @@
+/* Static libretro harness for scripts/arm-count.sh, which counts the ARM
+ * instructions a window of frames executes under qemu-user. The core is
+ * linked in as a static library, so the program needs no dynamic linker and
+ * runs as it is under qemu-aarch64 or qemu-arm.
+ * Usage: arm_count rom warm state [frames]
+ * Without the state file, runs `warm` frames from power-on under core_bench's
+ * controller script and saves the state there. With it, loads it and runs
+ * `frames` frames (default 30) more of the script between two calls of
+ * arm_count_mark, the markers tests/tb_count.c counts between.
+ * XRGB8888 video, as RetroPal asks for; FMT=rgb565 asks for 16-bit video.
+ * Optional, outside the baseline.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct game_info { const char *path; const void *data; size_t size; const char *meta; };
+
+void retro_set_environment(bool (*)(unsigned, void *));
+void retro_set_video_refresh(void (*)(const void *, unsigned, unsigned, size_t));
+void retro_set_audio_sample(void (*)(int16_t, int16_t));
+void retro_set_audio_sample_batch(size_t (*)(const int16_t *, size_t));
+void retro_set_input_poll(void (*)(void));
+void retro_set_input_state(int16_t (*)(unsigned, unsigned, unsigned, unsigned));
+void retro_init(void);
+bool retro_load_game(const struct game_info *);
+void retro_run(void);
+size_t retro_serialize_size(void);
+bool retro_serialize(void *, size_t);
+bool retro_unserialize(const void *, size_t);
+
+static unsigned pad;
+static int want_format = 1; /* 1=XRGB8888, 2=RGB565 */
+
+static bool env(unsigned cmd, void *data) {
+    switch (cmd) {
+    case 10: return *(int *)data == want_format; /* SET_PIXEL_FORMAT */
+    case 51 | 0x10000: return true; /* GET_INPUT_BITMASKS */
+    case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
+    case 47 | 0x10000: *(int *)data = 3; return true; /* GET_AUDIO_VIDEO_ENABLE */
+    default: return false; /* GET_VARIABLE included: default options */
+    }
+}
+static void video(const void *d, unsigned w, unsigned h, size_t p) { (void)d; (void)w; (void)h; (void)p; }
+static void sample(int16_t l, int16_t r) { (void)l; (void)r; }
+static size_t batch(const int16_t *d, size_t n) { (void)d; return n; }
+static void poll(void) {}
+static int16_t input(unsigned port, unsigned dev, unsigned idx, unsigned id) {
+    (void)idx;
+    if (port || dev != 1) return 0;
+    if (id == 256) return (int16_t)pad;
+    return id < 16 && (pad >> id & 1);
+}
+/* core_bench's script: Start every two seconds, then right and buttons. */
+static void controls(unsigned i) {
+    pad = i > 200 && i % 120 < 5 ? 1u << 3 : 0;
+    if (i > 600) pad = 1u << 7 | (i / 30 % 2 ? 1u << 8 : 1u << 0);
+}
+
+/* tb_count toggles counting each time this runs. */
+__attribute__((noinline)) void arm_count_mark(void) { __asm__ volatile(""); }
+
+static void *slurp(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    long n = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+    void *p = n > 0 ? malloc((size_t)n) : NULL;
+    bool ok = p && !fseek(f, 0, SEEK_SET) && fread(p, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!ok) { fprintf(stderr, "cannot read %s\n", path); exit(2); }
+    *len = (size_t)n;
+    return p;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "usage: %s rom warm state [frames]\n", argv[0]); return 2; }
+    if (getenv("FMT") && !strcmp(getenv("FMT"), "rgb565")) want_format = 2;
+    size_t len;
+    void *rom = slurp(argv[1], &len);
+    if (!rom) { perror(argv[1]); return 2; }
+    long warm = strtol(argv[2], NULL, 10);
+    long frames = argc > 4 ? strtol(argv[4], NULL, 10) : 30;
+    retro_set_environment(env);
+    retro_set_video_refresh(video);
+    retro_set_audio_sample(sample);
+    retro_set_audio_sample_batch(batch);
+    retro_set_input_poll(poll);
+    retro_set_input_state(input);
+    retro_init();
+    struct game_info game = {argv[1], rom, len, NULL};
+    if (!retro_load_game(&game)) { fprintf(stderr, "load failed: %s\n", argv[1]); return 2; }
+    size_t size = retro_serialize_size(), got;
+    void *state = slurp(argv[3], &got);
+    if (!state) {
+        state = malloc(size);
+        for (long i = 0; i < warm; i++) { controls((unsigned)i); retro_run(); }
+        FILE *f = fopen(argv[3], "wb");
+        if (!state || !retro_serialize(state, size) || !f || fwrite(state, 1, size, f) != size ||
+            fclose(f)) {
+            fprintf(stderr, "cannot save %s\n", argv[3]);
+            return 2;
+        }
+        return 0;
+    }
+    if (got != size || !retro_unserialize(state, got)) { fprintf(stderr, "cannot load %s\n", argv[3]); return 2; }
+    arm_count_mark();
+    for (long i = 0; i < frames; i++) { controls((unsigned)(warm + i)); retro_run(); }
+    arm_count_mark();
+    return 0;
+}

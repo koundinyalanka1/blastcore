@@ -447,6 +447,34 @@ FMT=rgb565 CPU_TIME=1 PAIR=target/before.so \
   target/core_bench target/release/libblastcore.so rom.bin 1200
 ```
 
+### Counting ARM instructions (`scripts/arm-count.sh`)
+
+The low-end phones and TV boxes RetroPal targets have in-order ARM cores,
+whose frame time follows the instruction count more closely than an x86
+host's does: a loop that the compiler vectorizes with NEON can save a quarter
+of an ARM frame and nothing measurable on x86. `scripts/arm-count.sh` builds
+the core as RetroPal does for Android (`aarch64-linux-android`, or
+`armv7-linux-androideabi` with `ARCH=a32`), links it statically into
+`tests/arm_count.c` with the NDK's clang, and runs it under qemu-user. It
+plays `warm` frames (default 3000) of `core_bench`'s controller script, saves a
+state, then counts every instruction of the next `frames` frames (default
+30) from that state, the core and the C library alike, from qemu's `in_asm`
+and `exec` logs (`tests/tb_count.c`). `BASE` measures another revision too,
+built once from a clean export, and prints the change. Counting takes about a
+second per frame. Linux only; it needs `qemu-user`, the NDK (`NDK`, else
+`ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`) and the Rust Android targets.
+
+```sh
+sudo apt-get install qemu-user
+NDK=~/Android/Sdk/ndk/<version> BASE=HEAD~1 bash scripts/arm-count.sh rom.gg 300 20
+ARCH=a32 NDK=~/Android/Sdk/ndk/<version> bash scripts/arm-count.sh rom.bin
+```
+
+An instruction count is not a frame time: it does not weigh cache misses,
+branch mispredictions or the cost of each instruction, so confirm a large
+change on a device. The count is exact for a given build, so it compares
+builds without the noise of host timing.
+
 ## Typical workflow
 
 1. Sweep, then pick the ROM whose first differing frame is earliest, in RAM
