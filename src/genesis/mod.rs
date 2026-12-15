@@ -1339,6 +1339,8 @@ impl Genesis {
         // past `target`, so before the next line raises its own interrupts
         // (GPGX `m68ki_set_sr`).
         let mut sr_irq = false;
+        // Only `run_frame` moves to another line.
+        let line_mclk = self.frame_line as i64 * LINE_MCLK as i64;
         while self.cpu_mclk < target || std::mem::take(&mut sr_irq) {
             let held = self.hw.irq_hold.take();
             self.hw.irq_delaying = held.is_some();
@@ -1371,14 +1373,15 @@ impl Genesis {
                 start
             };
             // Avoid u32 wrap across frame_line == 0 when `prev_start` came from the previous line.
-            self.hw.irq_mclk = self.frame_line as i64 * LINE_MCLK as i64 + at as i32 as i64;
+            self.hw.irq_mclk = line_mclk + at as i32 as i64;
             (self.prev_start, self.prev_ipl) = if fetch { (start, ipl) } else { (0, 0xff) };
             if held.is_some() && fetch {
                 // GPGX takes the delayed interrupt with the E-clock phase of
                 // the instruction it let through.
                 self.prev_ipl = self.hw.vdp.ipl();
             }
-            if held.is_none() && self.cpu.is_idle() {
+            // A CPU about to run an instruction is never idle.
+            if held.is_none() && !fetch && self.cpu.is_idle() {
                 let rem = target - self.cpu_mclk;
                 self.cpu.total_cycles += u64::from(rem.div_ceil(7));
                 self.cpu_mclk = target;
@@ -1390,7 +1393,13 @@ impl Genesis {
                 z80_ctl: None,
                 z80: false,
             };
-            let c = self.cpu.step(&mut bus).max(4);
+            // Nothing since `fetch` was computed changes the CPU's state.
+            let c = if fetch {
+                self.cpu.step_instruction(&mut bus)
+            } else {
+                self.cpu.step(&mut bus)
+            };
+            let c = c.max(4);
             // Only an instruction spanning the next refresh can defer it.
             // The variable part never exceeds the instruction's own cycles.
             let elapsed = c * 7;

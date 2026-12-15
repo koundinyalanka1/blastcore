@@ -704,26 +704,46 @@ impl M68000 {
             } else if self.stopped {
                 self.cycles = 4;
             } else {
-                // Capture T before execution; any exception raised during the
-                // instruction (illegal, privilege, trap, address error) clears
-                // `trace_pending` via `exception()` / `address_error()`.
-                self.trace_pending = self.sr & 0x8000 != 0;
-                self.inst_pc = self.pc;
-                let result = self.fetch(bus).and_then(|op| {
-                    self.ir = op as u16;
-                    bus.opcode(op as u16);
-                    self.cycles += 4;
-                    self.execute(bus, op as u16)
-                });
-                if let Err(e) = result {
-                    self.address_error(bus, e);
-                } else if self.halted {
-                    self.trace_pending = false;
-                }
+                self.instruction(bus);
             }
         }
         self.total_cycles += u64::from(self.cycles);
         self.cycles
+    }
+
+    /// [`M68000::step`] for a caller that has found
+    /// [`M68000::next_is_instruction`] true and changed nothing since: the
+    /// same instruction, without testing again for a halt, a trace, an
+    /// interrupt or a stop.
+    #[inline]
+    pub fn step_instruction<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
+        debug_assert!(self.next_is_instruction());
+        self.cycles = 0;
+        // `step` keeps the level it compared, for the next edge test.
+        self.ipl_prev = self.ipl & 7;
+        self.instruction(bus);
+        self.total_cycles += u64::from(self.cycles);
+        self.cycles
+    }
+
+    #[inline(always)]
+    fn instruction<B: M68kBus>(&mut self, bus: &mut B) {
+        // Capture T before execution; any exception raised during the
+        // instruction (illegal, privilege, trap, address error) clears
+        // `trace_pending` via `exception()` / `address_error()`.
+        self.trace_pending = self.sr & 0x8000 != 0;
+        self.inst_pc = self.pc;
+        let result = self.fetch(bus).and_then(|op| {
+            self.ir = op as u16;
+            bus.opcode(op as u16);
+            self.cycles += 4;
+            self.execute(bus, op as u16)
+        });
+        if let Err(e) = result {
+            self.address_error(bus, e);
+        } else if self.halted {
+            self.trace_pending = false;
+        }
     }
 
     fn interrupt<B: M68kBus>(&mut self, bus: &mut B, level: u8) {
