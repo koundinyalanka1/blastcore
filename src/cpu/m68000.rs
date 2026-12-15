@@ -81,7 +81,7 @@ const N: u16 = 8;
 const X: u16 = 16;
 const SR_MASK: u16 = 0xa71f;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct AddressError {
     addr: u32,
     write: bool,
@@ -89,12 +89,17 @@ struct AddressError {
     not_inst: bool,
 }
 
-type R<T> = Result<T, AddressError>;
+/// An address error, whose details are in [`M68000::fault`]. Being empty,
+/// it leaves `R<u32>` and `R<Op>` eight bytes, returned in a register.
+#[derive(Clone, Copy, Debug)]
+struct Fault;
+
+type R<T> = Result<T, Fault>;
 
 #[derive(Clone, Copy)]
 enum Op {
-    D(usize),
-    A(usize),
+    D(u8),
+    A(u8),
     M(u32),
     I(u32),
 }
@@ -116,6 +121,10 @@ pub struct M68000 {
     inst_pc: u32,
     trace_pending: bool,
     cycles: u32,
+    /// The address error being raised, from where it is found to where
+    /// [`M68000::address_error`] stacks it. Not saved: no state is saved
+    /// in between.
+    fault: AddressError,
     /// Total CPU cycles executed since power-on.
     pub total_cycles: u64,
     /// A `base_cycles` trial: in a `gpgx-parity` build its address errors
@@ -251,27 +260,30 @@ impl M68000 {
         Ok(())
     }
 
-    fn align(&self, addr: u32, write: bool) -> R<()> {
+    fn align(&mut self, addr: u32, write: bool) -> R<()> {
         if addr & 1 != 0 {
-            Err(AddressError {
-                addr,
-                write,
-                program: false,
-                not_inst: false,
-            })
+            self.raise(addr, write, false)
         } else {
             Ok(())
         }
     }
 
+    /// Raises an address error at `addr`, outside the instruction stream.
+    #[cold]
+    fn raise<T>(&mut self, addr: u32, write: bool, program: bool) -> R<T> {
+        self.fault = AddressError {
+            addr,
+            write,
+            program,
+            not_inst: false,
+        };
+        Err(Fault)
+    }
+
+    #[inline(always)]
     fn fetch<B: M68kBus>(&mut self, bus: &mut B) -> R<u32> {
         if self.pc & 1 != 0 {
-            return Err(AddressError {
-                addr: self.pc,
-                write: false,
-                program: true,
-                not_inst: false,
-            });
+            return self.raise(self.pc, false, true);
         }
         let v = bus.read16(self.pc & 0xff_ffff);
         self.pc = self.pc.wrapping_add(2);
@@ -296,6 +308,7 @@ impl M68000 {
 
     // ------------------------------------------------- effective addresses
 
+    #[inline(always)]
     fn ea_time(mode: u16, reg: u16, long: bool) -> u32 {
         let t = match mode {
             0 | 1 => 0,
@@ -337,8 +350,8 @@ impl M68000 {
     fn ea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<Op> {
         let r = reg as usize;
         Ok(match mode {
-            0 => Op::D(r),
-            1 => Op::A(r),
+            0 => Op::D(reg as u8),
+            1 => Op::A(reg as u8),
             2 => Op::M(self.a[r]),
             3 => {
                 let a = self.a[r];
@@ -380,15 +393,14 @@ impl M68000 {
     #[inline]
     fn read_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32) -> R<u32> {
         Ok(match op {
-            Op::D(r) => self.d[r] & mask(sz),
-            Op::A(r) => self.a[r] & mask(sz),
-            Op::M(a) => self.rd(bus, a, sz).map_err(|mut e| {
+            Op::D(r) => self.d[r as usize] & mask(sz),
+            Op::A(r) => self.a[r as usize] & mask(sz),
+            Op::M(a) => self.rd(bus, a, sz).inspect_err(|_| {
                 if !cfg!(feature = "gpgx-parity") {
                     self.read_fault(a, sz);
                     // PC-relative operands use the program function code.
-                    e.program = matches!(self.ir & 0x3f, 0x3a | 0x3b);
+                    self.fault.program = matches!(self.ir & 0x3f, 0x3a | 0x3b);
                 }
-                e
             })?,
             Op::I(v) => v,
         })
@@ -420,8 +432,11 @@ impl M68000 {
 
     fn write_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32, v: u32) -> R<()> {
         match op {
-            Op::D(r) => self.d[r] = (self.d[r] & !mask(sz)) | (v & mask(sz)),
-            Op::A(r) => self.a[r] = v,
+            Op::D(r) => {
+                let r = r as usize;
+                self.d[r] = (self.d[r] & !mask(sz)) | (v & mask(sz));
+            }
+            Op::A(r) => self.a[r as usize] = v,
             Op::M(a) => self.wr(bus, a, sz, v)?,
             Op::I(_) => {}
         }
@@ -439,26 +454,22 @@ impl M68000 {
         second: bool,
     ) -> R<(Op, u32)> {
         let op = self.ea(bus, if predec { 4 } else { 3 }, reg, sz)?;
-        let value = self.read_op(bus, op, sz).map_err(|mut e| {
+        let value = self.read_op(bus, op, sz).inspect_err(|_| {
             if !cfg!(feature = "gpgx-parity") {
                 self.pc = self.pc.wrapping_add(2);
                 self.cycles += if predec { 6 } else { 4 };
                 if second {
                     self.cycles += sz * 2;
                 }
+                let addr = self.fault.addr;
                 if predec && sz == 4 {
                     // Low word first, before committing the full decrement.
-                    self.a[reg as usize] = e.addr.wrapping_add(4);
-                    e.addr = e.addr.wrapping_add(2);
+                    self.a[reg as usize] = addr.wrapping_add(4);
+                    self.fault.addr = addr.wrapping_add(2);
                 } else if !predec {
-                    self.a[reg as usize] = if second {
-                        e.addr
-                    } else {
-                        e.addr.wrapping_add(2)
-                    };
+                    self.a[reg as usize] = if second { addr } else { addr.wrapping_add(2) };
                 }
             }
-            e
         })?;
         Ok((op, value))
     }
@@ -587,20 +598,21 @@ impl M68000 {
             let new_pc = self.rd(bus, vector * 4, 4)?;
             self.jump(new_pc)
         })();
-        r.map_err(|mut e| {
-            e.not_inst = true;
-            e
+        r.inspect_err(|_| {
+            self.fault.not_inst = true;
         })
     }
 
     fn trap<B: M68kBus>(&mut self, bus: &mut B, vector: u32, cycles: u32) {
         self.cycles += cycles;
-        if let Err(e) = self.exception(bus, vector) {
-            self.address_error(bus, e);
+        if self.exception(bus, vector).is_err() {
+            self.address_error(bus);
         }
     }
 
-    fn address_error<B: M68kBus>(&mut self, bus: &mut B, e: AddressError) {
+    /// Stacks the address error in [`M68000::fault`] and takes its vector.
+    fn address_error<B: M68kBus>(&mut self, bus: &mut B) {
+        let e = self.fault;
         self.trace_pending = false;
         // 50 cycles after those the instruction used before the access that
         // faulted (MAME's microcoded 68000 takes 58 to 80 in all). GPGX takes
@@ -652,12 +664,7 @@ impl M68000 {
     /// Transfer control; an odd target faults while prefetching it.
     fn jump(&mut self, pc: u32) -> R<()> {
         if pc & 1 != 0 {
-            return Err(AddressError {
-                addr: pc,
-                write: false,
-                program: true,
-                not_inst: false,
-            });
+            return self.raise(pc, false, true);
         }
         self.pc = pc;
         Ok(())
@@ -770,8 +777,8 @@ impl M68000 {
             self.cycles += 4;
             self.execute(bus, op as u16)
         });
-        if let Err(e) = result {
-            self.address_error(bus, e);
+        if result.is_err() {
+            self.address_error(bus);
         } else if self.halted {
             self.trace_pending = false;
         }
@@ -789,9 +796,9 @@ impl M68000 {
             let new_pc = self.rd(bus, vector * 4, 4)?;
             self.jump(new_pc)
         })();
-        if let Err(mut e) = r {
-            e.not_inst = true;
-            self.address_error(bus, e);
+        if r.is_err() {
+            self.fault.not_inst = true;
+            self.address_error(bus);
         }
     }
 
@@ -1517,15 +1524,14 @@ impl M68000 {
         to_regs: bool,
     ) -> R<()> {
         self.movem_transfer(bus, op, mode, reg, to_regs)
-            .map_err(|mut e| {
+            .inspect_err(|_| {
                 if !cfg!(feature = "gpgx-parity") {
-                    e.program = mode == 7 && matches!(reg, 2 | 3);
+                    self.fault.program = mode == 7 && matches!(reg, 2 | 3);
                     // MOVEM has fetched its mask and prefetched one further
                     // word before the first transfer in either direction.
                     self.pc = self.pc.wrapping_add(2);
                     self.cycles = 12 + Self::movem_time(mode, reg);
                 }
-                e
             })
     }
 

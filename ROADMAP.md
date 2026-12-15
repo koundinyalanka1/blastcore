@@ -408,6 +408,42 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · 68000 operand results returned in registers (M14k)
+
+Scope: a game-neutral cut in the cost of every 68000 operand, with
+identical output. Each bus access, operand and instruction step returns a
+`Result` whose error carried the address error's details: the address,
+read or write, the function code and the instruction flag. That made an
+operand's result 16 bytes, which the ARM64 build returned through memory,
+and every step passed the details up. `fetch` and `ea_time`, called from
+most handlers, were also not always inlined.
+
+Changes (`src/cpu/m68000.rs`):
+- The error is now an empty `Fault`. `raise` stores the details in a new
+  field, `M68000::fault`, where `address_error` reads them to stack the
+  frame. An operand's result shrinks from 16 to 8 bytes and a step's from 8
+  to 1, both returned in a register. The adjustments made on the way up (a
+  PC-relative read's function code, a paired read's address, the exception
+  flag, MOVEM's function code) now change the field. It is not saved: no
+  state is saved between a fault and its stacking.
+- `Op` keeps its register numbers as bytes.
+- `fetch` and `ea_time` are always inlined.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `SST_M68000=local-media/m68000-tests/v1 cargo +stable test --locked --offline --release --lib m68000_vectors -- --ignored --nocapture` | 261,894 of 261,894 ordinary cases in state and cycles and 55,606 of 55,606 address-error cases, each stacking the frame from the new field. Optional local media. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1` over 3000 frames; `STATE_EVERY=7` over 2000 frames | 112 of 112 identical on every frame, 112 of 112 with every frame's state identical, 112 of 112 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe | 200 of 200 hashes match. |
+| `ARCH=host BASE=c00a6f4 bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −1.79% (Road Rash II −3.70% to Super League −0.32%), homebrew mean −1.96% (errorrush −4.36% to goplanes −0.30%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `c00a6f4`, on all 112 Mega Drive ROMs | Every game fewer, none more: commercial mean −2.42% (Fatal Labyrinth −5.49% to NFL 98 −0.51%), homebrew mean −2.43% (asciiwar −6.20% to downforce −0.30%). Gunstar Heroes −3.91%, Castlevania −3.53%, Road Rash II −3.39%, Streets of Rage 2 −2.94%, Sonic 2 −2.85%, Mickey Mania −2.55%, Phantasy Star IV −1.41%. Instruction counts, not device timings. |
+| The same with only the two inline attributes | Castlevania, Sonic 2 and Road Rash II 0.19% to 0.27% fewer instructions: the compact result gives most of the gain. |
+| `size` of the ARM64 count program | Code 2,671,534 bytes at `c00a6f4`, 2,668,546 with this change. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 255 default and 323 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here, and the Mega-CD's sub 68000 runs this same CPU code; no build, export or option change. |
+
+Remaining limitation: the operand lookup, `ea`, is still a call for every
+instruction that takes an effective address.
+
 ### 2026-12-15 · Speed against GPGX measured again (M14k)
 
 Scope: the cost of a frame against Genesis Plus GX after the wait-loop skip
