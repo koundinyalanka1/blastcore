@@ -408,6 +408,58 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · YM2612 synthesis with folded tables and one operator network per algorithm (M14k)
+
+Scope: a game-neutral speed-up with identical output. After the 68000, the
+YM2612 cost the most on ARM64: 1.64 million instructions a frame in
+Castlevania: Bloodlines (frames 3000 to 3029), a fifth of the frame. Each
+operator looked up the log-sine and exponential ROMs in several steps, chose its
+inputs with a run-time match on the algorithm, and each envelope step worked
+out its rate again from the registers. Method as in the entry below.
+
+Changes (`src/chips/ym2612.rs`):
+- The two ROMs are folded into one table each, built once: the log-sine of
+  all 1,024 phases with the sign in bit 0, and the signed output of every
+  total attenuation below 0xd00. An operator's output is an addition and two
+  reads; attenuations from 0x340, which the ROMs turn into 0, fall past the
+  second table's end. The YM2413 reads the same tables through `op_out`.
+- One copy of the operator network for each of the eight algorithms (a
+  const generic), chosen once per channel and sample.
+- Each operator's four envelope rates are kept and worked out again with the
+  phase increments when a frequency, block, detune, multiple, key-scale or
+  rate register changes (writes to `$50` to `$8F` now also mark them). They
+  are not saved: loading a state works them out again. An envelope step of 0
+  leaves the level as it is.
+- A channel whose four envelopes are all off is silent: its outputs and its
+  next MEM value are 0, without running the network; its phases still
+  advance. An envelope turns off only at attenuation 0x3ff, so a state load
+  sets that level on operators whose envelope is off, which only a damaged
+  state can contradict.
+
+Silent channels are common: of the channel samples in 3,000 frames, 69% have
+every envelope off in Road Rash II, 59% in Sonic & Knuckles and Paddle
+Fighter, 57% in Streets of Rage 2, 38% in Columns, 13% in Alex Kidd in the
+Enchanted Castle and 1.6% in Mickey Mania (a scratch build that counted
+them, not committed). Two other tests did worse on ARM64. Working out all
+four attenuations first and skipping the channel when each is at least
+0x340 made Castlevania 1.17% slower and Road Rash II no faster. Testing each
+operator's attenuation before its output made Castlevania 0.07% slower and
+Road Rash II 0.99% faster; the envelope test kept costs Castlevania 0.02%
+and saves Road Rash II 1.50%.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib ym2612` | 14 tests pass, three new: `folded_tables_give_the_rom_lookups` compares every phase with every attenuation either chip passes against the ROM lookups; `cached_phase_increments_and_rates_follow_every_register_write` compares the kept rates and increments with fresh ones after each of thousands of random writes; `an_envelope_loaded_off_is_silent` loads a state with an envelope off at 0x100. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs and the 50 commercial Master System ROMs; `STATE_EVERY=7` on the Mega Drive sets over 2000 frames; `HASH_STATE=1`, which also hashes each frame's save state, on the Mega Drive sets over 3000 frames | 162 of 162 identical on every frame; 112 of 112 with a state saved and loaded every 7 frames; 112 of 112 with every frame's state identical. |
+| RetroPal's 600-frame trace probe (as in the entries below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=222b68d bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −6.09% (Mickey Mouse - Minnie's Magical Adventure 2 −9.68% to Earthworm Jim −1.79%), homebrew mean −5.61% (pingouinbleu −9.85% to gravitypig −2.47%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `222b68d` | Phantasy Star IV −8.66%, Castlevania −6.23%, Gunstar Heroes −5.48%, Sonic 2 −5.40%, Mickey Mania −5.27%, Streets of Rage 2 −5.18%, Road Rash II −4.96%. Instruction counts, not device timings. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 253 default and 321 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here; no build, export or option change. |
+
+Remaining limitation: a channel with any envelope on runs its whole network,
+even when every operator is too quiet to be heard.
+
 ### 2026-12-15 · Wait loops fast-forwarded with identical output (M14k)
 
 Scope: a game-neutral speed-up with identical output. Games that have

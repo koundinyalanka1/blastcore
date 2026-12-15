@@ -6,9 +6,17 @@
 use crate::state::{StateReader, StateWriter};
 use std::sync::OnceLock;
 
+/// The operator output tables: the chip's log-sine and exponential ROMs,
+/// folded into one lookup each.
 struct Tables {
-    logsin: [u16; 256],
-    exp: [u16; 256],
+    /// The log-sine attenuation (4.8 fixed point) of each of the wave's
+    /// 1,024 phases, shifted left one, with the sine's sign in bit 0.
+    sin: [u16; 1024],
+    /// The output level of each total attenuation below 0xd00 (4.8 fixed
+    /// point), shifted left one with a sign in bit 0 as `sin` has it: the
+    /// exponential ROM's value shifted right by the whole part, and negated
+    /// for odd entries.
+    pow: [i16; 0x1a00],
 }
 
 /// Hardware first-quarter LFO PM table (7 fnum bits x 8 depths x 8 steps).
@@ -119,7 +127,26 @@ fn tables() -> &'static Tables {
             let n = ((m >> 4) + 1) >> 1;
             exp[i] = (n << 2) as u16;
         }
-        Tables { logsin, exp }
+        let mut t = Tables {
+            sin: [0; 1024],
+            pow: [0; 0x1a00],
+        };
+        for (p, sin) in t.sin.iter_mut().enumerate() {
+            // The second quarter mirrors the first; the second half is
+            // the first negated.
+            let q = if p & 0x100 != 0 {
+                255 - (p & 0xff)
+            } else {
+                p & 0xff
+            };
+            *sin = logsin[q] << 1 | (p >> 9 & 1) as u16;
+        }
+        for (x, pow) in t.pow.iter_mut().enumerate() {
+            let total = x >> 1;
+            let level = (exp[total & 0xff] >> (total >> 8)) as i16;
+            *pow = if x & 1 != 0 { -level } else { level };
+        }
+        t
     })
 }
 
@@ -237,6 +264,10 @@ pub struct Ym2612 {
     /// code, as the registers give them; worked out again at the next
     /// sample after a register write, a reset or a state load. Not saved.
     freq: [[(u32, u8); 4]; 6],
+    /// Each operator's envelope rate in attack, decay, sustain and release
+    /// (`Eg` order), from its rate registers and key code; worked out
+    /// with `freq`. Not saved.
+    rates: [[[u8; 4]; 4]; 6],
     freq_stale: bool,
     /// Whether any operator has SSG-EG on, worked out with `freq`. Not
     /// saved.
@@ -276,6 +307,7 @@ impl Ym2612 {
             dac: 0x80,
             dac_on: false,
             freq: [[(0, 0); 4]; 6],
+            rates: [[[0; 4]; 4]; 6],
             freq_stale: true,
             ssg_on: false,
         };
@@ -350,8 +382,9 @@ impl Ym2612 {
 
     fn apply(&mut self, part: usize, r: u8, v: u8) {
         // The phase increments and key codes follow the CH3 mode, DT/MUL
-        // and the F-numbers and blocks; `ssg_on` follows SSG-EG.
-        if matches!(r, 0x27 | 0x30..=0x3f | 0x90..=0x9f | 0xa0..=0xaf) {
+        // and the F-numbers and blocks; the envelope rates follow the key
+        // codes, KS and the four rates; `ssg_on` follows SSG-EG.
+        if matches!(r, 0x27 | 0x30..=0x3f | 0x50..=0xaf) {
             self.freq_stale = true;
         }
         match r {
@@ -565,18 +598,18 @@ impl Ym2612 {
         }
     }
 
-    fn eg_inc(&self, rate: u8) -> u16 {
+    fn eg_inc(eg_cnt: u32, rate: u8) -> u16 {
         if rate < 2 {
             return 0;
         }
         if rate < 48 {
             let shift = 11 - (rate >> 2) as u32;
-            if self.eg_cnt & ((1 << shift) - 1) != 0 {
+            if eg_cnt & ((1 << shift) - 1) != 0 {
                 return 0;
             }
-            EG_PATTERN[(rate & 3) as usize][((self.eg_cnt >> shift) & 7) as usize] as u16
+            EG_PATTERN[(rate & 3) as usize][((eg_cnt >> shift) & 7) as usize] as u16
         } else {
-            let base = EG_FAST[(rate & 3) as usize][(self.eg_cnt & 7) as usize] as u16;
+            let base = EG_FAST[(rate & 3) as usize][(eg_cnt & 7) as usize] as u16;
             match rate {
                 48..=51 => base,
                 52..=55 => base * 2,
@@ -621,21 +654,14 @@ impl Ym2612 {
     fn update_eg(&mut self) {
         for c in 0..6 {
             for s in 0..4 {
-                let o = self.ch[c].ops[s];
+                let o = &mut self.ch[c].ops[s];
                 if o.eg == Eg::Off {
                     continue;
                 }
-                let kc = self.freq[c][s].1;
-                let sl = Self::sl_level(o.sl);
-                let r = match o.eg {
-                    Eg::Attack => Self::rate(o.ar, kc, o.ks),
-                    Eg::Decay => Self::rate(o.dr, kc, o.ks),
-                    Eg::Sustain => Self::rate(o.sr, kc, o.ks),
-                    Eg::Release => Self::rate(o.rr * 2 + 1, kc, o.ks),
-                    Eg::Off => 0,
-                };
-                let inc = self.eg_inc(r);
-                let o = &mut self.ch[c].ops[s];
+                let r = self.rates[c][s][o.eg as usize & 3];
+                let inc = Self::eg_inc(self.eg_cnt, r);
+                // Levels never pass 0x3ff, so a step of 0 leaves the level
+                // as it is: only a change of phase can follow.
                 match o.eg {
                     Eg::Attack => {
                         // Hardware blocks attack once inside Attack if AR+KSR >= 62.
@@ -648,40 +674,25 @@ impl Ym2612 {
                         }
                     }
                     Eg::Decay => {
-                        if o.ssg & 8 != 0 {
-                            if o.att < 0x200 {
-                                o.att = (o.att + 4 * inc).min(0x3ff);
-                            }
-                        } else {
-                            o.att = (o.att + inc).min(0x3ff);
+                        if inc > 0 {
+                            Self::eg_step(o, inc);
                         }
-                        if o.att >= sl {
+                        if o.att >= Self::sl_level(o.sl) {
                             o.eg = Eg::Sustain;
                         }
                     }
                     Eg::Sustain => {
-                        if o.ssg & 8 != 0 {
-                            if o.att < 0x200 {
-                                o.att = (o.att + 4 * inc).min(0x3ff);
-                            }
-                        } else {
-                            o.att = (o.att + inc).min(0x3ff);
+                        if inc > 0 {
+                            Self::eg_step(o, inc);
                         }
                     }
                     Eg::Release => {
-                        if o.ssg & 8 != 0 {
-                            if o.att < 0x200 {
-                                o.att = (o.att + 4 * inc).min(0x3ff);
-                            }
-                            if o.att >= 0x200 {
-                                o.att = 0x3ff;
-                                o.eg = Eg::Off;
-                            }
-                        } else {
-                            o.att = (o.att + inc).min(0x3ff);
-                            if o.att >= 0x3ff {
-                                o.eg = Eg::Off;
-                            }
+                        if inc > 0 {
+                            Self::eg_step(o, inc);
+                        }
+                        if o.att >= if o.ssg & 8 != 0 { 0x200 } else { 0x3ff } {
+                            o.att = 0x3ff;
+                            o.eg = Eg::Off;
                         }
                     }
                     Eg::Off => {}
@@ -690,23 +701,35 @@ impl Ym2612 {
         }
     }
 
+    /// One envelope step of `inc` after the attack: four times as large
+    /// with SSG-EG, which stops it at 0x200.
+    #[inline(always)]
+    fn eg_step(o: &mut Op, inc: u16) {
+        if o.ssg & 8 != 0 {
+            if o.att < 0x200 {
+                o.att = (o.att + 4 * inc).min(0x3ff);
+            }
+        } else {
+            o.att = (o.att + inc).min(0x3ff);
+        }
+    }
+
     pub(super) fn op_out(phase: u32, att: u32) -> i32 {
         Self::op_out_with(tables(), phase, att)
     }
 
+    /// An operator's output at phase `phase` (its low 10 bits) and
+    /// attenuation `att` (4.6 fixed point): silent from 0x340.
     #[inline(always)]
     fn op_out_with(t: &Tables, phase: u32, att: u32) -> i32 {
-        let p = phase & 0x3ff;
-        let mut q = (p & 0xff) as usize;
-        if p & 0x100 != 0 {
-            q = 255 - q;
+        // The total attenuation, 4.8 fixed point, shifted left one over
+        // the sign.
+        let x = u32::from(t.sin[(phase & 0x3ff) as usize]) + (att << 3);
+        if x < 0x1a00 {
+            i32::from(t.pow[x as usize])
+        } else {
+            0
         }
-        let total = t.logsin[q] as u32 + (att << 2);
-        if total >= 0x0d00 {
-            return 0;
-        }
-        let v = (t.exp[(total & 0xff) as usize] as u32 >> (total >> 8)) as i32;
-        if p & 0x200 != 0 { -v } else { v }
     }
 
     /// Generate one output sample (rate = clock / 144). Returns the sum of the
@@ -720,6 +743,9 @@ impl Ym2612 {
                     let (fnum, block) = self.op_freq(c, slot);
                     let kc = Self::keycode(fnum, block);
                     self.freq[c][slot] = (self.phase_inc(c, slot, 0), kc);
+                    let o = &self.ch[c].ops[slot];
+                    self.rates[c][slot] =
+                        [o.ar, o.dr, o.sr, o.rr * 2 + 1].map(|r| Self::rate(r, kc, o.ks));
                 }
             }
             self.ssg_on = self.ch.iter().flat_map(|c| &c.ops).any(|o| o.ssg & 8 != 0);
@@ -803,7 +829,7 @@ impl Ym2612 {
 
     fn channel(&mut self, t: &Tables, c: usize, am_wave: u32, pm_step: usize) -> i32 {
         let ch = &self.ch[c];
-        let am = am_wave >> AM_SHIFT[ch.ams as usize];
+        let am = am_wave >> AM_SHIFT[ch.ams as usize & 3];
 
         // OP1 (slot 0) feedback: NOT shifted by >> 1 in op_calc1.
         let fb = if ch.fb != 0 {
@@ -812,48 +838,23 @@ impl Ym2612 {
             0
         };
 
-        let eval = |o: &Op, phase_mod: i32, carrier: bool| -> i32 {
-            let att = Self::op_att(o, am);
-            if att >= 0x340 {
-                return 0;
+        // An operator whose envelope is off is at attenuation 0x3ff and
+        // silent, whatever its phase. With all four off, every output and so
+        // the next MEM value are 0; otherwise one copy of the operator
+        // network for each algorithm.
+        let (out1, mem, out) = if ch.ops.iter().all(|o| o.eg == Eg::Off) {
+            (0, 0, 0)
+        } else {
+            match ch.alg {
+                0 => Self::outputs::<0>(t, ch, am, fb),
+                1 => Self::outputs::<1>(t, ch, am, fb),
+                2 => Self::outputs::<2>(t, ch, am, fb),
+                3 => Self::outputs::<3>(t, ch, am, fb),
+                4 => Self::outputs::<4>(t, ch, am, fb),
+                5 => Self::outputs::<5>(t, ch, am, fb),
+                6 => Self::outputs::<6>(t, ch, am, fb),
+                _ => Self::outputs::<7>(t, ch, am, fb),
             }
-            let phase_out = (o.phase >> 10).wrapping_add(phase_mod as u32);
-            let v = Self::op_out_with(t, phase_out, att);
-            if carrier { v & CARRIER_MASK } else { v }
-        };
-
-        // Hardware/GPGX slot evaluation order: OP1 (0), OP3 (1), OP2 (2), OP4 (3),
-        // with 1-sample MEM pipeline delay on algorithms 0, 1, 2, 3 and 5.
-        let (alg, prev_mem) = (ch.alg, ch.mem_value);
-        let out1 = eval(&ch.ops[0], fb, alg == 7);
-
-        let (m2, c1, next_mem_base) = match alg {
-            0 => (prev_mem, out1, 0),
-            1 => (prev_mem, 0, out1),
-            2 => (prev_mem, 0, 0),
-            3 => (0, out1, 0),
-            4 | 6 => (0, out1, 0),
-            5 => (prev_mem, out1, out1),
-            _ => (0, 0, 0),
-        };
-
-        let out3 = eval(&ch.ops[1], m2 >> 1, matches!(alg, 5..=7));
-        let out2 = eval(&ch.ops[2], c1 >> 1, matches!(alg, 4..=7));
-
-        let c2 = match alg {
-            0 | 1 | 4 => out3,
-            2 => out1 + out3,
-            3 => prev_mem + out3,
-            5 => out1,
-            _ => 0,
-        };
-        let out4 = eval(&ch.ops[3], c2 >> 1, true);
-
-        let mem = match alg {
-            0 | 2 | 3 => out2,
-            1 => next_mem_base + out2,
-            5 => next_mem_base,
-            _ => 0,
         };
 
         // Advance phase counters AFTER output calculations (LFO PM at 12-bit precision;
@@ -874,13 +875,62 @@ impl Ym2612 {
         for (o, inc) in ch.ops.iter_mut().zip(incs) {
             o.phase = (o.phase + inc) & 0xfffff;
         }
+        out
+    }
 
-        match alg {
+    /// The operators' outputs of a channel with algorithm `ALG`, tremolo
+    /// `am` and OP1 feedback `fb`: OP1's output, the next MEM value and the
+    /// channel's output.
+    #[inline(always)]
+    fn outputs<const ALG: u8>(t: &Tables, ch: &Ch, am: u32, fb: i32) -> (i32, i32, i32) {
+        let eval = |slot: usize, phase_mod: i32, carrier: bool| -> i32 {
+            let o = &ch.ops[slot];
+            let phase_out = (o.phase >> 10).wrapping_add(phase_mod as u32);
+            let v = Self::op_out_with(t, phase_out, Self::op_att(o, am));
+            if carrier { v & CARRIER_MASK } else { v }
+        };
+
+        // Hardware/GPGX slot evaluation order: OP1 (0), OP3 (1), OP2 (2), OP4 (3),
+        // with 1-sample MEM pipeline delay on algorithms 0, 1, 2, 3 and 5.
+        let (alg, prev_mem) = (ALG, ch.mem_value);
+        let out1 = eval(0, fb, alg == 7);
+
+        let (m2, c1, next_mem_base) = match alg {
+            0 => (prev_mem, out1, 0),
+            1 => (prev_mem, 0, out1),
+            2 => (prev_mem, 0, 0),
+            3 => (0, out1, 0),
+            4 | 6 => (0, out1, 0),
+            5 => (prev_mem, out1, out1),
+            _ => (0, 0, 0),
+        };
+
+        let out3 = eval(1, m2 >> 1, matches!(alg, 5..=7));
+        let out2 = eval(2, c1 >> 1, matches!(alg, 4..=7));
+
+        let c2 = match alg {
+            0 | 1 | 4 => out3,
+            2 => out1 + out3,
+            3 => prev_mem + out3,
+            5 => out1,
+            _ => 0,
+        };
+        let out4 = eval(3, c2 >> 1, true);
+
+        let mem = match alg {
+            0 | 2 | 3 => out2,
+            1 => next_mem_base + out2,
+            5 => next_mem_base,
+            _ => 0,
+        };
+
+        let out = match alg {
             0..=3 => out4,
             4 => out2 + out4,
             5 | 6 => out3 + out2 + out4,
             _ => out1 + out3 + out2 + out4,
-        }
+        };
+        (out1, mem, out)
     }
 
     /// An operator's phase increment per sample, with the LFO vibrato
@@ -1012,6 +1062,10 @@ impl Ym2612 {
                     3 => Eg::Release,
                     _ => Eg::Off,
                 };
+                // An envelope turns off only at 0x3ff.
+                if o.eg == Eg::Off {
+                    o.att = 0x3ff;
+                }
                 o.ssgn = r.u8() & 4;
                 o.key = r.bool();
             }
@@ -1108,7 +1162,44 @@ mod tests {
     }
 
     #[test]
-    fn cached_phase_increments_follow_every_register_write() {
+    fn folded_tables_give_the_rom_lookups() {
+        // The chip's log-sine and exponential ROMs, read as it reads them:
+        // a quarter wave, mirrored and negated, then the exponential of the
+        // total attenuation's fraction shifted right by its whole part.
+        let (mut logsin, mut exp) = ([0u32; 256], [0u32; 256]);
+        for i in 0..256 {
+            let s = (((i as f64) + 0.5) / 256.0 * std::f64::consts::FRAC_PI_2).sin();
+            logsin[i] = (-s.log2() * 256.0).round() as u32;
+            let m = ((1u32 << 16) as f64 / 2f64.powf((i + 1) as f64 / 256.0)).floor() as u32;
+            exp[i] = (((m >> 4) + 1) >> 1) << 2;
+        }
+        // Every phase, and every attenuation either chip passes (the
+        // YM2612's reach 0x873, the YM2413's less).
+        for phase in 0..0x400u32 {
+            let q = if phase & 0x100 != 0 {
+                255 - (phase & 0xff)
+            } else {
+                phase & 0xff
+            };
+            for att in 0..0x1000u32 {
+                let total = logsin[q as usize] + (att << 2);
+                let level = if total >= 0xd00 {
+                    0
+                } else {
+                    (exp[(total & 0xff) as usize] >> (total >> 8)) as i32
+                };
+                let want = if phase & 0x200 != 0 { -level } else { level };
+                assert_eq!(
+                    Ym2612::op_out(phase, att),
+                    want,
+                    "phase {phase:#x} att {att:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_phase_increments_and_rates_follow_every_register_write() {
         let mut seed = 0x9e37_79b9u32;
         let mut random = move || {
             seed ^= seed << 13;
@@ -1119,12 +1210,14 @@ mod tests {
         let mut y = Ym2612::new();
         for _ in 0..20_000 {
             let r = random();
-            // Mostly F-numbers, DT/MUL and the CH3 mode, on either part.
-            let reg = match r & 3 {
-                0 => 0xa0 + (r >> 2) as u8 % 16,
-                1 => 0x30 + (r >> 2) as u8 % 16,
-                2 => 0x27,
-                _ => (r >> 2) as u8,
+            // Mostly F-numbers, DT/MUL, the rates and the CH3 mode, on
+            // either part.
+            let reg = match r & 7 {
+                0 | 1 => 0xa0 + (r >> 3) as u8 % 16,
+                2 => 0x30 + (r >> 3) as u8 % 16,
+                3 => 0x50 + (r >> 3) as u8 % 64,
+                4 => 0x27,
+                _ => (r >> 3) as u8,
             };
             let part = (r >> 10 & 2) as u8;
             y.write(part, reg);
@@ -1133,8 +1226,15 @@ mod tests {
             for c in 0..6 {
                 for slot in 0..4 {
                     let (fnum, block) = y.op_freq(c, slot);
-                    let fresh = (y.phase_inc(c, slot, 0), Ym2612::keycode(fnum, block));
-                    assert_eq!(y.freq[c][slot], fresh, "channel {c} slot {slot}");
+                    let kc = Ym2612::keycode(fnum, block);
+                    assert_eq!(
+                        y.freq[c][slot],
+                        (y.phase_inc(c, slot, 0), kc),
+                        "channel {c} slot {slot}"
+                    );
+                    let o = &y.ch[c].ops[slot];
+                    let rates = [o.ar, o.dr, o.sr, o.rr * 2 + 1].map(|r| Ym2612::rate(r, kc, o.ks));
+                    assert_eq!(y.rates[c][slot], rates, "channel {c} slot {slot}");
                 }
             }
         }
@@ -1288,6 +1388,21 @@ mod tests {
         y.write(1, 0x00);
         y.reset();
         assert_eq!((y.eg_cnt, y.eg_div, y.dac, y.lfo_step), (0, 0, 0x80, 0));
+    }
+
+    #[test]
+    fn an_envelope_loaded_off_is_silent() {
+        // Only a damaged state turns an envelope off below 0x3ff, where
+        // it could sound with no envelope to end it.
+        let mut y = Ym2612::new();
+        y.ch[0].ops[0].att = 0x100;
+        let mut w = StateWriter::new();
+        y.save(&mut w);
+        let mut z = Ym2612::new();
+        let mut r = StateReader::new(&w.buf);
+        z.load(&mut r);
+        assert!(!r.bad && r.at_end());
+        assert_eq!((z.ch[0].ops[0].eg, z.ch[0].ops[0].att), (Eg::Off, 0x3ff));
     }
 
     #[test]
