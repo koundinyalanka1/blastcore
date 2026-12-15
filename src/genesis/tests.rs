@@ -946,6 +946,168 @@ fn radica_and_1800_in_1_menus_switch_banks_on_a130_reads() {
     assert_eq!((bus.read8(0x1000), bus.read8(0x3d_1000)), (4, 1));
 }
 
+/// Checks the 68000's fast-path table for `g`'s cartridge
+/// ([`cart::Cart::check_fast`]), then reads every fast page at sampled
+/// addresses through the bus, whose debug build compares each fast read
+/// with the full decode (the SVP, a Mega-CD, board registers). Returns the
+/// fast pages as a mask of bits `a >> 16`.
+fn check_fast_reads(g: &mut Genesis) -> u64 {
+    let fast = g.hw.cart.check_fast();
+    let mut bus = main_bus(g);
+    for p in (0..64).filter(|p| fast >> p & 1 != 0) {
+        for a in (p << 16..(p + 1) << 16).step_by(0x102) {
+            bus.read16(a);
+            bus.read8(a + 1);
+        }
+    }
+    fast
+}
+
+#[test]
+fn the_fast_read_table_follows_every_mapper() {
+    let all = u64::MAX;
+    // ROMs of up to 2 MiB get SRAM at $200000 unless their header says
+    // otherwise.
+    let sram = 1 << 0x20;
+    let fill = |rom: &mut Vec<u8>, shift: u32| {
+        for (i, b) in rom.iter_mut().enumerate().skip(0x400) {
+            *b = (i >> shift) as u8 ^ i as u8;
+        }
+    };
+
+    // A plain 1 MiB ROM mirrors through $3FFFFF. SRAM at $200000 (by
+    // default, or from the header) leaves its page to the full decode
+    // while $A130F1 enables it.
+    let mut rom = rom_with_header(0x10_0000, b"GM 00000000-00", b"PLAIN");
+    fill(&mut rom, 9);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    main_bus(&mut g).write8(0xa1_30f1, 0);
+    assert_eq!(check_fast_reads(&mut g), all);
+    rom[0x1b0..0x1bc]
+        .copy_from_slice(&[b'R', b'A', 0xf8, 0x20, 0, 0x20, 0, 1, 0, 0x20, 0x3f, 0xff]);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert!(g.hw.cart.sram_enabled);
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    main_bus(&mut g).write8(0xa1_30f1, 0);
+    assert_eq!(check_fast_reads(&mut g), all);
+    main_bus(&mut g).write8(0xa1_30f1, 1);
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    // A Mega-CD in mode 1 leaves the cartridge low; its boot ROM does not.
+    let mut bios = vec![0u8; 0x400];
+    bios[0x100..0x104].copy_from_slice(b"BOOT");
+    g.attach_cd(&bios, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    let mut cd = Genesis::new_cd(&bios, None).unwrap();
+    cd.hw.cart = Cart::new(&rom).unwrap();
+    cd.reset();
+    assert_eq!(check_fast_reads(&mut cd), 0);
+
+    // SSF2 banks above 4 MiB.
+    let mut rom = rom_with_header(0x50_0000, b"GM 00000000-00", b"BANKED");
+    fill(&mut rom, 11);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    check_fast_reads(&mut g);
+    main_bus(&mut g).write8(0xa1_30f3, 8);
+    assert_eq!(check_fast_reads(&mut g), all);
+    assert_eq!(
+        main_bus(&mut g).read16(0x08_1234),
+        u16::from_be_bytes([rom[0x40_1234], rom[0x40_1235]])
+    );
+    let state = g.save_state();
+    g.reset();
+    check_fast_reads(&mut g);
+    assert!(g.load_state(&state));
+    check_fast_reads(&mut g);
+    assert_eq!(
+        main_bus(&mut g).read8(0x08_1235),
+        rom[0x40_1235],
+        "the bank is saved"
+    );
+
+    // Realtec: the boot ROM's 8 KiB mirror, then fixed banks.
+    let mut rom = rom_with_header(0x8_0000, b"GM 00000000-00", b"REALTEC");
+    fill(&mut rom, 16);
+    rom[0x7_e000..0x7_e008].copy_from_slice(&[0, 0xff, 0xf0, 0, 0, 0, 0x01, 0x00]);
+    let mut g = Genesis::new(&with_checksums(rom, 0xffff, 0xf863, 0x6_0000), None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), 0);
+    for (a, v) in [(0x40_2000, 1), (0x40_4000, 1), (0x40_0000, 1)] {
+        main_bus(&mut g).write8(a, v);
+    }
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    g.reset();
+    assert_eq!(check_fast_reads(&mut g), 0);
+
+    // Mulan's 32 KiB banks: an odd bank shows one half twice.
+    let mut rom = rom_with_header(0x20_0000, b"GM 00000000-00", b"PIRATE");
+    fill(&mut rom, 15);
+    let mut g = Genesis::new(&with_checksums(rom, 0x0404, 0x1b40, 0x1f_0000), None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    main_bus(&mut g).write8(0x70_0000, 2);
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    let state = g.save_state();
+    main_bus(&mut g).write8(0x70_0000, 3);
+    assert_eq!(check_fast_reads(&mut g), all & !sram & !0xffff);
+    assert!(g.load_state(&state));
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    main_bus(&mut g).write8(0x70_0000, 0);
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+
+    // Radica switches banks on $A130xx reads.
+    let mut rom = rom_with_header(0x40_0000, b"GM 00000000-00", b"RADICA");
+    fill(&mut rom, 16);
+    let mut g = Genesis::new(&with_checksums(rom, 0x24f4, 0xfc84, 0x3f_0000), None).unwrap();
+    check_fast_reads(&mut g);
+    main_bus(&mut g).read16(0xa1_3020);
+    check_fast_reads(&mut g);
+
+    // The multi-game mapper's 64 KiB pages.
+    let mut rom = rom_with_header(0x4_0000, b"GM 00000000-00", b"MULTI");
+    rom[0x2_0004..0x2_0008].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    let mut g = Genesis::new(&rom, None).unwrap();
+    main_bus(&mut g).write8(0xa1_3002, 0);
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+    assert_eq!(main_bus(&mut g).read16(0x0004), 0x0000);
+
+    // Quackshot's 256 KiB halves.
+    let mut rom = rom_with_header(0x8_0000, b"GM 00004054-01", b"QUACKSHOT");
+    rom[0x18e..0x190].copy_from_slice(&[0xa4, 0xb3]);
+    fill(&mut rom, 16);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all & !sram);
+
+    // EEPROM and J-Cart boards decode their areas themselves; Acclaim's
+    // 32 Mbit board maps its EEPROM in and out.
+    let mut rom = rom_with_header(0x10_0000, b"GM MK-1215 -00", b"HOLYFIELD");
+    fill(&mut rom, 9);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), 0xffff_ffff);
+    let mut rom = rom_with_header(0x10_0000, b"GM T-120066-00", b"PETE SAMPRAS");
+    fill(&mut rom, 9);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all >> 8 & !sram);
+    let mut rom = rom_with_header(0x40_0000, b"GM T-81576 -00", b"COLLEGE SLAM");
+    fill(&mut rom, 9);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all);
+    main_bus(&mut g).write16(0x20_0000, 0);
+    assert_eq!(check_fast_reads(&mut g), all & !(0xffff << 0x20));
+    main_bus(&mut g).write16(0x20_0000, 1);
+    assert_eq!(check_fast_reads(&mut g), all);
+
+    // Pier Solar's banks, and its ROM bytes mirrored at $018100.
+    let mut rom = rom_with_header(0x80_0000, b"GM T-574013-00", b"PIER SOLAR");
+    fill(&mut rom, 13);
+    let mut g = Genesis::new(&rom, None).unwrap();
+    assert_eq!(check_fast_reads(&mut g) & 2, 0);
+    main_bus(&mut g).write8(0xa1_3003, 0x3a);
+    assert_eq!(check_fast_reads(&mut g), all & !2);
+
+    // The SVP's DRAM.
+    let mut g = Genesis::new(&svp_rom(&[0x60fe], &[0x4c00, 0x0400]), None).unwrap();
+    assert_eq!(check_fast_reads(&mut g), all & !sram & !svp::Svp::PAGES);
+}
+
 #[test]
 fn quackshot_rev_a_repeats_each_256_kib_half_through_1_mib() {
     let mut rom = rom_with_header(0x8_0000, b"GM 00004054-01", b"QUACKSHOT");

@@ -628,6 +628,10 @@ impl Svp {
 
     // ---- 68000 side ----
 
+    /// The 64 KiB pages of the 68000's address space that
+    /// [`Svp::read16`] answers, as a mask of bits `a >> 16`.
+    pub const PAGES: u64 = 1 << 0x30 | 1 << 0x31 | 1 << 0x39 | 1 << 0x3a;
+
     /// A word of the DRAM (`$300000-$31FFFF`) or of a cell-arrange view
     /// (`$390000-$3AFFFF`); None elsewhere.
     pub fn read16(&self, a: u32) -> Option<u16> {

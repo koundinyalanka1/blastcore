@@ -757,7 +757,19 @@ pub struct Cart {
     /// Pier Solar's SPI EEPROM, present on its T-5740 board only.
     spi: Option<spi::EepromSpi>,
     pub regions: Regions,
+    /// For each 64 KiB page of $000000-$3FFFFF, the ROM offset of its
+    /// first byte when every read in the page is a plain ROM read through
+    /// a linear mapping, else [`SLOW`]: the 68000's fast path
+    /// ([`Cart::fast_read16`]). Rebuilt by [`Cart::refresh_fast`] after
+    /// anything that can change the mapping.
+    fast: [u32; 64],
+    /// Pages a device decodes before the cartridge (the SVP's DRAM, a
+    /// Mega-CD's boot ROM): never fast.
+    no_fast: u64,
 }
+
+/// A [`Cart`] fast-path entry for a page whose reads take the full path.
+const SLOW: u32 = u32::MAX;
 
 impl Cart {
     pub fn new(data: &[u8]) -> Result<Self, String> {
@@ -922,7 +934,7 @@ impl Cart {
             let on = |b: bool| if b { banks } else { 0 };
             (on(e.regs_r.is_some()), on(e.regs_w.is_some()))
         });
-        Ok(Self {
+        let mut cart = Self {
             rom,
             rom_mask,
             sram: vec![init_byte; size],
@@ -948,7 +960,11 @@ impl Cart {
             rom_writable: false,
             spi,
             regions,
-        })
+            fast: [SLOW; 64],
+            no_fast: 0,
+        };
+        cart.refresh_fast();
+        Ok(cart)
     }
 
     pub fn has_jcart(&self) -> bool {
@@ -989,13 +1005,141 @@ impl Cart {
         if let Some(e) = &mut self.eeprom {
             e.reset();
         }
+        self.refresh_fast();
+    }
+
+    fn sram_active(&self) -> bool {
+        self.eeprom.is_none() && self.spi.is_none() && self.has_sram && self.sram_enabled
     }
 
     fn sram_hit(&self, a: u32) -> bool {
-        if self.eeprom.is_some() || self.spi.is_some() || !self.has_sram || !self.sram_enabled {
-            return false;
+        self.sram_active() && a >= self.sram_start & 0xff_0000 && a <= self.sram_map_end
+    }
+
+    /// A word read at even `a` through the fast path: `None` above
+    /// $3FFFFF and in pages that need the full decode.
+    #[inline(always)]
+    pub fn fast_read16(&self, a: u32) -> Option<u16> {
+        let base = *self.fast.get((a >> 16) as usize)?;
+        if base == SLOW {
+            return None;
         }
-        a >= self.sram_start & 0xff_0000 && a <= self.sram_map_end
+        let i = base as usize + (a & 0xffff) as usize;
+        let w = self.rom.get(i..i + 2)?;
+        Some(u16::from_be_bytes([w[0], w[1]]))
+    }
+
+    /// A byte read through the fast path, as [`Cart::fast_read16`].
+    #[inline(always)]
+    pub fn fast_read8(&self, a: u32) -> Option<u8> {
+        let base = *self.fast.get((a >> 16) as usize)?;
+        if base == SLOW {
+            return None;
+        }
+        self.rom.get(base as usize + (a & 0xffff) as usize).copied()
+    }
+
+    /// Checks the fast-path table: every entry against a rebuild, and
+    /// every byte and word read it answers against the full decode.
+    /// Returns the fast pages as a mask of bits `a >> 16`.
+    #[cfg(test)]
+    pub(super) fn check_fast(&self) -> u64 {
+        let mut fast = 0;
+        for p in 0..64 {
+            assert_eq!(self.fast[p as usize], self.fast_page(p), "page ${p:02X}");
+            if self.fast[p as usize] == SLOW {
+                assert_eq!(self.fast_read16(p << 16), None);
+                continue;
+            }
+            fast |= 1 << p;
+            for a in (p << 16..(p + 1) << 16).step_by(2) {
+                assert_eq!(self.fast_read16(a), self.read16(a, [0, 0]), "word ${a:06X}");
+            }
+            for a in (p << 16..(p + 1) << 16).step_by(0x3e) {
+                for b in [a, a + 1] {
+                    assert_eq!(
+                        self.fast_read8(b),
+                        self.read8_bus(b, [0, 0]),
+                        "byte ${b:06X}"
+                    );
+                }
+            }
+        }
+        fast
+    }
+
+    /// Marks the pages a device decodes before the cartridge.
+    pub fn set_no_fast(&mut self, pages: u64) {
+        if self.no_fast != pages {
+            self.no_fast = pages;
+            self.refresh_fast();
+        }
+    }
+
+    /// The state that changes the mapping after power-on, so that the
+    /// handlers that may change it rebuild the fast-path table only when
+    /// it did.
+    fn map_key(&self) -> (Remap, u8, bool, [u8; 8], bool, bool) {
+        (
+            self.remap,
+            self.page,
+            self.banked,
+            self.banks,
+            self.sram_enabled,
+            self.acclaim_eeprom_mapped,
+        )
+    }
+
+    /// Runs a handler that may change the mapping, then rebuilds the
+    /// fast-path table if it did.
+    fn remapping<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let key = self.map_key();
+        let r = f(self);
+        if self.map_key() != key {
+            self.refresh_fast();
+        }
+        r
+    }
+
+    fn refresh_fast(&mut self) {
+        for p in 0..64 {
+            self.fast[p as usize] = self.fast_page(p);
+        }
+    }
+
+    /// The ROM offset of page `p`'s first byte if all its word and byte
+    /// reads are plain ROM reads through [`Cart::rom_offset`] that rise
+    /// with the address, else [`SLOW`]: the conditions under which
+    /// `MainBus` reads reach [`Cart::read16`] and [`Cart::read8_bus`] and
+    /// they read the ROM.
+    fn fast_page(&self, p: u32) -> u32 {
+        let a = p << 16;
+        let end = a | 0xffff;
+        let board_reads = self.db.is_some() && (self.read_banks >> p) & 1 != 0;
+        // Pier Solar's board mirrors bytes of the ROM at $018100.
+        let mirror = self.spi.is_some() && p == 1;
+        let sram =
+            self.sram_active() && end >= self.sram_start & 0xff_0000 && a <= self.sram_map_end;
+        if (self.no_fast >> p) & 1 != 0 || self.board_area(a) || board_reads || mirror || sram {
+            return SLOW;
+        }
+        // Every mapping is linear in pieces of 32 KiB or more, except the
+        // Realtec boot ROM's 8 KiB mirror and a 32 KiB board showing one
+        // half twice.
+        let base = self.rom_offset(a);
+        if self.remap == Remap::RealtecBoot
+            || self.rom_offset(a | 0x8000) != base + 0x8000
+            || self.rom_offset(end & !1) != base + 0xfffe
+        {
+            return SLOW;
+        }
+        // The mask is 2^n - 1 with n >= 16, so a page-aligned offset stays
+        // whole under it.
+        let base = base & self.rom_mask;
+        if base & 0xffff != 0 || base + 0x1_0000 > self.rom.len() {
+            return SLOW;
+        }
+        base as u32
     }
 
     /// The ROM offset of `a` in $000000-$3FFFFF, through the mappers.
@@ -1033,6 +1177,10 @@ impl Cart {
     /// write then runs whatever lies there (Olympic Gold (U) [a1], Sega
     /// Channel).
     pub fn write_time(&mut self, a: u32) {
+        self.remapping(|c| c.write_time_inner(a))
+    }
+
+    fn write_time_inner(&mut self, a: u32) {
         if self.rom.get(0x100..0x108) == Some(b"SEGA SSF") {
             return;
         }
@@ -1085,6 +1233,10 @@ impl Cart {
     /// A read the board takes ([`Cart::board_reads`]). `pad` is player 1's
     /// buttons, which Top Shooter's board reads.
     pub fn board_read(&mut self, a: u32, pad: u16) -> BoardRead {
+        self.remapping(|c| c.board_read_inner(a, pad))
+    }
+
+    fn board_read_inner(&mut self, a: u32, pad: u16) -> BoardRead {
         // Pier Solar's board answers $A130xx with the EEPROM's SO line.
         if let Some(s) = &self.spi {
             return BoardRead::Data(s.so() as u32);
@@ -1149,6 +1301,10 @@ impl Cart {
     /// A write the board takes ([`Cart::board_writes`]); `word` for a 16-bit
     /// write, whose data the handlers see whole.
     pub fn board_write(&mut self, a: u32, v: u32, word: bool) {
+        self.remapping(|c| c.board_write_inner(a, v, word))
+    }
+
+    fn board_write_inner(&mut self, a: u32, v: u32, word: bool) {
         // Pier Solar's board (GPGX `mapper_t5740_w`): byte writes to $A13003,
         // $A13005 and $A13007 show one of 16 512 KiB banks at $280000,
         // $300000 and $380000; $A13009 drives the EEPROM. A word write
@@ -1389,6 +1545,10 @@ impl Cart {
     }
 
     pub fn write8(&mut self, a: u32, v: u8) {
+        self.remapping(|c| c.write8_inner(a, v))
+    }
+
+    fn write8_inner(&mut self, a: u32, v: u8) {
         match self.board {
             Board::Ea | Board::Sega if (0x20_0000..=0x3f_ffff).contains(&a) => {
                 if a & 1 != 0
@@ -1438,6 +1598,10 @@ impl Cart {
     /// 16-bit cartridge write for `$000000-$3FFFFF`. Returns `true` if handled
     /// by an EEPROM or J-Cart board mapper.
     pub fn write16(&mut self, a: u32, v: u16) -> bool {
+        self.remapping(|c| c.write16_inner(a, v))
+    }
+
+    fn write16_inner(&mut self, a: u32, v: u16) -> bool {
         match self.board {
             Board::Ea | Board::Sega | Board::Acclaim16M if (0x20_0000..=0x3f_ffff).contains(&a) => {
                 if let Some(e) = &mut self.eeprom {
@@ -1467,6 +1631,10 @@ impl Cart {
 
     /// `$A130F1`-`$A130FF` (odd bytes only).
     pub fn write_reg(&mut self, a: u32, v: u8) {
+        self.remapping(|c| c.write_reg_inner(a, v))
+    }
+
+    fn write_reg_inner(&mut self, a: u32, v: u8) {
         if a & 1 == 0 {
             return;
         }
@@ -1532,6 +1700,7 @@ impl Cart {
                 *s = spi::EepromSpi::default();
             }
         }
+        self.refresh_fast();
     }
 
     pub fn save(&self, w: &mut StateWriter) {

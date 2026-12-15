@@ -300,6 +300,19 @@ impl Hw {
         self.scd.as_ref().is_some_and(|s| !s.mode1)
     }
 
+    /// Keeps the cartridge pages that a device decodes first (the SVP's
+    /// DRAM, a Mega-CD's boot ROM) off the 68000's fast path.
+    fn sync_fast(&mut self) {
+        let pages = if self.cd_boot() {
+            !0
+        } else if self.svp.is_some() {
+            svp::Svp::PAGES
+        } else {
+            0
+        };
+        self.cart.set_no_fast(pages);
+    }
+
     /// BUSACK line: low only while the bus is granted and the Z80 is out of reset.
     fn busack(&self) -> bool {
         !(self.z80_busreq && !self.z80_reset)
@@ -659,8 +672,100 @@ struct MainBus<'a> {
 }
 
 impl M68kBus for MainBus<'_> {
+    // Work RAM and plain cartridge ROM take the fast path: no device
+    // decodes those addresses before them, so the full decode would read
+    // them alike, which debug builds check on every such access.
+    #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
         let a = addr & 0xff_ffff;
+        let hw = &*self.hw;
+        let fast = if a >= 0xe0_0000 {
+            Some(hw.ram[((a & 0xffff) ^ 1) as usize])
+        } else {
+            hw.cart.fast_read8(a)
+        };
+        if let Some(v) = fast {
+            debug_assert_eq!(v, self.read8_full(a), "fast read8 at {a:06X}");
+            return v;
+        }
+        self.read8_full(a)
+    }
+
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        let a = addr & 0xff_fffe;
+        let hw = &*self.hw;
+        let fast = if a >= 0xe0_0000 {
+            let i = (a & 0xffff) as usize;
+            Some((hw.ram[i + 1] as u16) << 8 | hw.ram[i] as u16)
+        } else {
+            hw.cart.fast_read16(a)
+        };
+        if let Some(w) = fast {
+            debug_assert_eq!(w, self.read16_full(a), "fast read16 at {a:06X}");
+            return w;
+        }
+        self.read16_full(a)
+    }
+
+    #[inline]
+    fn write8(&mut self, addr: u32, v: u8) {
+        let a = addr & 0xff_ffff;
+        if a >= 0xe0_0000 {
+            #[cfg(feature = "trace")]
+            crate::trace::watch(self.hw.pc, self.hw.frame_mclk + self.hw.line_cycle, a, v);
+            self.hw.ram[((a & 0xffff) ^ 1) as usize] = v;
+            return;
+        }
+        self.write8_full(a, v)
+    }
+
+    #[inline]
+    fn write16(&mut self, addr: u32, v: u16) {
+        let a = addr & 0xff_fffe;
+        if a >= 0xe0_0000 {
+            let hw = &mut *self.hw;
+            #[cfg(feature = "trace")]
+            {
+                let t = hw.frame_mclk + hw.line_cycle;
+                crate::trace::watch(hw.pc, t, a, (v >> 8) as u8);
+                crate::trace::watch(hw.pc, t, a | 1, v as u8);
+            }
+            let i = (a & 0xffff) as usize;
+            hw.ram[i] = v as u8;
+            hw.ram[i + 1] = (v >> 8) as u8;
+            return;
+        }
+        self.write16_full(a, v)
+    }
+
+    fn opcode(&mut self, op: u16) {
+        self.hw.op = op;
+    }
+
+    fn data_pc(&mut self, pc: u32) {
+        self.hw.pc = pc;
+    }
+
+    fn irq_ack(&mut self, level: u8) -> Option<u8> {
+        // GPGX: 44 cycles plus 6-15 wait cycles set by E-clock alignment.
+        const WAIT: [u32; 10] = [6, 15, 14, 13, 12, 11, 10, 9, 8, 7];
+        let e_phase = self.hw.irq_mclk.div_euclid(7).rem_euclid(10);
+        self.hw.stall += WAIT[e_phase as usize] * 7;
+        self.hw.vdp.ack(level);
+        self.hw.irq_stale = None;
+        None
+    }
+
+    fn tas_writeback(&self) -> bool {
+        false
+    }
+}
+
+impl MainBus<'_> {
+    /// The full decode of a byte read (24-bit `a`).
+    #[inline(never)]
+    fn read8_full(&mut self, a: u32) -> u8 {
         let hw = &mut *self.hw;
         if let Some(s) = &mut hw.scd
             && let Some(m) = s.main_addr(a)
@@ -743,8 +848,9 @@ impl M68kBus for MainBus<'_> {
         }
     }
 
-    fn read16(&mut self, addr: u32) -> u16 {
-        let a = addr & 0xff_fffe;
+    /// The full decode of a word read (even 24-bit `a`).
+    #[inline(never)]
+    fn read16_full(&mut self, a: u32) -> u16 {
         let hw = &mut *self.hw;
         if let Some(p) = hw.pico {
             match a {
@@ -805,8 +911,9 @@ impl M68kBus for MainBus<'_> {
         }
     }
 
-    fn write8(&mut self, addr: u32, v: u8) {
-        let a = addr & 0xff_ffff;
+    /// The full decode of a byte write (24-bit `a`).
+    #[inline(never)]
+    fn write8_full(&mut self, a: u32, v: u8) {
         let hw = &mut *self.hw;
         if let Some(s) = &mut hw.scd
             && let Some(m) = s.main_addr(a)
@@ -853,8 +960,9 @@ impl M68kBus for MainBus<'_> {
         }
     }
 
-    fn write16(&mut self, addr: u32, v: u16) {
-        let a = addr & 0xff_fffe;
+    /// The full decode of a word write (even 24-bit `a`).
+    #[inline(never)]
+    fn write16_full(&mut self, a: u32, v: u16) {
         let hw = &mut *self.hw;
         if let Some(s) = &mut hw.scd
             && let Some(m) = s.main_addr(a)
@@ -912,28 +1020,6 @@ impl M68kBus for MainBus<'_> {
                 self.write8(a + 1, v as u8);
             }
         }
-    }
-
-    fn opcode(&mut self, op: u16) {
-        self.hw.op = op;
-    }
-
-    fn data_pc(&mut self, pc: u32) {
-        self.hw.pc = pc;
-    }
-
-    fn irq_ack(&mut self, level: u8) -> Option<u8> {
-        // GPGX: 44 cycles plus 6-15 wait cycles set by E-clock alignment.
-        const WAIT: [u32; 10] = [6, 15, 14, 13, 12, 11, 10, 9, 8, 7];
-        let e_phase = self.hw.irq_mclk.div_euclid(7).rem_euclid(10);
-        self.hw.stall += WAIT[e_phase as usize] * 7;
-        self.hw.vdp.ack(level);
-        self.hw.irq_stale = None;
-        None
-    }
-
-    fn tas_writeback(&self) -> bool {
-        false
     }
 }
 
@@ -1194,6 +1280,7 @@ impl Genesis {
             s.reset();
         }
         self.hw.cart.reset();
+        self.hw.sync_fast();
         if let Some(s) = &mut self.hw.svp {
             s.reset(&self.hw.cart.rom);
         }
@@ -1852,6 +1939,7 @@ impl Genesis {
         if svp.is_some() {
             self.hw.svp = svp;
         }
+        self.hw.sync_fast();
         true
     }
 }
