@@ -408,6 +408,46 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · 68000 instructions run back to back in the Mega Drive scheduler (M14k)
+
+Scope: a game-neutral cut in the scheduler's cost per 68000 instruction,
+with identical output. `Genesis::run_until` took every instruction through
+one general step: the delayed and stale interrupt records, whether the next
+step decodes an instruction, the bus refresh, and after the instruction the
+refresh it may cover, the delayed-interrupt bookkeeping, a Z80 control
+write, a mid-instruction interrupt, the stall and an SR write at the target.
+On ARM64 that took about 125 instructions per 68000 instruction besides the
+instruction itself (Castlevania: Bloodlines).
+
+Changes (`src/genesis/mod.rs`):
+- `run_plain` runs instructions back to back while no interrupt is held
+  back or stale: the interrupt level, the decode test, the refresh at the
+  fetch, the instruction, the refresh it covers and the time. An
+  instruction that writes BUSREQ or RESET, has an interrupt raised inside a
+  VDP write, stalls, or writes SR as the target passes is finished by
+  `finish_step`; a held interrupt, an interrupt to take, a halt, a stop or a
+  trace leaves the next step to the general path.
+- `finish_step` is the general step's code after the CPU step, moved
+  unchanged into a function both paths call. The general path now runs
+  instructions through `M68000::step`, so the decoder is inlined only into
+  the fast loop.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib` | 255 pass, among them the scheduler's delayed-interrupt, SR-write and wait-loop tests and `irq_signature`. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1`, which also hashes each frame's save state, over 3000 frames; `STATE_EVERY=7` over 2000 frames | 112 of 112 identical on every frame, 112 of 112 with every frame's state identical, 112 of 112 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (as in the entries below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=128ed5e bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −2.90% (Crack Down −5.71% to Super League −0.58%), homebrew mean −3.11% (asciiwar −12.84% to tronow −0.64%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `128ed5e` | Road Rash II −4.11%, Castlevania −3.43%, Gunstar Heroes −3.41%, Sonic 2 −3.05%, Streets of Rage 2 −2.94%, Mickey Mania −2.59%, Phantasy Star IV −1.05%. Instruction counts, not device timings. |
+| The same ARM64 count on all 112 Mega Drive ROMs for the YM2612, memory, renderer and scheduler entries together, against the wait-loop skip (`222b68d`) | Every game faster, none slower: commercial mean −20.21% (Frogger −26.23% to Virtua Racing −9.88%), homebrew mean −20.97% (pingouinbleu −33.34% to mega-cheril-perils −14.71%). |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 255 default and 323 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here; no build, export or option change. |
+
+Remaining limitation: in Castlevania 7,894 of 7,907 instructions a frame now
+stay in the fast loop, which with the opcode fetch and dispatch still costs
+about 100 ARM64 instructions per 68000 instruction before its handler runs.
+The Mega-CD's sub 68000 is unchanged.
+
 ### 2026-12-15 · Mega Drive line colours kept and whole cells drawn at once (M14k)
 
 Scope: a game-neutral speed-up of the Mega Drive renderer with identical

@@ -1436,6 +1436,10 @@ impl Genesis {
         // Wait loops fast-forward within this call only (`idle`).
         self.hw.idle_target = target;
         while self.cpu_mclk < target || std::mem::take(&mut sr_irq) {
+            if let Some(irq) = self.run_plain(target) {
+                sr_irq = irq;
+                continue;
+            }
             // These are rarely set: cleared only when set, they cost no store
             // on the usual path.
             let held = self.hw.irq_hold;
@@ -1498,79 +1502,9 @@ impl Genesis {
                 z80_ctl: 0,
                 z80: false,
             };
-            // Nothing since `fetch` was computed changes the CPU's state.
-            let c = if fetch {
-                self.cpu.step_instruction(&mut bus)
-            } else {
-                self.cpu.step(&mut bus)
-            };
+            let c = self.cpu.step(&mut bus);
             let z80_ctl = bus.z80_ctl;
-            let c = c.max(4);
-            // Only an instruction spanning the next refresh can defer it.
-            // The variable part never exceeds the instruction's own cycles.
-            let elapsed = c * 7;
-            if fetch
-                && start + elapsed >= self.hw.refresh
-                && refresh_skip(self.cpu.opcode(), c)
-                    .is_some_and(|v| start + v * 7 >= self.hw.refresh)
-            {
-                self.hw.refresh += REFRESH_MCLK;
-            }
-            if held.is_some() && fetch {
-                let at = handler_cycles(self.cpu.opcode(), c) * 7;
-                self.prev_start = start.wrapping_add_signed(at);
-            }
-            if z80_ctl != 0 {
-                self.z80_control(z80_ctl & 2 != 0, z80_ctl & 4 != 0, start);
-            }
-            let mid = self.hw.irq_mid;
-            if mid {
-                self.hw.irq_mid = false;
-                // The E-clock phase is this instruction's start.
-                self.prev_ipl = self.hw.vdp.ipl();
-            }
-            self.cpu_mclk += elapsed + std::mem::take(&mut self.hw.stall);
-            #[cfg(feature = "gpgx-parity")]
-            if let Some((before, _)) = held
-                && fetch
-                && writes_sr(self.cpu.opcode())
-                && before > (self.cpu.sr() >> 8) as u8 & 7
-            {
-                // Musashi checks the level from before the VDP write inside
-                // an SR write it lets through: that interrupt is entered (its
-                // acknowledge clears whichever one the VDP gives first) and
-                // the delayed level preempts it at once.
-                self.cpu.ipl = before;
-                self.hw.irq_mclk =
-                    self.frame_line as i64 * LINE_MCLK as i64 + self.prev_start as i32 as i64;
-                self.hw.line_cycle = self.cpu_mclk;
-                let mut bus = MainBus {
-                    hw: &mut self.hw,
-                    z80_ctl: 0,
-                    z80: false,
-                };
-                let e = self.cpu.step(&mut bus) * 7;
-                let e = e + std::mem::take(&mut self.hw.stall);
-                self.cpu_mclk += e;
-                self.prev_start = self.prev_start.wrapping_add(e);
-            }
-            if let Some((_, raised)) = held {
-                let now = self.hw.vdp.ipl();
-                self.hw.irq_stale = (now != raised).then_some((raised, now));
-            }
-            // GPGX takes an interrupt a VDP write raises inside that write
-            // (after the instruction it lets through), even past `target`.
-            if self.cpu_mclk >= target
-                && fetch
-                && (held.is_some() || mid || writes_sr(self.cpu.opcode()))
-            {
-                let vdp = self.hw.vdp.ipl();
-                let ipl = match self.hw.irq_stale {
-                    Some((level, at)) if at == vdp => level,
-                    _ => vdp,
-                };
-                sr_irq = ipl > (self.cpu.sr() >> 8) as u8 & 7;
-            }
+            sr_irq = self.finish_step(start, c, fetch, held, z80_ctl, target);
         }
         self.run_z80(target);
         // `gpgx-parity`: GPGX runs the Mega-CD only to the end of each line
@@ -1581,6 +1515,150 @@ impl Genesis {
         {
             s.run(target);
         }
+    }
+
+    /// Runs instructions back to back while each is all that happens, with
+    /// the bus refresh: no interrupt held back, stale or due, and no Z80
+    /// control write, mid-instruction interrupt, stall or (at `target`) SR
+    /// write inside it. Returns `None` when the next step needs
+    /// `run_until`'s general path, or else, once a step ends at `target` or
+    /// needs [`Genesis::finish_step`], whether an interrupt is taken at once.
+    #[inline(always)]
+    fn run_plain(&mut self, target: u32) -> Option<bool> {
+        if self.hw.irq_hold.is_some() || self.hw.irq_stale.is_some() {
+            return None;
+        }
+        self.hw.irq_delaying = false;
+        loop {
+            let ipl = self.hw.vdp.ipl();
+            self.cpu.ipl = ipl;
+            if !self.cpu.next_is_instruction() {
+                return None;
+            }
+            #[cfg(feature = "trace")]
+            {
+                let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, self.cpu_mclk);
+                crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
+            }
+            if self.cpu_mclk >= self.hw.refresh {
+                self.hw.refresh = self.cpu_mclk + REFRESH_MCLK;
+                self.cpu_mclk += 2 * 7;
+            }
+            let start = self.cpu_mclk;
+            (self.prev_start, self.prev_ipl) = (start, ipl);
+            self.hw.line_cycle = start;
+            let mut bus = MainBus {
+                hw: &mut self.hw,
+                z80_ctl: 0,
+                z80: false,
+            };
+            let c = self.cpu.step_instruction(&mut bus);
+            let z80_ctl = bus.z80_ctl;
+            let end = start + c.max(4) * 7;
+            if z80_ctl != 0
+                || self.hw.irq_mid
+                || self.hw.stall != 0
+                || end >= target && writes_sr(self.cpu.opcode())
+            {
+                return Some(self.finish_step(start, c, true, None, z80_ctl, target));
+            }
+            // As `finish_step` does.
+            if end >= self.hw.refresh
+                && refresh_skip(self.cpu.opcode(), c.max(4))
+                    .is_some_and(|v| start + v * 7 >= self.hw.refresh)
+            {
+                self.hw.refresh += REFRESH_MCLK;
+            }
+            self.cpu_mclk = end;
+            if end >= target {
+                return Some(false);
+            }
+            if self.hw.irq_hold.is_some() {
+                return None;
+            }
+        }
+    }
+
+    /// The rest of a step of `run_until` whose CPU step started at `start`
+    /// and took `c` cycles: the refresh, the delayed-interrupt bookkeeping,
+    /// a Z80 control write and the time. Returns whether an interrupt an SR
+    /// write lets through is taken at once, past `target`.
+    #[inline(never)]
+    fn finish_step(
+        &mut self,
+        start: u32,
+        c: u32,
+        fetch: bool,
+        held: Option<(u8, u8)>,
+        z80_ctl: u8,
+        target: u32,
+    ) -> bool {
+        let c = c.max(4);
+        // Only an instruction spanning the next refresh can defer it.
+        // The variable part never exceeds the instruction's own cycles.
+        let elapsed = c * 7;
+        if fetch
+            && start + elapsed >= self.hw.refresh
+            && refresh_skip(self.cpu.opcode(), c).is_some_and(|v| start + v * 7 >= self.hw.refresh)
+        {
+            self.hw.refresh += REFRESH_MCLK;
+        }
+        if held.is_some() && fetch {
+            let at = handler_cycles(self.cpu.opcode(), c) * 7;
+            self.prev_start = start.wrapping_add_signed(at);
+        }
+        if z80_ctl != 0 {
+            self.z80_control(z80_ctl & 2 != 0, z80_ctl & 4 != 0, start);
+        }
+        let mid = self.hw.irq_mid;
+        if mid {
+            self.hw.irq_mid = false;
+            // The E-clock phase is this instruction's start.
+            self.prev_ipl = self.hw.vdp.ipl();
+        }
+        self.cpu_mclk += elapsed + std::mem::take(&mut self.hw.stall);
+        #[cfg(feature = "gpgx-parity")]
+        if let Some((before, _)) = held
+            && fetch
+            && writes_sr(self.cpu.opcode())
+            && before > (self.cpu.sr() >> 8) as u8 & 7
+        {
+            // Musashi checks the level from before the VDP write inside
+            // an SR write it lets through: that interrupt is entered (its
+            // acknowledge clears whichever one the VDP gives first) and
+            // the delayed level preempts it at once.
+            self.cpu.ipl = before;
+            self.hw.irq_mclk =
+                self.frame_line as i64 * LINE_MCLK as i64 + self.prev_start as i32 as i64;
+            self.hw.line_cycle = self.cpu_mclk;
+            let mut bus = MainBus {
+                hw: &mut self.hw,
+                z80_ctl: 0,
+                z80: false,
+            };
+            let e = self.cpu.step(&mut bus) * 7;
+            let e = e + std::mem::take(&mut self.hw.stall);
+            self.cpu_mclk += e;
+            self.prev_start = self.prev_start.wrapping_add(e);
+        }
+        if let Some((_, raised)) = held {
+            let now = self.hw.vdp.ipl();
+            self.hw.irq_stale = (now != raised).then_some((raised, now));
+        }
+        // GPGX takes an interrupt a VDP write raises inside that write
+        // (after the instruction it lets through), even past `target`.
+        if self.cpu_mclk >= target
+            && fetch
+            && (held.is_some() || mid || writes_sr(self.cpu.opcode()))
+        {
+            let vdp = self.hw.vdp.ipl();
+            let ipl = match self.hw.irq_stale {
+                Some((level, at)) if at == vdp => level,
+                _ => vdp,
+            };
+            return ipl > (self.cpu.sr() >> 8) as u8 & 7;
+        }
+        false
     }
 
     fn run_z80(&mut self, target: u32) {
