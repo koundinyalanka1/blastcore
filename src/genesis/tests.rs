@@ -1003,6 +1003,25 @@ fn the_fast_read_table_follows_every_mapper() {
     cd.reset();
     assert_eq!(check_fast_reads(&mut cd), 0);
 
+    // ROMs that end within a page, mirrored through $3FFFFF: reads past
+    // the end are left to the full decode, which returns $FFFF.
+    for size in [0x6000, 0x1_8000] {
+        let mut rom = rom_with_header(size, b"GM 00000000-00", b"SHORT");
+        fill(&mut rom, 9);
+        let mut g = Genesis::new(&rom, None).unwrap();
+        assert_eq!(check_fast_reads(&mut g), all & !sram, "{size:#x}");
+        let word = |i: usize| u16::from_be_bytes([rom[i], rom[i + 1]]);
+        let mut bus = main_bus(&mut g);
+        assert_eq!(bus.read16(size as u32 - 2), word(size - 2));
+        if size < 0x1_0000 {
+            assert_eq!(bus.read16(size as u32), 0xffff);
+            assert_eq!(bus.read16(0x31_0000 | (size as u32 - 2)), word(size - 2));
+        } else {
+            assert_eq!(bus.read16(0x1_8000), 0xffff);
+            assert_eq!(bus.read16(0x3_7ffe), word(size - 2));
+        }
+    }
+
     // SSF2 banks above 4 MiB.
     let mut rom = rom_with_header(0x50_0000, b"GM 00000000-00", b"BANKED");
     fill(&mut rom, 11);

@@ -760,8 +760,9 @@ pub struct Cart {
     /// For each 64 KiB page of $000000-$3FFFFF, the ROM offset of its
     /// first byte when every read in the page is a plain ROM read through
     /// a linear mapping, else [`SLOW`]: the 68000's fast path
-    /// ([`Cart::fast_read16`]). Rebuilt by [`Cart::refresh_fast`] after
-    /// anything that can change the mapping.
+    /// ([`Cart::fast_read16`], which leaves reads past the ROM's end to the
+    /// full decode). Rebuilt by [`Cart::refresh_fast`] after anything that
+    /// can change the mapping.
     fast: [u32; 64],
     /// Pages a device decodes before the cartridge (the SVP's DRAM, a
     /// Mega-CD's boot ROM): never fast.
@@ -1052,16 +1053,20 @@ impl Cart {
                 continue;
             }
             fast |= 1 << p;
+            // Only reads past the ROM's end are left to the full decode.
+            let end = |a: u32, n: usize| self.fast[p as usize] as usize + (a & 0xffff) as usize + n;
             for a in (p << 16..(p + 1) << 16).step_by(2) {
-                assert_eq!(self.fast_read16(a), self.read16(a, [0, 0]), "word ${a:06X}");
+                match self.fast_read16(a) {
+                    Some(w) => assert_eq!(Some(w), self.read16(a, [0, 0]), "word ${a:06X}"),
+                    None => assert!(end(a, 2) > self.rom.len(), "word ${a:06X}"),
+                }
             }
             for a in (p << 16..(p + 1) << 16).step_by(0x3e) {
                 for b in [a, a + 1] {
-                    assert_eq!(
-                        self.fast_read8(b),
-                        self.read8_bus(b, [0, 0]),
-                        "byte ${b:06X}"
-                    );
+                    match self.fast_read8(b) {
+                        Some(v) => assert_eq!(Some(v), self.read8_bus(b, [0, 0]), "byte ${b:06X}"),
+                        None => assert!(end(b, 1) > self.rom.len(), "byte ${b:06X}"),
+                    }
                 }
             }
         }
@@ -1111,7 +1116,8 @@ impl Cart {
     /// reads are plain ROM reads through [`Cart::rom_offset`] that rise
     /// with the address, else [`SLOW`]: the conditions under which
     /// `MainBus` reads reach [`Cart::read16`] and [`Cart::read8_bus`] and
-    /// they read the ROM.
+    /// they read the ROM. The ROM may end within the page (a ROM under 64
+    /// KiB, or one whose size is not a multiple of it).
     fn fast_page(&self, p: u32) -> u32 {
         let a = p << 16;
         let end = a | 0xffff;
@@ -1136,7 +1142,7 @@ impl Cart {
         // The mask is 2^n - 1 with n >= 16, so a page-aligned offset stays
         // whole under it.
         let base = base & self.rom_mask;
-        if base & 0xffff != 0 || base + 0x1_0000 > self.rom.len() {
+        if base & 0xffff != 0 || base >= self.rom.len() {
             return SLOW;
         }
         base as u32

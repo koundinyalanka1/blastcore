@@ -408,6 +408,35 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · Small cartridges read through the fast path (M14k)
+
+Scope: a game-neutral speed-up with identical output, found while auditing
+a wait-loop speed-up on the homebrew set. The 68000's fast read path
+(`Cart::fast_read16`, a table of 64 KiB pages that `Cart::refresh_fast`
+rebuilds) served only pages that the ROM covers in full. A ROM under 64
+KiB therefore had no fast page, and every instruction fetch and ROM read
+took the full decode; so did the last page of a ROM whose size is not a
+multiple of 64 KiB. The fast reads already check the ROM's end and leave
+reads past it to the full decode, which returns $FFFF there.
+`Cart::fast_page` (`src/genesis/cart.rs`) now accepts a page that the ROM
+only partly covers. `Cart::check_fast` accepts a fast read that declines
+only past the ROM's end, and the mapper test adds two such ROMs (24 KiB
+and 96 KiB), their mirrors and the reads past their end.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib the_fast_read_table_follows_every_mapper`, debug and release | Passes; with the old rule the new case fails. Debug builds also compare every fast read with the full decode. |
+| `BASE=636f925 bash scripts/check-exact.sh <folder> 3000` on the 62 homebrew and 50 commercial Mega Drive ROMs; `STATE_EVERY=7` on the homebrew set over 2000 frames | 112 of 112 identical on every frame; 62 of 62 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (as in the entries below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=636f925 bash scripts/arm-count.sh <rom> 3000 300` on the 29 homebrew ROMs whose size is not a multiple of 64 KiB (all 50 commercial ROMs are) | The five under 64 KiB: pongram (4 KiB) −15.80%, starchaser −12.37%, odeiocarros −11.62%, scorpionilluminati −9.89%, crazydriver −9.38%. Nine others faster by up to 0.68% (redqueenrampage), 15 unchanged to the instruction, none slower. |
+| `NDK=<r30> BASE=636f925 bash scripts/arm-count.sh <rom> 3000 30` (ARM64, frames 3000 to 3029) | pongram −17.90%, starchaser −14.09%, odeiocarros −13.36%, crazydriver −11.72%, scorpionilluminati −11.61%, virtuaworm −0.01%. Instruction counts, not device timings. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 247 default and 315 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: no build, export or option change. |
+
+Remaining limitation: pages that a device decodes before the cartridge (the
+Mega-CD's boot ROM, the SVP's DRAM) still take the full decode, as do the
+Mega-CD's program and word RAM.
+
 ### 2026-12-15 · Fewer stores per 68000 instruction (M14k)
 
 Scope: a game-neutral cut in the Mega Drive scheduler's cost per 68000
