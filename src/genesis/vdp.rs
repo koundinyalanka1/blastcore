@@ -83,7 +83,7 @@ struct Obj {
 
 #[derive(Clone)]
 pub struct Vdp {
-    pub vram: Vec<u8>,
+    pub vram: Box<[u8; 0x10000]>,
     /// Internal copy of the sprite table: Y, size and link come from here,
     /// updated only by VRAM writes inside the table (GPGX `sat`).
     sat: Vec<u8>,
@@ -191,7 +191,7 @@ impl Vdp {
             }
         }
         Self {
-            vram: vec![0; 0x10000],
+            vram: vec![0; 0x10000].into_boxed_slice().try_into().unwrap(),
             sat: vec![0; 0x400],
             obj: [[Obj::default(); 20]; 2],
             obj_count: [0; 2],
@@ -1141,9 +1141,13 @@ impl Vdp {
             (entry & 0x7ff) as usize * 32
         };
         // Four aligned bytes: a cell row never crosses the end of VRAM.
-        let a = tile + ty as usize * 4;
-        let bytes: [u8; 4] = self.vram[a..a + 4].try_into().unwrap_or_default();
-        let mut row = u32::from_be_bytes(bytes);
+        let a = (tile + ty as usize * 4) & 0xfffc;
+        let mut row = u32::from_be_bytes([
+            self.vram[a],
+            self.vram[a + 1],
+            self.vram[a + 2],
+            self.vram[a + 3],
+        ]);
         if entry & 0x800 != 0 {
             row = reverse_nibbles(row);
         }
@@ -1445,7 +1449,7 @@ impl Vdp {
     }
 
     pub fn save(&self, w: &mut StateWriter) {
-        w.bytes(&self.vram);
+        w.bytes(&self.vram[..]);
         w.u16s(&self.cram);
         w.u16s(&self.vsram);
         w.bytes(&self.regs);
@@ -1514,7 +1518,7 @@ impl Vdp {
     }
 
     pub fn load_legacy(&mut self, r: &mut StateReader) {
-        r.bytes_into(&mut self.vram);
+        r.bytes_into(&mut self.vram[..]);
         r.u16s_into(&mut self.cram);
         r.u16s_into(&mut self.vsram);
         r.bytes_into(&mut self.regs);

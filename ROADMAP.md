@@ -408,6 +408,27 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-15 · Video and Z80 memory as fixed-size arrays (M14k)
+
+Scope: a game-neutral speed-up with identical output. VRAM (64 KiB) and Z80
+RAM (8 KiB) were vectors, so every index, though masked to the memory's
+size, also had its bounds checked: the compiler cannot know a vector's
+length. Both are now boxed arrays of their size (`Vdp::vram` in
+`src/genesis/vdp.rs`, `Hw::zram` in `src/genesis/mod.rs`), where a masked
+index needs no check, and the four bytes of a cell row are one load. Save
+states keep their layout. Work RAM stays a vector: `Machine::memory` hands
+it out as one, and `Machine::adopt` swaps it into a machine rebuilt for new
+options so that frontends' pointers stay valid.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1`, which also hashes each frame's save state, over 3000 frames; `STATE_EVERY=7` over 2000 frames | 112 of 112 identical on every frame, 112 of 112 with every frame's state identical, 112 of 112 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe (as in the entries below) | 200 of 200 hashes match. |
+| `ARCH=host BASE=91afd9b bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −3.09% (Williams Arcade's Greatest Hits −4.55% to Rambo III −1.79%), homebrew mean −3.06% (pingouinbleu −4.78% to asciiwar −1.40%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `91afd9b` | Phantasy Star IV −3.52%, Castlevania −2.59% (VRAM −2.00%, Z80 RAM −0.60%), Streets of Rage 2 −2.52%, Sonic 2 −2.49%, Road Rash II −2.43%, Mickey Mania −2.30%, Gunstar Heroes −2.23%. Instruction counts, not device timings. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 253 default and 321 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here; no build, export or option change. |
+
 ### 2026-12-15 · YM2612 synthesis with folded tables and one operator network per algorithm (M14k)
 
 Scope: a game-neutral speed-up with identical output. After the 68000, the

@@ -165,7 +165,7 @@ impl SoundClock {
 pub struct Hw {
     /// 64 KiB work RAM; byte at address `a` is stored at `a ^ 1` (GPGX layout).
     pub ram: Vec<u8>,
-    pub zram: Vec<u8>,
+    pub zram: Box<[u8; 0x2000]>,
     pub cart: Cart,
     pub vdp: Vdp,
     pub psg: Psg,
@@ -1248,7 +1248,7 @@ impl Genesis {
         let svp = svp::present(&cart.rom).then(|| Box::new(svp::Svp::new(&cart.rom)));
         let hw = Hw {
             ram: vec![0; 0x10000],
-            zram: vec![0; 0x2000],
+            zram: vec![0; 0x2000].into_boxed_slice().try_into().unwrap(),
             cart,
             vdp: Vdp::new(pal),
             psg: Psg::new(),
@@ -1838,7 +1838,7 @@ impl Genesis {
         self.cpu.save(&mut w);
         self.z80.save(&mut w);
         w.bytes(&self.hw.ram);
-        w.bytes(&self.hw.zram);
+        w.bytes(&self.hw.zram[..]);
         self.hw.cart.save(&mut w);
         self.hw.vdp.save(&mut w);
         self.hw.psg.save(&mut w);
