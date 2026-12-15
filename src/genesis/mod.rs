@@ -567,13 +567,9 @@ impl Hw {
             // A discrete YM2612 drives status only at port 0, with BUSY held for
             // 32 FM clocks after a data write (GPGX `YM2612_Read`).
             0x4000..=0x5fff if a & 3 == 0 => {
-                self.ym_to(self.ym_time(z80));
-                self.ym.status()
-                    | if self.ym_time(z80) < self.ym_busy {
-                        0x80
-                    } else {
-                        0
-                    }
+                let t = self.ym_time(z80);
+                self.ym_to(t);
+                self.ym.status() | if t < self.ym_busy { 0x80 } else { 0 }
             }
             0x4000..=0x5fff => 0,
             _ => 0xff,
@@ -1026,7 +1022,37 @@ impl MainBus<'_> {
 struct ZBus<'a>(&'a mut Hw);
 
 impl Z80Bus for ZBus<'_> {
+    // The Z80's own RAM takes the fast path: nothing else decodes it.
+    #[inline]
     fn read(&mut self, a: u16) -> u8 {
+        if a < 0x4000 {
+            return self.0.zram[(a & 0x1fff) as usize];
+        }
+        self.read_full(a)
+    }
+
+    #[inline]
+    fn write(&mut self, a: u16, v: u8) {
+        // Trace builds take the full path, which watches Z80 RAM.
+        #[cfg(not(feature = "trace"))]
+        if a < 0x4000 {
+            self.0.zram[(a & 0x1fff) as usize] = v;
+            return;
+        }
+        self.write_full(a, v)
+    }
+
+    fn input(&mut self, _port: u16) -> u8 {
+        0xff
+    }
+
+    fn output(&mut self, _port: u16, _v: u8) {}
+}
+
+impl ZBus<'_> {
+    /// The full decode of a read.
+    #[inline(never)]
+    fn read_full(&mut self, a: u16) -> u8 {
         let hw = &mut *self.0;
         match a {
             0..=0x7eff => hw.z80_area_read(a as u32, true),
@@ -1066,7 +1092,9 @@ impl Z80Bus for ZBus<'_> {
         }
     }
 
-    fn write(&mut self, a: u16, v: u8) {
+    /// The full decode of a write.
+    #[inline(never)]
+    fn write_full(&mut self, a: u16, v: u8) {
         let hw = &mut *self.0;
         if a < 0x7f00 {
             hw.z80_area_write(a as u32, v, true);
@@ -1091,12 +1119,6 @@ impl Z80Bus for ZBus<'_> {
             .write8(addr, v);
         }
     }
-
-    fn input(&mut self, _port: u16) -> u8 {
-        0xff
-    }
-
-    fn output(&mut self, _port: u16, _v: u8) {}
 }
 
 pub struct Genesis {
@@ -1367,13 +1389,17 @@ impl Genesis {
             }
             let start = self.cpu_mclk;
             let ipl = self.cpu.ipl;
-            let at = if ipl == self.prev_ipl {
-                self.prev_start
-            } else {
-                start
-            };
-            // Avoid u32 wrap across frame_line == 0 when `prev_start` came from the previous line.
-            self.hw.irq_mclk = line_mclk + at as i32 as i64;
+            if !fetch {
+                // The E-clock reference of an interrupt acknowledge, which
+                // only a step that runs no instruction can make.
+                let at = if ipl == self.prev_ipl {
+                    self.prev_start
+                } else {
+                    start
+                };
+                // Avoid u32 wrap across frame_line == 0 when `prev_start` came from the previous line.
+                self.hw.irq_mclk = line_mclk + at as i32 as i64;
+            }
             (self.prev_start, self.prev_ipl) = if fetch { (start, ipl) } else { (0, 0xff) };
             if held.is_some() && fetch {
                 // GPGX takes the delayed interrupt with the E-clock phase of
@@ -1476,39 +1502,40 @@ impl Genesis {
     }
 
     fn run_z80(&mut self, target: u32) {
+        // Only the 68000 moves BUSREQ and RESET (`z80_control`, which runs
+        // the Z80 up to its write first).
+        if !self.hw.z80_running() {
+            self.z80_mclk = self.z80_mclk.max(target);
+            return;
+        }
         while self.z80_mclk < target {
-            if self.hw.z80_running() {
-                self.z80.irq = self.hw.z80_irq;
-                #[cfg(feature = "trace")]
-                {
-                    let z = &self.z80;
-                    let mclk = self.frame_line * LINE_MCLK + self.z80_mclk;
-                    crate::trace::z80(self.frames, z.pc, mclk, z.a, z.irq, z.iff1);
-                }
-                // A HALT, an interrupt being taken and code outside Z80 RAM
-                // access at the instruction's start.
+            self.z80.irq = self.hw.z80_irq;
+            #[cfg(feature = "trace")]
+            {
                 let z = &self.z80;
-                if z.halted || (z.irq && z.iff1) || z.pc >= 0x4000 {
-                    (self.hw.z80_cycle, self.hw.z80_instr) = (self.z80_mclk, None);
-                } else {
-                    self.hw.z80_instr = Some((self.z80_mclk, z.pc));
-                }
-                let instr = self.hw.z80_instr;
-                let c = self.z80.step(&mut ZBus(&mut self.hw));
-                if std::mem::take(&mut self.hw.z80_bus_wait) > 0 {
-                    // The instruction resumes after its last 68000-bus
-                    // access with the cycles GPGX counts after the accesses.
-                    let table = instr.map_or(0, |(_, pc)| {
-                        let code =
-                            std::array::from_fn(|i| self.hw.zram[(pc as usize + i) & 0x1fff]);
-                        crate::cpu::z80::base_cycles(code)
-                    });
-                    self.z80_mclk = self.hw.z80_cycle + c.saturating_sub(table) * 15;
-                } else {
-                    self.z80_mclk += c * 15;
-                }
+                let mclk = self.frame_line * LINE_MCLK + self.z80_mclk;
+                crate::trace::z80(self.frames, z.pc, mclk, z.a, z.irq, z.iff1);
+            }
+            // A HALT, an interrupt being taken and code outside Z80 RAM
+            // access at the instruction's start.
+            let z = &self.z80;
+            if z.halted || (z.irq && z.iff1) || z.pc >= 0x4000 {
+                (self.hw.z80_cycle, self.hw.z80_instr) = (self.z80_mclk, None);
             } else {
-                self.z80_mclk = target;
+                self.hw.z80_instr = Some((self.z80_mclk, z.pc));
+            }
+            let instr = self.hw.z80_instr;
+            let c = self.z80.step(&mut ZBus(&mut self.hw));
+            if std::mem::take(&mut self.hw.z80_bus_wait) > 0 {
+                // The instruction resumes after its last 68000-bus
+                // access with the cycles GPGX counts after the accesses.
+                let table = instr.map_or(0, |(_, pc)| {
+                    let code = std::array::from_fn(|i| self.hw.zram[(pc as usize + i) & 0x1fff]);
+                    crate::cpu::z80::base_cycles(code)
+                });
+                self.z80_mclk = self.hw.z80_cycle + c.saturating_sub(table) * 15;
+            } else {
+                self.z80_mclk += c * 15;
             }
         }
     }
