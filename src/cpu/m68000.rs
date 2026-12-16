@@ -347,7 +347,19 @@ impl M68000 {
         mode < 7 || reg <= 4
     }
 
+    /// [`M68000::ea_inline`] in a function of its own, for the
+    /// instructions that do not inline it.
+    #[inline(never)]
     fn ea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<Op> {
+        self.ea_inline(bus, mode, reg, sz)
+    }
+
+    /// The operand at `mode` and `reg`, after its extension words and
+    /// address register update. MOVE (for both its operands), TST and LEA,
+    /// about a third of the instructions games run, inline it, so that the
+    /// operand's kind folds into the read or write that follows.
+    #[inline(always)]
+    fn ea_inline<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<Op> {
         let r = reg as usize;
         Ok(match mode {
             0 => Op::D(reg as u8),
@@ -390,7 +402,7 @@ impl M68000 {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_op<B: M68kBus>(&mut self, bus: &mut B, op: Op, sz: u32) -> R<u32> {
         Ok(match op {
             Op::D(r) => self.d[r as usize] & mask(sz),
@@ -830,7 +842,16 @@ impl M68000 {
         match op >> 12 {
             0x0 => self.group0(bus, op, mode, reg, rx),
             0x1..=0x3 => self.op_move(bus, op, mode, reg),
-            0x4 => self.group4(bus, op, mode, reg, rx),
+            // NOP, which some games run by the thousand, without a call;
+            // LEA and TST, which inline the operand lookup, in functions
+            // of their own: inlined into `group4`, it would have every other
+            // instruction there save more registers.
+            0x4 => match op {
+                0x4e71 => Ok(()),
+                _ if op & 0x1c0 == 0x1c0 => self.op_lea(bus, mode, reg, rx),
+                0x4a00..=0x4abf => self.op_tst(bus, mode, reg, 1 << ((op >> 6) & 3)),
+                _ => self.group4(bus, op, mode, reg, rx),
+            },
             0x5 => self.group5(bus, op, mode, reg),
             0x6 => self.op_branch(bus, op),
             0x7 => {
@@ -1078,7 +1099,8 @@ impl M68000 {
             return self.illegal(bus);
         }
         let long = sz == 4;
-        let v = self.read_ea(bus, mode, reg, sz)?;
+        let src = self.ea_inline(bus, mode, reg, sz)?;
+        let v = self.read_op(bus, src, sz)?;
         self.cycles += Self::ea_time(mode, reg, long);
         if dmode == 1 {
             self.a[dreg as usize] = if sz == 2 { sext16(v) } else { v };
@@ -1092,7 +1114,7 @@ impl M68000 {
         let old = self.sr;
         self.set_nz_keep_x(v, sz);
         let dst_pc = self.pc;
-        let dst = self.ea(bus, dmode, dreg, sz)?;
+        let dst = self.ea_inline(bus, dmode, dreg, sz)?;
         if !cfg!(feature = "gpgx-parity")
             && sz > 1
             && let Op::M(addr) = dst
@@ -1276,15 +1298,7 @@ impl M68000 {
             return self.jump(addr);
         }
         if op & 0x1c0 == 0x1c0 {
-            if !Self::control(mode, reg) {
-                return self.illegal(bus);
-            }
-            let Op::M(addr) = self.ea(bus, mode, reg, 4)? else {
-                unreachable!()
-            };
-            self.a[rx] = addr;
-            self.cycles += Self::lea_time(mode, reg);
-            return Ok(());
+            return self.op_lea(bus, mode, reg, rx);
         }
         if op & 0x1c0 == 0x180 {
             return self.chk(bus, mode, reg, rx);
@@ -1437,18 +1451,38 @@ impl M68000 {
                     }
                     return Ok(());
                 }
-                let sz = size_bits(size).unwrap();
-                if mode == 1 || !Self::alterable(mode, reg) {
-                    return self.illegal(bus);
-                }
-                let v = self.read_ea(bus, mode, reg, sz)?;
-                self.cycles += Self::ea_time(mode, reg, sz == 4);
-                self.set_nz_keep_x(v, sz);
-                Ok(())
+                self.op_tst(bus, mode, reg, size_bits(size).unwrap())
             }
             0xc if size >= 2 => self.movem(bus, op, mode, reg, true),
             _ => self.illegal(bus),
         }
+    }
+
+    /// LEA: the control address at `mode` and `reg` into A`rx`.
+    #[inline(never)]
+    fn op_lea<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, rx: usize) -> R<()> {
+        if !Self::control(mode, reg) {
+            return self.illegal(bus);
+        }
+        let Op::M(addr) = self.ea_inline(bus, mode, reg, 4)? else {
+            unreachable!()
+        };
+        self.a[rx] = addr;
+        self.cycles += Self::lea_time(mode, reg);
+        Ok(())
+    }
+
+    /// TST of `sz` bytes (1, 2 or 4) at `mode` and `reg`.
+    #[inline(never)]
+    fn op_tst<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<()> {
+        if mode == 1 || !Self::alterable(mode, reg) {
+            return self.illegal(bus);
+        }
+        let src = self.ea_inline(bus, mode, reg, sz)?;
+        let v = self.read_op(bus, src, sz)?;
+        self.cycles += Self::ea_time(mode, reg, sz == 4);
+        self.set_nz_keep_x(v, sz);
+        Ok(())
     }
 
     fn control(mode: u16, reg: u16) -> bool {

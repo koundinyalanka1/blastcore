@@ -408,6 +408,37 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-16 · 68000 operand lookup inlined into MOVE, TST and LEA, and NOP without a call (M14k)
+
+Scope: a game-neutral cut in the cost of the 68000 instructions games run
+most, with identical output. The operand lookup, `ea`, was a call for every
+instruction that takes an effective address, so the read or write that
+followed decided the operand's kind (register, memory or immediate) again.
+MOVE, TST and LEA are about a third of the instructions games run.
+
+Changes (`src/cpu/m68000.rs`):
+- `ea_inline` holds the lookup and is always inlined; `ea` calls it for the
+  other instructions. MOVE (for both its operands), TST and LEA inline it,
+  and `read_op`, which reads the operand, is always inlined too, so the
+  operand's kind folds into the access that follows.
+- `execute` runs NOP without a call, and LEA and TST each in a function of
+  its own rather than in group 4's handler: inlined there, they made every
+  other instruction of the group save more registers.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `SST_M68000=local-media/m68000-tests/v1 cargo +stable test --locked --offline --release --lib m68000_vectors -- --ignored --nocapture` | 261,894 of 261,894 ordinary cases in state and cycles and 55,606 of 55,606 address-error cases. Optional local media. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1` over 3000 frames; `STATE_EVERY=7` over 2000 frames | 112 of 112 identical on every frame, 112 of 112 with every frame's state identical, 112 of 112 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe | 200 of 200 hashes match. |
+| `ARCH=host BASE=2b8604f bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −2.24% (Grand Slam Tennis −4.63% to NFL 98 −0.17%), homebrew mean −2.41% (asciiwar −10.47% to tronow −0.11%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `2b8604f`, on all 112 Mega Drive ROMs | Every game fewer, none more: commercial mean −2.88% (Grand Slam Tennis −5.54% to NFL 98 −0.52%), homebrew mean −2.96% (asciiwar −11.09% to goplanes −0.23%). Road Rash II −5.13%, Castlevania −4.35%, Gunstar Heroes −4.03%, Sonic 2 −3.96%, Streets of Rage 2 −3.19%, Mickey Mania −3.13%, Phantasy Star IV −1.66%. Instruction counts, not device timings. |
+| The same for two earlier versions, on the seven games above and asciiwar | With TST and LEA inlined into group 4's handler, asciiwar took 1.18% more instructions: 94% of what it runs is NOP (an opcode histogram), which went through that handler, whose prologue then saved three more registers. With them in functions of their own, asciiwar took 3.54% more through the tests ahead of NOP; NOP's own case turned that into the 11.09% fewer above. |
+| `size` of the ARM64 count program | Code 2,668,546 bytes at `2b8604f`, 2,688,690 with this change. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 255 default and 323 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here, and the Mega-CD's sub 68000 runs this same CPU code; no build, export or option change. |
+
+Remaining limitation: the other instructions still call `ea`.
+
 ### 2026-12-15 · 68000 operand results returned in registers (M14k)
 
 Scope: a game-neutral cut in the cost of every 68000 operand, with
