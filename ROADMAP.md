@@ -408,6 +408,123 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-17 · The Z80's wait loops skipped exactly (M14k)
+
+Scope: a game-neutral cut in the Mega Drive's Z80 cost, with identical
+output. The sound CPU spends most of its instructions waiting: for its
+interrupt (`NOP; JP *-1`, HALT), for the 68000 to leave a command in Z80 RAM
+(`LD A,(nn); OR A; JR Z,*-4`), for a YM2612 timer or BUSY flag (`BIT
+0,(HL); JR Z,*-2`, `LD A,($4000); RRCA; JR NC,*-4`) or for a delay count to
+run out (`DEC A; JR NZ,*-1`, `NOP; DJNZ *-1`). Within one `run_z80` call
+nothing but the Z80 runs: the 68000 has run to the call's target before it,
+so nothing else changes Z80 RAM or the interrupt line. A pass of a loop that
+reads only Z80 RAM and an unchanging YM2612 status, leaves Z80 RAM as it
+found it, does not touch R and leaves every register as it found it (but
+R's count of opcode fetches) repeats in the same time, up to the call's
+target or the first pass that would read a new status.
+
+Changes:
+- `src/cpu/z80.rs`: the `Z80Bus` trait reports where a pass can end
+  (`jumped_back`: a taken `JR`, `DJNZ` or `JP` back, or a step spent halted)
+  and the accesses to R (`refresh_access`: `LD A,R` and `LD R,A`). Both do
+  nothing by default, so the Master System, Game Gear and SG-1000 bus runs
+  the same code. `repeats` compares every register and latch but R's fetch
+  count and the cycle count; `repeat_passes` advances R and the cycles over
+  n passes; `delay_passes` runs at once the passes of a counted delay
+  (`DJNZ` over up to five `NOP`s, `DEC r` with `JR NZ` or `JP NZ`) when no
+  interrupt can come first.
+- `src/genesis/z80_idle.rs` (new): at a jump back of less than 24 bytes,
+  `ZLoop::arrive` runs a counted delay at once or checks the loop there. The
+  check runs passes as `run_z80` would, but on a bus of its own (`PassBus`)
+  that notes what each pass does. A read outside Z80 RAM other than the
+  YM2612's, a write outside Z80 RAM, an access to R, a status read that
+  differs from the pass's first, or more than eight changed Z80 RAM bytes
+  rule the pass out. A pass may change up to eight bytes if it restores
+  them, so a `CALL`, `PUSH` or `POP` in a loop does not rule it out. Once a
+  pass repeats, the CPU advances over the later passes that fit before the
+  call's target, and before the first that would read the YM2612 status
+  change: when BUSY ends (`ym_busy`) or a timer next sets its flag
+  (`Ym2612::samples_to_flag`). Heads where eight arrivals found no repeat
+  are rejected, and every 64 frames checked again. At the head where a pass
+  last repeated, an arrival checks nothing unless twice that pass's time is
+  left in the call, room to check a pass and skip another. A pass longer
+  than half a line never leaves that room, so such an arrival also counts
+  against the head.
+- `src/genesis/mod.rs`: `run_z80` tests one event word after each
+  instruction (`z80_events`: a bus wait or a jump back) where it tested the
+  bus-wait count, reads the interrupt line once a call, and calls `arrive`
+  only after a jump back. The rejected heads sit in the Z80 RAM allocation
+  (`ZRam`), which the bus already reaches, so `Hw` keeps the layout it had.
+- `src/chips/ym2612.rs`: `samples_to_flag`. `refresh_freq` works out each
+  slot's F-number and key code once, and its four rates one by one.
+- `src/machine.rs`: `Machine::run` is `#[inline]`.
+- Tests: `z80_wait_loops_fast_forward_exactly` runs 23 programs with and
+  without the skip, from four starting clocks over 48 calls with the
+  interrupt line raised in some, requires the same clock and save state
+  after every call, and requires skips in exactly the 17 that can skip:
+  five counted delays, three loops that wait on a register or Z80 RAM, a
+  call in a loop, a pass that changes a byte and restores it, two waits for
+  BUSY after a write, waits for timers A and B, two polls a pass that
+  straddle a change, HALT, and a loop the interrupt routine runs in. It
+  requires none in a loop whose length R picks, one that sets R, one that
+  reads 68000 memory, one that writes the YM2612 each pass, or one that
+  increments a register or a byte.
+  `z80_wait_loop_passes_restore_at_most_eight_bytes` checks the limit on
+  changed bytes, `polls_stop_before_the_status_changes` the last pass
+  before a new status, and
+  `z80_wait_loops_longer_than_half_a_line_are_set_aside` that the head of a
+  126-T-state pass is rejected once a pass has repeated there.
+
+How the layout was found: with each pass's notes kept on the bus every
+instruction uses (a store for each changed Z80 RAM byte and each status
+read), every Z80 instruction paid for them, and Columns and Earthworm Jim
+ran 0.04% and 0.07% more ARM64 instructions than before. The check now runs
+on its own bus, with its own copy of the CPU's code, so other instructions
+only test the event word. LLVM then laid out `run_z80`'s loop with a `cbnz`
+and a `b` where one `cbz` had closed it, 1.2 more ARM64 instructions per Z80
+instruction; `std::hint::cold_path()` in the event branch keeps the test as
+the loop's branch back. The audits then found three effects of code moving
+between LLVM's codegen units, none in the new code: `Machine::run` was no
+longer inlined into `retro_run` (21 more x86-64 instructions a frame in
+every 8-bit game), `refresh_freq` became a rolled loop over the slots (537
+more ARM64 instructions a frame in asciiwar), and the 256-byte table, in
+`Hw` at first, moved `Hw::ram` beyond the reach of a paired load in
+`Hw::idle_loop` (80 more in barbarian). The changes to
+`src/machine.rs` and `refresh_freq`, and the table in `ZRam`, remove them.
+Clearing the tables on the console's own frame count, with one test a frame,
+removed the last 2 instructions a frame. The first full audit then found
+starchaser 1.10% slower on ARM64 (1.01% on the host), and Golden Axe and
+MegaGames 3in1 0.06% and 0.16%. Their sound drivers wait in passes of 125
+T-states or more, longer than half a line, and starchaser's about 190
+checks a frame each ran a pass on the check's bus with no room left to skip
+another. With the rule for the head where a pass last repeated, starchaser
+runs 0.24% fewer ARM64 instructions than before the change, Golden Axe
+0.16% and MegaGames 3in1 0.14%.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib z80` | 20 passed, 1 ignored. |
+| 24 changes to the new code, each run against the tests above: no note of an access to R, of a changed byte, of a write or of a read outside Z80 RAM, of a status read, or of a status that differs, or the notes ignored; changed bytes past the eighth not noted; restored bytes not compared; registers not compared; R's fetches or a pass's time one too many; one pass too many skipped; polls counted up to the change; a bus wait's time ignored; and in `refresh_freq`, a rate from the wrong register, `RR` without its low bit, the key code wrong for the increment or a rate, and channel 3's special F-numbers ignored; and at the head where a pass last repeated, no count against the head, one pass's time left where two are needed, or a whole line where half | The tests fail on all 24. Two more changes survive and are harmless: without the check's exit at an interrupt, the CPU takes it in the check, which matters only to the time of a stack access outside Z80 RAM; and without the delay inside a pass, it is checked as passes, only slower. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1` over 3000 frames; `STATE_EVERY=7` over 2000 frames | Identical in all six runs: 50 of 50 and 62 of 62 over 3000 frames, again with `HASH_STATE=1`, and over 2000 frames with `STATE_EVERY=7`. |
+| RetroPal's 600-frame trace probe | 200 of 200 hashes match the reference. |
+| `ARCH=host BASE=72abd1b bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Mean −2.43%, from −16.82% (Tecmo Super Bowl) to −0.00%; none slower. starchaser −0.69%, Golden Axe −0.52%. |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `72abd1b`, on all 112 Mega Drive ROMs | Mean −2.45%, from −19.32% (Tecmo Super Bowl) to −0.00%; none slower. ultimatetetris −14.67%, glassbreakermd −13.53%, racer −13.48%. |
+| `ARCH=host BASE=72abd1b bash scripts/arm-count.sh <rom> 3000 300` on the 150 Master System, Game Gear and SG-1000 ROMs; ARM64 against `72abd1b` on six of them | Host: mean −0.06%, from −0.37% to −0.02%; none slower. ARM64: Action Fighter −0.06%, Jurassic Park −0.07%, Aerial Assault −0.08%, Ms. Pac-Man −0.07%, Bank Panic −0.07%, Lode Runner −0.06%. |
+| `size` of the ARM64 count program | Code 2,689,770 bytes at `72abd1b`, 2,714,706 with this change: the check's own copy of the CPU's code. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 259 default and 328 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here, and the Mega-CD's Z80 runs this same loop; no build, export or option change. |
+
+Remaining limitations:
+- A loop whose pass takes more than half a line, 114 T-states, is set
+  aside: no `run_z80` call leaves room to check one of its passes and skip
+  another. The sound driver of Columns, Fatal Labyrinth, Doki Doki Penguin
+  Land, Ultimate Qix and Paddle Fighter waits in a 396-T-state pass, about
+  three quarters of its Z80 time, and reads R in each pass; starchaser's
+  waits in a 125-T-state pass.
+- Each `run_z80` call that reaches a loop runs a pass of it on the check's
+  bus before it skips, even when the call before checked the same loop.
+- Trace builds run every instruction.
+
 ### 2026-12-17 · A wait for a player frame lasts until the frame is published
 
 Scope: a race in the threaded player, found when `bash scripts/check.sh`

@@ -5,6 +5,7 @@ mod idle;
 pub mod io;
 pub mod svp;
 pub mod vdp;
+mod z80_idle;
 
 use crate::chips::{
     blip::{self, Blip, Delay},
@@ -31,6 +32,11 @@ const YM_DIV: u32 = 7 * 144;
 /// Master clocks per YM2612 internal clock.
 const YM_CLK: u32 = 7 * 6;
 const PSG_DIV: u32 = 15 * 16;
+/// `Hw::z80_events`: the Z80 instruction accessed the 68000 bus and waited.
+const Z80_BUS_WAIT: u32 = 1;
+/// `Hw::z80_events`: the Z80 jumped back to a possible wait loop's head
+/// (`Z80Bus::jumped_back`).
+const Z80_JUMPED_BACK: u32 = 2;
 /// Samples by which the mix lags the sound chips: the PSG's band-limited steps
 /// (and the FM's matching delay), then the treble filter.
 const MIX_DELAY: usize = blip::DELAY + treble::DELAY;
@@ -162,10 +168,36 @@ impl SoundClock {
     }
 }
 
+/// The Z80's 8 KiB of RAM, and the heads of its wait loops found lately
+/// not to repeat (`z80_idle`), which its jumps back consult. In the one
+/// allocation, the table adds nothing to `Hw` and moves none of its fields:
+/// moved, the fields hot code reads can need more instructions to reach.
+#[repr(C)]
+pub struct ZRam {
+    bytes: [u8; 0x2000],
+    rejected: z80_idle::Rejected,
+}
+
+impl std::ops::Deref for ZRam {
+    type Target = [u8; 0x2000];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8; 0x2000] {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for ZRam {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8; 0x2000] {
+        &mut self.bytes
+    }
+}
+
 pub struct Hw {
     /// 64 KiB work RAM; byte at address `a` is stored at `a ^ 1` (GPGX layout).
     pub ram: Vec<u8>,
-    pub zram: Box<[u8; 0x2000]>,
+    pub zram: Box<ZRam>,
     pub cart: Cart,
     pub vdp: Vdp,
     pub psg: Psg,
@@ -195,8 +227,9 @@ pub struct Hw {
     /// The running Z80 instruction's start and PC while its access time
     /// (`z80_cycle`) is still to be worked out (`z80_time`).
     z80_instr: Option<(u32, u16)>,
-    /// 68000-bus accesses made by the current Z80 instruction.
-    z80_bus_wait: u32,
+    /// What the current Z80 instruction did that `run_z80` must see to:
+    /// `Z80_BUS_WAIT` and `Z80_JUMPED_BACK` bits.
+    z80_events: u32,
     /// Frame master clock the current 68000-memory DMA chunk ends at.
     dma_end: u32,
     /// The Z80 waits for a 68000-memory DMA that runs past this line (GPGX `zstate & 4`).
@@ -556,7 +589,7 @@ impl Hw {
         }
         self.z80_cycle = t.max(dma_end) + 3 * 15;
         self.z80_instr = None;
-        self.z80_bus_wait += 1;
+        self.z80_events |= Z80_BUS_WAIT;
     }
 
     /// GPGX `m68k_update_irq`: an interrupt the VDP raises (enabled) adds
@@ -625,6 +658,35 @@ impl Hw {
             0x4000..=0x5fff => 0,
             _ => 0xff,
         }
+    }
+
+    /// The frame master clock from which a YM2612 status read returns other
+    /// than `v`, the status a read returned at the chip's current time: when
+    /// BUSY clears or a timer sets its flag.
+    fn ym_status_change(&self, v: u8) -> u32 {
+        let busy = if v & 0x80 != 0 {
+            self.ym_busy
+        } else {
+            u32::MAX
+        };
+        // A read runs the samples that start before it.
+        let flag = self
+            .ym
+            .samples_to_flag()
+            .map_or(u32::MAX, |j| self.snd.ym_next + j * YM_DIV + 1);
+        busy.min(flag)
+    }
+
+    /// The master clock at which a Z80 instruction (`instr`, as
+    /// `z80_instr` had it) of `c` T-states that waited on the 68000 bus
+    /// ends: after its last 68000-bus access, with the cycles GPGX counts
+    /// after the accesses.
+    fn z80_resume(&self, instr: Option<(u32, u16)>, c: u32) -> u32 {
+        let table = instr.map_or(0, |(_, pc)| {
+            let code = std::array::from_fn(|i| self.zram[(pc as usize + i) & 0x1fff]);
+            crate::cpu::z80::base_cycles(code)
+        });
+        self.z80_cycle + c.saturating_sub(table) * 15
     }
 
     fn ym_time(&self, z80: bool) -> u32 {
@@ -1117,6 +1179,13 @@ impl Z80Bus for ZBus<'_> {
     }
 
     fn output(&mut self, _port: u16, _v: u8) {}
+
+    #[inline]
+    fn jumped_back(&mut self, from: u16, to: u16) {
+        if from.wrapping_sub(to) < z80_idle::SPAN && !self.0.zram.rejected.has(to) {
+            self.0.z80_events |= Z80_JUMPED_BACK;
+        }
+    }
 }
 
 impl ZBus<'_> {
@@ -1215,6 +1284,8 @@ pub struct Genesis {
     /// An interrupt it unmasked is taken at its start, as in GPGX.
     prev_start: u32,
     prev_ipl: u8,
+    /// A wait loop of the Z80's being checked for a fast-forward.
+    zloop: Box<z80_idle::ZLoop>,
 }
 
 impl Genesis {
@@ -1248,7 +1319,10 @@ impl Genesis {
         let svp = svp::present(&cart.rom).then(|| Box::new(svp::Svp::new(&cart.rom)));
         let hw = Hw {
             ram: vec![0; 0x10000],
-            zram: vec![0; 0x2000].into_boxed_slice().try_into().unwrap(),
+            zram: Box::new(ZRam {
+                bytes: [0; 0x2000],
+                rejected: z80_idle::Rejected::new(),
+            }),
             cart,
             vdp: Vdp::new(pal),
             psg: Psg::new(),
@@ -1267,7 +1341,7 @@ impl Genesis {
             frame_mclk: 0,
             z80_cycle: 0,
             z80_instr: None,
-            z80_bus_wait: 0,
+            z80_events: 0,
             dma_end: 0,
             z80_dma_wait: false,
             ym_busy: 0,
@@ -1302,6 +1376,7 @@ impl Genesis {
             frame_line: 0,
             prev_start: 0,
             prev_ipl: 0xff,
+            zloop: Box::new(z80_idle::ZLoop::new()),
         };
         g.reset();
         Ok(g)
@@ -1395,7 +1470,7 @@ impl Genesis {
         self.hw.z80_bank = 0;
         self.hw.z80_irq = false;
         self.hw.z80_dma_wait = false;
-        self.hw.z80_bus_wait = 0;
+        self.hw.z80_events = 0;
         self.hw.dma_end = 0;
         self.hw.stall = 0;
         self.hw.irq_hold = None;
@@ -1668,8 +1743,12 @@ impl Genesis {
             self.z80_mclk = self.z80_mclk.max(target);
             return;
         }
-        while self.z80_mclk < target {
+        // The interrupt line holds for the whole call: `run_frame` moves it
+        // between calls.
+        if self.z80_mclk < target {
             self.z80.irq = self.hw.z80_irq;
+        }
+        while self.z80_mclk < target {
             #[cfg(feature = "trace")]
             {
                 let z = &self.z80;
@@ -1679,23 +1758,34 @@ impl Genesis {
             // A HALT, an interrupt being taken and code outside Z80 RAM
             // access at the instruction's start.
             let z = &self.z80;
-            if z.halted || (z.irq && z.iff1) || z.pc >= 0x4000 {
+            let pc = z.pc;
+            if z.halted || (z.irq && z.iff1) || pc >= 0x4000 {
                 (self.hw.z80_cycle, self.hw.z80_instr) = (self.z80_mclk, None);
             } else {
-                self.hw.z80_instr = Some((self.z80_mclk, z.pc));
+                self.hw.z80_instr = Some((self.z80_mclk, pc));
             }
             let instr = self.hw.z80_instr;
             let c = self.z80.step(&mut ZBus(&mut self.hw));
-            if std::mem::take(&mut self.hw.z80_bus_wait) > 0 {
-                // The instruction resumes after its last 68000-bus
-                // access with the cycles GPGX counts after the accesses.
-                let table = instr.map_or(0, |(_, pc)| {
-                    let code = std::array::from_fn(|i| self.hw.zram[(pc as usize + i) & 0x1fff]);
-                    crate::cpu::z80::base_cycles(code)
-                });
-                self.z80_mclk = self.hw.z80_cycle + c.saturating_sub(table) * 15;
+            // Both events are rare: one test, and a store only when set.
+            let events = self.hw.z80_events;
+            if events == 0 {
+                self.z80_mclk += c * 15;
+                continue;
+            }
+            // Keeps the test the loop's branch back.
+            std::hint::cold_path();
+            self.hw.z80_events = 0;
+            if events & Z80_BUS_WAIT != 0 {
+                self.z80_mclk = self.hw.z80_resume(instr, c);
             } else {
                 self.z80_mclk += c * 15;
+            }
+            // A short jump back or a step spent halted may close a pass of
+            // a wait loop. Trace builds log every instruction instead.
+            if !cfg!(feature = "trace") && events & Z80_JUMPED_BACK != 0 {
+                self.z80_mclk +=
+                    self.zloop
+                        .arrive(&mut self.z80, &mut self.hw, self.z80_mclk, target);
             }
         }
     }
@@ -1851,6 +1941,10 @@ impl Genesis {
         self.fresh = false;
         self.frames += 1;
         self.hw.idle.new_frame();
+        // One test a frame; the tables are cleared out of line.
+        if self.frames.is_multiple_of(z80_idle::RECHECK) {
+            self.zloop.recheck(&mut self.hw.zram.rejected);
+        }
     }
 
     /// GPGX `lightgun_refresh`: on the aimed line, raise level 2 and latch the HV counter.

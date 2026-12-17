@@ -394,6 +394,19 @@ impl Ym2612 {
         }
     }
 
+    /// The sample, counting the next one as 0, in which a timer next sets
+    /// its status flag (it shows from the sample after); `None` while
+    /// neither can.
+    pub fn samples_to_flag(&self) -> Option<u32> {
+        let a = (self.mode & 5 == 5 && self.status & 1 == 0).then(|| u32::from(self.ta_cnt) - 1);
+        let b = (self.mode & 0xa == 0xa && self.status & 2 == 0)
+            .then(|| 15 - u32::from(self.tb_div) + (u32::from(self.tb_cnt) - 1) * 16);
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     fn apply(&mut self, part: usize, r: u8, v: u8) {
         // A channel's phase increments and key codes follow its DT/MUL,
         // F-numbers and blocks, and for channel 3 the CH3 mode and its
@@ -873,14 +886,21 @@ impl Ym2612 {
                 continue;
             }
             self.pm_key[c] = 0;
+            // Each slot's F-number and key code once, and its rates one by
+            // one: left to LLVM, how it built this loop moved with code
+            // elsewhere in the crate.
             for slot in 0..4 {
                 let (fnum, block) = self.op_freq(c, slot);
                 let kc = Self::keycode(fnum, block);
-                self.incs[c][slot] = self.phase_inc(c, slot, 0);
-                self.kcs[c][slot] = kc;
                 let o = &self.ch[c].ops[slot];
-                self.rates[c][slot] =
-                    [o.ar, o.dr, o.sr, o.rr * 2 + 1].map(|r| Self::rate(r, kc, o.ks));
+                self.incs[c][slot] = Self::inc(o, fnum, block, kc, 0);
+                self.kcs[c][slot] = kc;
+                self.rates[c][slot] = [
+                    Self::rate(o.ar, kc, o.ks),
+                    Self::rate(o.dr, kc, o.ks),
+                    Self::rate(o.sr, kc, o.ks),
+                    Self::rate(o.rr * 2 + 1, kc, o.ks),
+                ];
             }
         }
         self.freq_stale = 0;
@@ -996,7 +1016,12 @@ impl Ym2612 {
     fn phase_inc(&self, c: usize, slot: usize, pm_off: i32) -> u32 {
         let (fnum, block) = self.op_freq(c, slot);
         let kc = Self::keycode(fnum, block);
-        let o = &self.ch[c].ops[slot];
+        Self::inc(&self.ch[c].ops[slot], fnum, block, kc, pm_off)
+    }
+
+    /// `phase_inc` for operator `o` at F-number `fnum` and `block`, whose
+    /// key code is `kc`.
+    fn inc(o: &Op, fnum: u16, block: u8, kc: u8, pm_off: i32) -> u32 {
         let dt = DT[(o.dt & 3) as usize][kc as usize] as u32;
         let mut base = if pm_off != 0 {
             let fn12 = (((fnum as i32) << 1) + pm_off) as u32 & 0xfff;

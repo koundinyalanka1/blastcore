@@ -1483,7 +1483,7 @@ fn z80_psg_write_applies_68k_bus_access_wait_before_ticking_psg() {
     let before = g.hw.snd.psg_next;
     ZBus(&mut g.hw).write(0x7f11, 0x80 | 0x05);
     assert_eq!(g.hw.z80_cycle, PSG_DIV - 30 + 3 * 15);
-    assert_eq!(g.hw.z80_bus_wait, 1);
+    assert_eq!(g.hw.z80_events, Z80_BUS_WAIT);
     assert_eq!(
         g.hw.snd.psg_next,
         before + PSG_DIV,
@@ -2440,4 +2440,246 @@ fn level2_ext_ack_preserves_pending_hint() {
     assert_eq!(v.ipl(), 4);
     v.ack(4);
     assert!(!v.hint_pending);
+}
+
+#[test]
+fn z80_wait_loops_fast_forward_exactly() {
+    let set_de = |g: &mut Genesis| g.z80.set_de(0x1800);
+    let none = |_: &mut Genesis| {};
+    type Setup = fn(&mut Genesis);
+    let loops: [(&[u8], Setup, bool); 23] = [
+        // NOP; JP $0000.
+        (&[0x00, 0xc3, 0x00, 0x00], none, true),
+        // LD A,D; OR E; JR Z,*-2 with DE clear.
+        (&[0x7a, 0xb3, 0x28, 0xfc], |g| g.z80.set_de(0), true),
+        // BIT 0,(HL); JR Z,*-2: the first pass's flags differ (MEMPTR).
+        (&[0xcb, 0x46, 0x28, 0xfc], |g| g.z80.set_hl(0x1000), true),
+        // DJNZ $ from B = 0 (256 passes); JR $.
+        (&[0x10, 0xfe, 0x18, 0xfe], |g| g.z80.b = 0, true),
+        // LD B,5; DJNZ $; JR $0000: the delay ends within each call.
+        (&[0x06, 0x05, 0x10, 0xfe, 0x18, 0xfa], none, true),
+        // LD B,9; NOP; NOP; DJNZ *-2; JR $0000.
+        (
+            &[0x06, 0x09, 0x00, 0x00, 0x10, 0xfc, 0x18, 0xf8],
+            none,
+            true,
+        ),
+        // LD A,40; DEC A; JR NZ,*-1; JR $0000: the flags of each DEC.
+        (&[0x3e, 0x28, 0x3d, 0x20, 0xfd, 0x18, 0xf9], none, true),
+        // LD C,30; DEC C; JP NZ,$0002; JR $0000.
+        (
+            &[0x0e, 0x1e, 0x0d, 0xc2, 0x02, 0x00, 0x18, 0xf8],
+            none,
+            true,
+        ),
+        // CALL $0010; JR $0000, with $0010: LD A,(DE); BIT 7,A; RET Z;
+        // JR $. Each pass stores the same return address.
+        (
+            &[
+                0xcd, 0x10, 0x00, 0x18, 0xfb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a, 0xcb, 0x7f,
+                0xc8, 0x18, 0xfe,
+            ],
+            set_de,
+            true,
+        ),
+        // LD A,R; AND 1; JR Z,*+3; NOP; XOR A; JR $0000: each pass leaves
+        // the same registers, but R picks its length.
+        (
+            &[0xed, 0x5f, 0xe6, 0x01, 0x28, 0x01, 0x00, 0xaf, 0x18, 0xf6],
+            none,
+            false,
+        ),
+        // A YM2612 data write, then LD A,($4000); RLCA; JR C,*-4 until the
+        // busy flag clears; JR $.
+        (
+            &[
+                0x3e, 0x2b, 0x32, 0x00, 0x40, 0x3e, 0x00, 0x32, 0x01, 0x40, 0x3a, 0x00, 0x40, 0x07,
+                0x38, 0xfa, 0x18, 0xfe,
+            ],
+            none,
+            true,
+        ),
+        // A YM2612 data write, then LD A,($4000); RLCA; JR C,*-4 until the
+        // busy flag clears, over and over: passes that read the same status
+        // until it changes.
+        (
+            &[
+                0x3e, 0x2b, 0x32, 0x00, 0x40, 0xaf, 0x32, 0x01, 0x40, 0x3a, 0x00, 0x40, 0x07, 0x38,
+                0xfa, 0x18, 0xef,
+            ],
+            none,
+            true,
+        ),
+        // Timer A every 16 samples (TA $3F0); then, over and over, clear its
+        // flag and LD A,($4000); RRCA; JR NC,*-4 until it is set again.
+        (
+            &[
+                0x3e, 0x24, 0x32, 0x00, 0x40, 0x3e, 0xfc, 0x32, 0x01, 0x40, 0x3e, 0x27, 0x32, 0x00,
+                0x40, 0x3e, 0x15, 0x32, 0x01, 0x40, 0x3a, 0x00, 0x40, 0x0f, 0x30, 0xfa, 0x18, 0xee,
+            ],
+            none,
+            true,
+        ),
+        // Timer B every 16 samples (TB $FF), polled with LD A,($4000);
+        // AND 2; JP Z,$0014.
+        (
+            &[
+                0x3e, 0x26, 0x32, 0x00, 0x40, 0x3e, 0xff, 0x32, 0x01, 0x40, 0x3e, 0x27, 0x32, 0x00,
+                0x40, 0x3e, 0x2a, 0x32, 0x01, 0x40, 0x3a, 0x00, 0x40, 0xe6, 0x02, 0xca, 0x14, 0x00,
+                0x18, 0xec,
+            ],
+            none,
+            true,
+        ),
+        // Timer A every 4 samples, each pass polling twice and going on the
+        // first status: LD A,(HL); LD B,A; LD A,(HL); LD A,B; RRCA; JR NC.
+        // BUSY clearing or the flag setting between the two leaves the CPU
+        // as the pass found it, but the next pass reads the new status.
+        (
+            &[
+                0x3e, 0x24, 0x32, 0x00, 0x40, 0x3e, 0xff, 0x32, 0x01, 0x40, 0x3e, 0x27, 0x32, 0x00,
+                0x40, 0x3e, 0x15, 0x32, 0x01, 0x40, 0x21, 0x00, 0x40, 0x7e, 0x47, 0x7e, 0x78, 0x0f,
+                0x30, 0xf9, 0x18, 0xea,
+            ],
+            none,
+            true,
+        ),
+        // LD A,($8000): a 68000-bus read through the bank window; JR $-3.
+        (&[0x3a, 0x00, 0x80, 0x18, 0xfb], none, false),
+        // INC (HL); JR $-1: each pass writes a new value.
+        (&[0x34, 0x18, 0xfd], |g| g.z80.set_hl(0x1100), false),
+        // INC (HL); DEC (HL); JR $-2: each pass restores what it changes.
+        (&[0x34, 0x35, 0x18, 0xfc], |g| g.z80.set_hl(0x1100), true),
+        // INC A; JR $-1: each pass leaves A one higher.
+        (&[0x3c, 0x18, 0xfd], none, false),
+        // A YM2612 data write in each pass, which sets BUSY anew; JR $0000.
+        (
+            &[
+                0x3e, 0x2b, 0x32, 0x00, 0x40, 0xaf, 0x32, 0x01, 0x40, 0x18, 0xf5,
+            ],
+            none,
+            false,
+        ),
+        // JR to LD A,5; JR back to the head LD R,A; JR $-2: each pass sets
+        // R, which the first came to with another count.
+        (
+            &[0x18, 0x04, 0xed, 0x4f, 0x18, 0xfc, 0x3e, 0x05, 0x18, 0xf8],
+            none,
+            false,
+        ),
+        // HALT with interrupts off.
+        (&[0x76], none, true),
+        // IM 1; EI; JR $: the routine runs in the calls with the line up.
+        (&[0xed, 0x56, 0xfb, 0x18, 0xfe], none, true),
+    ];
+    for (prog, setup, skips) in loops {
+        let skipped = z80_loop_skips(prog, setup, 1);
+        // Trace builds log every instruction instead.
+        let skips = skips && !cfg!(feature = "trace");
+        assert_eq!(skipped > 0, skips, "{prog:02x?}: {skipped} passes skipped");
+    }
+}
+
+#[test]
+fn z80_wait_loop_passes_restore_at_most_eight_bytes() {
+    let set_hl_de = |g: &mut Genesis| {
+        g.z80.set_hl(0x1234);
+        g.z80.set_de(0x5678);
+    };
+    // PUSH HL and POP HL four times, then PUSH DE and POP DE four times;
+    // JR $0000: each pass changes eight bytes of stack and restores them.
+    let eight = [
+        0xe5, 0xe5, 0xe5, 0xe5, 0xe1, 0xe1, 0xe1, 0xe1, 0xd5, 0xd5, 0xd5, 0xd5, 0xd1, 0xd1, 0xd1,
+        0xd1, 0x18, 0xee,
+    ];
+    let skipped = z80_loop_skips(&eight, set_hl_de, 4);
+    assert_eq!(
+        skipped > 0,
+        !cfg!(feature = "trace"),
+        "{skipped} passes skipped"
+    );
+    // The same five times: ten bytes, more than a pass may change.
+    let ten = [
+        0xe5, 0xe5, 0xe5, 0xe5, 0xe5, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+        0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0x18, 0xea,
+    ];
+    assert_eq!(z80_loop_skips(&ten, set_hl_de, 4), 0);
+}
+
+#[test]
+fn z80_wait_loops_longer_than_half_a_line_are_set_aside() {
+    // Six EX (SP),HL; JR $0000: 126 T-states a pass, more than half a line,
+    // so no call leaves room to check a pass and skip another. Once a pass
+    // has repeated, eight arrivals reject the head.
+    let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
+    g.hw.frame_mclk = 0;
+    (g.hw.z80_reset, g.hw.z80_busreq) = (false, false);
+    g.hw.zram[..8].copy_from_slice(&[0xe3, 0xe3, 0xe3, 0xe3, 0xe3, 0xe3, 0x18, 0xf8]);
+    g.z80.sp = 0x1ff0;
+    g.z80_mclk = 0;
+    for _ in 0..48 {
+        g.run_z80(LINE_MCLK);
+        g.z80_mclk -= LINE_MCLK;
+    }
+    // Trace builds log every instruction instead.
+    assert_eq!(g.hw.zram.rejected.has(0), !cfg!(feature = "trace"));
+}
+
+/// The IM 1 routine at $0038 of the programs `z80_loop_calls` runs: it
+/// counts interrupts at $1000.
+const Z80_LOOP_HANDLER: &[u8] = &[
+    0xf5, 0x3a, 0x00, 0x10, 0x3c, 0x32, 0x00, 0x10, 0xf1, 0xfb, 0xed, 0x4d,
+];
+
+/// Runs `prog` from $0000, with `Z80_LOOP_HANDLER` at $0038, over 48
+/// `run_z80` calls from master clock `first`, `scale` times as long as a
+/// line's few, with the interrupt line up in some, and with wait loops
+/// fast-forwarded if `skip`. Returns the clock and the state after each
+/// call, and the skips made.
+fn z80_loop_calls(
+    prog: &[u8],
+    setup: fn(&mut Genesis),
+    skip: bool,
+    first: u32,
+    scale: u32,
+) -> (Vec<(u32, Vec<u8>)>, u64) {
+    let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
+    g.hw.frame_mclk = 0;
+    (g.hw.z80_reset, g.hw.z80_busreq) = (false, false);
+    g.hw.zram[..prog.len()].copy_from_slice(prog);
+    g.hw.zram[0x38..0x38 + Z80_LOOP_HANDLER.len()].copy_from_slice(Z80_LOOP_HANDLER);
+    g.z80.sp = 0x1ff0;
+    setup(&mut g);
+    g.zloop.off = !skip;
+    g.z80_mclk = first;
+    let mut states = Vec::new();
+    let mut target = first;
+    for call in 0..48u32 {
+        target += (600 + call * 337 % 1700) * scale;
+        g.hw.z80_irq = call % 7 == 3;
+        g.run_z80(target);
+        // The YM2612 runs only when accessed, and a skipped poll does not
+        // access it: bring it up to date in both runs, as its next access
+        // or the frame's end does.
+        g.hw.ym_to(g.hw.frame_mclk + g.z80_mclk);
+        states.push((g.z80_mclk, g.save_state()));
+    }
+    (states, g.zloop.skipped)
+}
+
+/// Runs `prog` as `z80_loop_calls` does from a few first clocks, with and
+/// without fast-forwards, checks that both leave the same clock and state
+/// after every call and returns the skips made.
+fn z80_loop_skips(prog: &[u8], setup: fn(&mut Genesis), scale: u32) -> u64 {
+    let mut skipped = 0;
+    for first in [0, 7, 15, 200] {
+        let fast = z80_loop_calls(prog, setup, true, first, scale);
+        let slow = z80_loop_calls(prog, setup, false, first, scale);
+        for (call, (f, s)) in fast.0.iter().zip(&slow.0).enumerate() {
+            assert_eq!(f.0, s.0, "{prog:02x?} from {first}, call {call}");
+            assert!(f.1 == s.1, "{prog:02x?} from {first}, call {call}");
+        }
+        skipped += fast.1;
+    }
+    skipped
 }

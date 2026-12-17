@@ -20,6 +20,13 @@ pub trait Z80Bus {
     fn irq_vector(&mut self) -> u8 {
         0xff
     }
+    /// `LD A,R` or `LD R,A`: the program reads or sets the refresh counter,
+    /// which every opcode fetch advances. Nothing by default.
+    fn refresh_access(&mut self) {}
+    /// A taken `JR`, `DJNZ` or `JP` from the jump at `from` back to `to`
+    /// (`to <= from`), or a step spent halted (`from == to`): where a pass
+    /// of a wait loop can end. Nothing by default.
+    fn jumped_back(&mut self, _from: u16, _to: u16) {}
 }
 
 /// Cycles an instruction takes on its untaken path (no branch, no repeat),
@@ -232,6 +239,17 @@ impl Z80 {
         let lo = self.fetch(bus);
         let hi = self.fetch(bus);
         u16::from_le_bytes([lo, hi])
+    }
+
+    /// A taken `JR` or `DJNZ`, its displacement `d` fetched.
+    #[inline(always)]
+    fn jump_rel<B: Z80Bus>(&mut self, bus: &mut B, d: i8) {
+        let from = self.pc.wrapping_sub(2);
+        self.pc = self.pc.wrapping_add(d as u16);
+        self.wz = self.pc;
+        if d < -1 {
+            bus.jumped_back(from, self.pc);
+        }
     }
 
     fn read16<B: Z80Bus>(bus: &mut B, a: u16) -> u16 {
@@ -523,6 +541,68 @@ impl Z80 {
         t
     }
 
+    /// Whether the CPU is as it was at `before`, every register and latch
+    /// but R's count of opcode fetches and the cycle count: a pass of a loop
+    /// that, with the memory it reads unchanged, the next passes repeat.
+    pub fn repeats(&self, before: &Z80) -> bool {
+        let regs = |z: &Z80| (z.a, z.f, z.b, z.c, z.d, z.e, z.h, z.l, z.alt);
+        let addr = |z: &Z80| (z.ix, z.iy, z.sp, z.pc, z.wz, z.i, z.r & 0x80);
+        let ctl = |z: &Z80| {
+            let flags = (z.iff1, z.iff2, z.halted, z.irq, z.nmi_pending);
+            (flags, z.im, z.hold, z.q)
+        };
+        regs(self) == regs(before) && addr(self) == addr(before) && ctl(self) == ctl(before)
+    }
+
+    /// Advances the CPU over `passes` more passes of such a loop at once,
+    /// each of `m1` opcode fetches (modulo 128) and `cycles` T-states.
+    pub fn repeat_passes(&mut self, passes: u32, m1: u8, cycles: u64) {
+        let fetches = (u64::from(m1) * u64::from(passes)) as u8;
+        self.r = (self.r & 0x80) | (self.r.wrapping_add(fetches) & 0x7f);
+        self.cycles += cycles * u64::from(passes);
+    }
+
+    /// At a counted delay loop, `code` from `pc` on: `DJNZ` back over up to
+    /// five `NOP`s, or `DEC r` and `JR NZ` or `JP NZ` back to it. With no
+    /// interrupt to take before it ends, runs at once the passes that jump
+    /// back, as many as fit in `max` T-states, and returns the T-states it
+    /// ran. It leaves the last pass, which falls through, to run as usual.
+    /// `None` when `code` is no such loop.
+    pub fn delay_passes(&mut self, code: [u8; 8], max: u32) -> Option<u32> {
+        let nops = code.iter().take_while(|&&b| b == 0).count();
+        let jp_back = u16::from_le_bytes([code[2], code[3]]) == self.pc;
+        // The counter (a `reg` index), and each pass's opcode fetches and
+        // T-states.
+        let (y, m1, t) = if nops <= 5 && code[nops] == 0x10 && code[nops + 1] == !(nops as u8 + 1) {
+            (0, nops as u32 + 1, 4 * nops as u32 + 13)
+        } else if code[0] & 0xc7 == 0x05 && code[0] != 0x35 && code[1] == 0x20 && code[2] == 0xfd {
+            ((code[0] >> 3) & 7, 2, 16)
+        } else if code[0] & 0xc7 == 0x05 && code[0] != 0x35 && code[1] == 0xc2 && jp_back {
+            ((code[0] >> 3) & 7, 2, 14)
+        } else {
+            return None;
+        };
+        if self.halted || self.nmi_pending || self.hold != 0 || (self.irq && self.iff1) {
+            return Some(0);
+        }
+        let count = self.reg(y, Idx::Hl);
+        let n = (max / t).min(u32::from(count.saturating_sub(1)));
+        if n == 0 {
+            return Some(0);
+        }
+        if code[nops] == 0x10 {
+            self.b -= n as u8;
+        } else {
+            // The last pass's DEC sets the flags.
+            let v = self.dec8(count - n as u8 + 1);
+            self.set_reg(y, Idx::Hl, v);
+        }
+        // As the taken jump back leaves them, whatever came before.
+        (self.wz, self.q) = (self.pc, 0);
+        self.repeat_passes(n, m1 as u8, u64::from(t));
+        Some(n * t)
+    }
+
     // Always inlined: left to LLVM, a change to the Master System VDP moved
     // this out of `step` and made frames without video about 7% slower.
     #[inline(always)]
@@ -571,6 +651,7 @@ impl Z80 {
         self.hold = 0;
         if self.halted {
             self.inc_r();
+            bus.jumped_back(self.pc, self.pc);
             return 4;
         }
         let prev_q = self.q;
@@ -629,8 +710,7 @@ impl Z80 {
                         let d = self.fetch(bus) as i8;
                         self.b = self.b.wrapping_sub(1);
                         if self.b != 0 {
-                            self.pc = self.pc.wrapping_add(d as u16);
-                            self.wz = self.pc;
+                            self.jump_rel(bus, d);
                             13
                         } else {
                             8
@@ -638,15 +718,13 @@ impl Z80 {
                     }
                     3 => {
                         let d = self.fetch(bus) as i8;
-                        self.pc = self.pc.wrapping_add(d as u16);
-                        self.wz = self.pc;
+                        self.jump_rel(bus, d);
                         12
                     }
                     _ => {
                         let d = self.fetch(bus) as i8;
                         if self.cond(y - 4) {
-                            self.pc = self.pc.wrapping_add(d as u16);
-                            self.wz = self.pc;
+                            self.jump_rel(bus, d);
                             12
                         } else {
                             7
@@ -855,17 +933,25 @@ impl Z80 {
                     }
                 }
                 2 => {
+                    let from = self.pc.wrapping_sub(1);
                     let a = self.fetch16(bus);
                     if self.cond(y) {
                         self.pc = a;
+                        if a <= from {
+                            bus.jumped_back(from, a);
+                        }
                     }
                     self.wz = a;
                     10
                 }
                 3 => match y {
                     0 => {
+                        let from = self.pc.wrapping_sub(1);
                         self.pc = self.fetch16(bus);
                         self.wz = self.pc;
+                        if self.pc <= from {
+                            bus.jumped_back(from, self.pc);
+                        }
                         10
                     }
                     2 => {
@@ -1072,10 +1158,14 @@ impl Z80 {
                     9
                 }
                 1 => {
+                    bus.refresh_access();
                     self.r = self.a;
                     9
                 }
                 2 | 3 => {
+                    if y == 3 {
+                        bus.refresh_access();
+                    }
                     self.a = if y == 2 { self.i } else { self.r };
                     self.f = (self.f & CF) | sz(self.a) | if self.iff2 { PF } else { 0 };
                     9

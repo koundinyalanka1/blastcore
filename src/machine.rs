@@ -241,7 +241,10 @@ impl Machine {
     }
 
     /// `pointer` is the RetroPad pointer (X, Y, pressed), used as the Pico pen
-    /// and the Terebi Oekaki tablet.
+    /// and the Terebi Oekaki tablet. Inline: its callers run it once a
+    /// frame, and whether LLVM could inline it otherwise moved with code
+    /// elsewhere in the crate.
+    #[inline]
     pub(crate) fn run(&mut self, mut pads: [u16; 2], pointer: (i16, i16, bool)) -> Vec<i16> {
         match self {
             Self::Md(g) => {
