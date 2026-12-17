@@ -408,6 +408,67 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-17 · YM2612 vibrato increments cached, frequencies recomputed per channel (M14k)
+
+Scope: a game-neutral cut in the YM2612's cost per sample, with identical
+output. Two pieces of per-sample work repeated results that rarely change:
+- Each channel with vibrato (PMS not 0) worked out its four phase increments
+  with the LFO's offset again every sample (the operator's F-number, a table
+  lookup, then DT and MUL), although a vibrato step lasts four LFO steps, 20
+  samples or more.
+- A write to the timer control register $27, or to any channel's F-number,
+  DT/MUL or rate register, made the next sample work out all 24 operators'
+  phase increments, key codes and envelope rates again. Sound drivers write
+  $27 to acknowledge each timer overflow. In Earthworm Jim, whose driver
+  does so about 155 times a frame, this took about a third of the YM2612's
+  instructions once the vibrato increments were cached.
+
+Changes (`src/chips/ym2612.rs`):
+- `pm_incs` keeps each channel's increments with vibrato for the PMS and
+  vibrato step in `pm_key`, and works them out again when either changes or
+  the channel's registers do. Neither is saved: they follow from the
+  registers.
+- `freq_stale` marks channels rather than the whole chip. A write marks the
+  channel it addresses; CH3's special F-numbers mark channel 3; a $27 write
+  marks channel 3 only when it changes the CH3 mode bits, the only bits of
+  $27 that frequencies follow.
+- The two recomputations run out of line (`refresh_freq`, `refresh_pm`).
+  The increments without vibrato are kept apart from the key codes (`incs`,
+  `kcs`), and the operators' phases advance in a loop of their own after
+  the six channels' outputs, as before but no longer inside the output loop.
+- The test `cached_phase_increments_and_rates_follow_every_register_write`
+  now also checks, after each of its 20,000 random writes (which include
+  $27 and CH3's special F-numbers on both parts), the cached increments
+  with vibrato and their key, the SSG-EG flag and each operator's phase
+  step, the DAC's channel included.
+
+How the layout was found: with both caches written inline in the sample
+code, ARM64 counts fell on every game measured, but 13 of the first 18
+homebrew games ran 0.47% to 0.83% more x86-64 instructions on the host
+audit. Callgrind put all of it in `Ym2612::clock`, 25 instructions a sample
+for each cache, which no game's work explained: barbarian uses neither
+vibrato nor frequent writes. Per instruction, LLVM had merged the two ways
+of loading a channel's increments by selecting addresses, and kept more
+values on the stack. Out of line and with the separate arrays, barbarian's
+sample code took 1.5% more instructions than before the change; with the
+phase loop, 7.3% fewer. On ARM64 that layout took 0.4% to 0.7% fewer
+instructions than the inline one.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --lib ym` | 14 passed. |
+| Ten changes to the new code, each run against the test above: the wrong channel for part 1; the CH3 mode bit ignored; CH3's special F-numbers, the $90 registers or the $50 registers left unmarked; the vibrato key not cleared or the vibrato refresh never run; the DAC's channel advanced; a phase step one too large; the vibrato step masked to 4 bits | The test fails on all ten. |
+| `BASE=eb9ee6c bash scripts/check-exact.sh <folder> 3000` on the 50 commercial and 62 homebrew Mega Drive ROMs; `HASH_STATE=1` over 3000 frames; `STATE_EVERY=7` over 2000 frames | 112 of 112 identical on every frame, 112 of 112 with every frame's state identical, 112 of 112 with a state saved and loaded every 7 frames. |
+| RetroPal's 600-frame trace probe | 200 of 200 hashes match. |
+| `ARCH=host BASE=c32ed65 bash scripts/arm-count.sh <rom> 3000 300` on the 112 Mega Drive ROMs | Every game faster, none slower: commercial mean −5.58% (NFL 98 −27.46% to Virtua Racing −0.33%), homebrew mean −2.04% (astroperdido −17.74% to megamindtris −0.38%). |
+| ARM64, frames 3000 to 3029 from the state `eb9ee6c` saves at frame 3000, against `c32ed65`, on all 112 Mega Drive ROMs | Every game fewer, none more: commercial mean −5.30% (NFL 98 −26.30% to Virtua Racing −0.50%), homebrew mean −2.18% (astroperdido −16.45% to goldrush −0.63%). Earthworm Jim −19.45%, College Slam −17.79%, Streets of Rage 2 −9.50%, Sonic 2 −5.30%, Comix Zone −5.11%. Instruction counts, not device timings. |
+| `size` of the ARM64 count program | Code 2,688,690 bytes at `c32ed65`, 2,689,770 with this change. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 255 default and 323 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| Sega CD and Pico media, `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, device runs | **not run**: there are no Sega CD or Pico images here, and the Mega-CD uses this same YM2612; no build, export or option change. |
+
+Remaining limitation: a channel's write still makes the next sample work
+out all four of its operators again, whichever register changed.
+
 ### 2026-12-16 · 68000 operand lookup inlined into MOVE, TST and LEA, and NOP without a call (M14k)
 
 Scope: a game-neutral cut in the cost of the 68000 instructions games run
