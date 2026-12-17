@@ -226,6 +226,26 @@ fn clear_mid_call(p: &Player, probe: &Probe, clear: fn(&Player)) {
 }
 
 #[test]
+fn waiting_for_a_frame_lasts_until_it_is_published() {
+    // The frame callback runs once a frame is counted and before it is
+    // published: a wait for that frame lasts until it can be copied.
+    let d = dir("wait-published");
+    let path = rom(&d, "genesis_smoke.bin", "md");
+    let p = Player::open(&path, &d, None).unwrap();
+    p.set_fast_forward(true);
+    let probe = Probe::default();
+    p.set_frame_callback(Some((slow_frame, probe.user())));
+    p.stop_at(Some(1));
+    p.start();
+    probe.wait_active();
+    let n = p.frame_count();
+    assert!(p.wait_frames(n, Duration::from_secs(30)));
+    let mut image = vec![0; MAX_W * 240 * 4];
+    assert_eq!(p.copy_frame(&mut image, MAX_W * 4, FORMAT_BGRA8888), n);
+    p.set_frame_callback(None);
+}
+
+#[test]
 fn a_frame_callback_can_clear_itself() {
     let d = dir("unhook-self");
     let path = rom(&d, "genesis_smoke.bin", "md");

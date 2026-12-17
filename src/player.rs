@@ -101,7 +101,11 @@ struct Video {
     pixels: Vec<u32>,
     w: usize,
     h: usize,
+    /// Frame number of `pixels`, 0 before the first is published.
     seq: u64,
+    /// Frames run by the latest update, published or not. `frames` counts
+    /// a frame before the frame callback, and so before it is published.
+    ran: u64,
 }
 
 struct Audio {
@@ -304,11 +308,12 @@ impl Player {
         self.shared.run_cv.notify_all();
     }
 
-    /// Block until the emulation thread has run `frame` frames or `timeout`.
+    /// Block until the emulation thread has run `frame` frames and published
+    /// those it publishes, or `timeout`.
     pub fn wait_frames(&self, frame: u64, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         let mut v = lock(&self.shared.video);
-        while self.shared.frames.load(Relaxed) < frame {
+        while v.ran < frame {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -841,6 +846,7 @@ fn emulate(sh: &Shared) {
                 std::mem::swap(&mut v.pixels, &mut frame);
                 (v.w, v.h, v.seq) = (w, h, n);
             }
+            v.ran = n;
             sh.video_cv.notify_all();
         }
         sh.busy_ns.store(start.elapsed().as_nanos() as u64, Relaxed);

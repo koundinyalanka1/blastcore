@@ -408,6 +408,32 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-17 · A wait for a player frame lasts until the frame is published
+
+Scope: a race in the threaded player, found when `bash scripts/check.sh`
+failed on a loaded host.
+
+Changes:
+- `src/player.rs`: the emulation thread counts a frame (`frames`, which
+  `smp_frame_count` reads) before the frame callback runs, and publishes the
+  image after it. `Player::wait_frames`, which the tests use, returned once
+  the count reached the frame, so `copy_frame` could still find the frame
+  before it, or none: `concurrent_c_calls_share_one_player_and_start_once`
+  failed 2 of 16 runs at `72abd1b` with `assertion failed: frame > 0`. The
+  video state now also keeps the frames run by its latest update
+  (`Video::ran`), set under its lock with the image, and `wait_frames`
+  waits on that. `smp_frame_count` and the frame callback see the count as
+  before.
+- Test: `waiting_for_a_frame_lasts_until_it_is_published` waits for the
+  frame whose callback is running, then requires `copy_frame` to return it.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| `cargo +stable test --locked --offline --all-features --lib waiting_for_a_frame_lasts` | 6 of 6 runs pass; without the change to `src/player.rs`, 4 of 4 fail (`copy_frame` returns 0). |
+| `cargo +stable test --locked --offline --all-features --lib concurrent_c_calls_share_one_player` | 24 of 24 runs pass, against 14 of 16 at `72abd1b`. |
+| `bash scripts/check.sh` | Baseline passed: formatting, Clippy (all targets and features), 255 default and 324 all-feature library tests, the release build, both CLI signatures, 28 libretro tests, the 25-symbol C ABI smoke test, 5 rcheevos maps and the `rc_client` award. |
+| `scripts/check-mobile.sh`, `scripts/check-flutter.sh`, device runs | **not run**: no C ABI, build, export or option change; the plugin copies a frame from the present callback, which runs after the frame is published. |
+
 ### 2026-12-17 · YM2612 vibrato increments cached, frequencies recomputed per channel (M14k)
 
 Scope: a game-neutral cut in the YM2612's cost per sample, with identical
