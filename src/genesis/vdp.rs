@@ -171,11 +171,11 @@ pub struct Vdp {
     pub width: usize,
     pub height: usize,
     palette: Vec<u32>,
-    /// The 64 CRAM colours in palette blocks 0 (normal), 1 (shadow) and 2
-    /// (highlight), worked out from `colors_cram` with `colors_mask` for the
-    /// first `colors_blocks` blocks. `lut` holds block 0 again, and the
-    /// backdrop at 64, for lookups by byte. A cache: not saved.
-    colors: [[u32; 64]; 3],
+    /// The 64 CRAM colours per intensity, in the order encoded by
+    /// sh_merge (shadow, normal, highlight). Colour zero in each block
+    /// is the current backdrop. The byte-indexed lut keeps the normal
+    /// colours with backdrop at 64. Both caches are derived on demand.
+    sh_colors: [u32; 256],
     colors_cram: [u16; 64],
     colors_mask: u16,
     colors_blocks: u8,
@@ -263,7 +263,7 @@ impl Vdp {
             width: 256,
             height: 192,
             palette,
-            colors: [[0; 64]; 3],
+            sh_colors: [0; 256],
             colors_cram: [0; 64],
             colors_mask: 0,
             colors_blocks: 0,
@@ -356,10 +356,12 @@ impl Vdp {
         let links = self.width / 4;
         for _ in 0..total {
             let e = link * 8;
-            let y = u16::from_be_bytes([self.sat[e & mask], self.sat[(e + 1) & mask]]) & ymask;
-            let size = self.sat[(e + 2) & mask];
+            // Each SAT entry is aligned, so its first four bytes always
+            // wrap together. Fetch the link before testing the Y range.
+            let [hi, lo, size, next, ..] = self.sat.as_chunks::<8>().0[(e & mask) >> 3];
+            let y = u16::from_be_bytes([hi, lo]) & ymask;
             let row = l - y as i32;
-            if row >= 0 && row < ((size & 3) as i32 + 1) * rows {
+            if (row as u32) < ((size & 3) as u32 + 1) * rows {
                 let o = Obj {
                     attr: self.word(base + e + 4),
                     xpos: self.word(base + e + 6) & 0x1ff,
@@ -378,7 +380,7 @@ impl Vdp {
                     extra += 1;
                 }
             }
-            link = (self.sat[(e + 3) & mask] & 0x7f) as usize;
+            link = (next & 0x7f) as usize;
             // Fewer entries may be parsed, but a link can still reach the
             // whole 64- or 80-entry table (GPGX bounds it by the width).
             if link == 0 || link >= links {
@@ -1089,13 +1091,16 @@ impl Vdp {
         let blocks = if sh { 3 } else { 1 };
         if self.colors_blocks < blocks || self.colors_mask != mask || self.colors_cram != self.cram
         {
+            // Shadow/highlight pixels encode shadow, normal and highlight
+            // as 0, 1 and 2, while the palette stores normal first.
             for m in 0..blocks as usize {
                 let block = &self.palette[m * 512..m * 512 + 512];
-                for (c, &v) in self.colors[m].iter_mut().zip(&self.cram) {
+                let start = [64, 0, 128][m];
+                for (c, &v) in self.sh_colors[start..start + 64].iter_mut().zip(&self.cram) {
                     *c = block[rgb(v & mask)];
                 }
             }
-            self.lut[..64].copy_from_slice(&self.colors[0]);
+            self.lut[..64].copy_from_slice(&self.sh_colors[64..128]);
             self.colors_cram = self.cram;
             self.colors_mask = mask;
             self.colors_blocks = blocks;
@@ -1120,9 +1125,17 @@ impl Vdp {
                 // compiler can process many independent pixels per instruction.
                 // A pixel's tag is its CRAM index, or 64 for the backdrop.
                 let mut top = [0u8; MAX_W];
-                for x in 0..w {
-                    let t = over(s[x], over(a[x], b[x]));
-                    top[x] = if t == 0 { 0x40 } else { t & 63 };
+                let slot = (line & 1) as usize;
+                if self.obj_count[slot] == 0 && (self.sprite_limit || self.extra_count[slot] == 0) {
+                    for x in 0..w {
+                        let t = over(a[x], b[x]);
+                        top[x] = if t == 0 { 0x40 } else { t & 63 };
+                    }
+                } else {
+                    for x in 0..w {
+                        let t = over(s[x], over(a[x], b[x]));
+                        top[x] = if t == 0 { 0x40 } else { t & 63 };
+                    }
                 }
                 let top = &top[..w];
                 for (tag, &t) in tags.iter_mut().zip(top) {
@@ -1132,22 +1145,19 @@ impl Vdp {
                 crate::palette::expand(frame, top, &self.lut);
             }
         } else {
-            let colors = &self.colors;
-            let bi = (self.regs[7] & 0x3f) as usize;
-            let backdrop = [colors[0][bi], colors[1][bi], colors[2][bi]];
+            // Colour zero in each intensity is always the backdrop.
+            // R7 can change without a CRAM change, including a switch to
+            // CRAM slot zero, so read it from the source palette.
+            let i = rgb(bgc);
+            self.sh_colors[0] = self.palette[512 + i];
+            self.sh_colors[64] = bg;
+            self.sh_colors[128] = self.palette[1024 + i];
             let t = layer_tables();
             for x in 0..w {
                 let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
-                let c = t.sh_merge[(t.sh_bg[pb << 7 | pa] as usize) << 7 | ps];
-                let mode = [1usize, 0, 2][(c >> 6) as usize];
-                let idx = (c & 0x3f) as usize;
-                let (px, tag) = if idx == 0 {
-                    (backdrop[mode], (mode as u16) << 7 | 0x40)
-                } else {
-                    (colors[mode][idx], (mode as u16) << 7 | idx as u16)
-                };
-                tags[x] = tag;
-                frame[x] = px;
+                let c = t.sh_merge[(t.sh_bg[pb << 7 | pa] as usize) << 7 | ps] as usize;
+                frame[x] = self.sh_colors[c];
+                tags[x] = t.sh_tag[c];
             }
         }
         if blank_left {
@@ -1833,6 +1843,7 @@ fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
 struct LayerTables {
     sh_bg: [u8; 1 << 14],
     sh_merge: [u8; 1 << 15],
+    sh_tag: [u16; 256],
 }
 
 fn layer_tables() -> &'static LayerTables {
@@ -1842,8 +1853,16 @@ fn layer_tables() -> &'static LayerTables {
         let mut t = LayerTables {
             sh_bg: [0; 1 << 14],
             sh_merge: [0; 1 << 15],
+            sh_tag: [0; 256],
         };
         let mut i = 0;
+        while i < 192 {
+            let mode = [1u16, 0, 2][i >> 6];
+            let idx = (i & 63) as u16;
+            t.sh_tag[i] = (mode << 7) | if idx == 0 { 64 } else { idx };
+            i += 1;
+        }
+        i = 0;
         while i < t.sh_bg.len() {
             t.sh_bg[i] = sh_bg((i >> 7) as u8, (i & 0x7f) as u8);
             i += 1;
@@ -2221,6 +2240,14 @@ mod cell_tests {
                 "step {step}"
             );
             assert_eq!(v.last_px, fresh.last_px, "step {step}");
+            // Redraw tags use the raw palette, including R7 for all
+            // three backdrop intensities, without the cached colour tables.
+            fresh.remap_line_pixels(line);
+            assert_eq!(
+                v.frame[row..row + v.width],
+                fresh.frame[row..row + v.width],
+                "remap {step}"
+            );
         }
     }
 }

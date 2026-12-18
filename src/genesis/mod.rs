@@ -352,10 +352,7 @@ impl Hw {
                 s.psg_end += YM_DIV;
             } else if edge < t && edge < s.psg_end {
                 let frac = YM_DIV.saturating_sub(s.psg_end - edge);
-                if quiet != 0 {
-                    self.psg.skip(quiet);
-                }
-                self.psg.tick();
+                self.psg.through_edge(quiet + 1);
                 let (l, r) = self.psg.output();
                 s.psg_blip.set(psg::to_mix(l), psg::to_mix(r), frac, YM_DIV);
                 s.psg_next = edge + PSG_DIV;
@@ -687,8 +684,7 @@ impl Hw {
     /// after the accesses.
     fn z80_resume(&self, instr: Option<(u32, u16)>, c: u32) -> u32 {
         let table = instr.map_or(0, |(_, pc)| {
-            let code = std::array::from_fn(|i| self.zram[(pc as usize + i) & 0x1fff]);
-            crate::cpu::z80::base_cycles(code)
+            crate::cpu::z80::base_cycles_of(|i| self.zram[(pc as usize + i) & 0x1fff])
         });
         self.z80_cycle + c.saturating_sub(table) * 15
     }
@@ -711,8 +707,7 @@ impl Hw {
         let Some((start, pc)) = self.z80_instr else {
             return self.z80_cycle;
         };
-        let code = std::array::from_fn(|i| self.zram[(pc as usize + i) & 0x1fff]);
-        start + crate::cpu::z80::base_cycles(code) * 15
+        start + crate::cpu::z80::base_cycles_of(|i| self.zram[(pc as usize + i) & 0x1fff]) * 15
     }
 
     fn z80_area_write(&mut self, a: u32, v: u8, z80: bool) {

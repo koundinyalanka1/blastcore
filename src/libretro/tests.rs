@@ -8,6 +8,29 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 const SYSTEM_DIR: &std::ffi::CStr = c"target/libretro-test-system";
 static OBSERVED: Mutex<Observed> = Mutex::new(Observed::new());
 
+#[test]
+fn rgb565_conversion_handles_padded_rows_and_partial_vectors() {
+    let mut packed = Vec::new();
+    let stride = 333;
+    let frame: Vec<_> = (0u32..stride * 3)
+        .map(|i| i.wrapping_mul(0x9e37_79b9))
+        .collect();
+    let stride = stride as usize;
+    for w in [1, 15, 16, 17, 31, 32, 160, 256, 319, 320] {
+        let pitch = convert(&frame, stride, w, 3, FORMAT_RGB565, &mut packed);
+        assert_eq!(pitch, w * 2);
+        assert_eq!(packed.len(), pitch * 3);
+        for (src, dst) in frame.chunks_exact(stride).zip(packed.chunks_exact(pitch)) {
+            for (&p, bytes) in src.iter().zip(dst.as_chunks::<2>().0) {
+                let [b, g, r, _] = p.to_le_bytes();
+                let expected =
+                    (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
+                assert_eq!(u16::from_ne_bytes(*bytes), expected);
+            }
+        }
+    }
+}
+
 struct Observed {
     videos: usize,
     lit_pixels: usize,

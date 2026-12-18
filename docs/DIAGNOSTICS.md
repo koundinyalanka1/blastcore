@@ -508,6 +508,35 @@ SETTLE=12 BASE=HEAD~1 bash scripts/arm-count.sh rom.gg 1200 36
 caches, then measures frames 1212–1247. Measure both immediate and warmed
 windows when changing how save states rebuild the renderer.
 
+To verify that an ARM build reproduces a host build after loading the same
+state, compile `tests/arm_count.c` separately with `-DHASH_AV`. This replaces
+the counters with one line per frame containing the number of video frames,
+stereo sample pairs, a hash of dimensions and visible pixels, and a hash of
+both audio channels. The normal counter build still has empty callbacks.
+For example, with the host and Android static libraries built as in
+`scripts/arm-count.sh` and `cc_arm` set to the NDK's ARM64 clang driver,
+run the following from the repository root.
+
+```sh
+dir=target/arm-count
+cc -O2 -DHASH_AV tests/arm_count.c "$dir/target/release/libblastcore.a" \
+  -lm -ldl -lpthread -o "$dir/hash-host"
+"$cc_arm" -O2 -DHASH_AV -static tests/arm_count.c \
+  "$dir/target/aarch64-linux-android/release/libblastcore.a" \
+  -lm -ldl -Wl,--allow-multiple-definition -o "$dir/hash-arm"
+run=$(mktemp -d "$dir/av.XXXXXX")
+"$dir/hash-host" "$rom" 1200 "$run/state"
+"$dir/hash-host" "$rom" 1200 "$run/state" 12 12 > "$run/host"
+qemu-aarch64 "$dir/hash-arm" "$rom" 1200 "$run/state" 12 12 > "$run/arm"
+test "$(wc -l < "$run/host")" -eq 12 && cmp "$run/host" "$run/arm"
+```
+
+The first invocation creates a new state. The other two restore it, settle
+for 12 frames and hash frames 1212–1223. Use `export FMT=rgb565` before
+the three runs to check the 16-bit path. For comparisons between cores,
+record the format each core actually supplies. GPGX's libretro build uses
+a 16-bit renderer even when the frontend requests XRGB8888.
+
 `ARCH=host` counts this host's instructions instead, with a native build
 under callgrind (`valgrind`, a few frames a second), which suits a check of
 every game after a speed-up: an exact change makes none of them slower. Runs

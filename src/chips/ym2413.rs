@@ -275,8 +275,104 @@ impl Operator {
     }
 }
 
+/// Parameters derived entirely from the register file. Pitch modulation
+/// visits eight steps, each lasting 1024 samples. Keep each step's phase
+/// increments together so the audio loop only needs the current pair.
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    patch: [u8; 8],
+    level: [u32; 2],
+    delta: [[u32; 2]; 8],
+    pitch: u8,
+    sustain: bool,
+}
+
+impl Voice {
+    fn decode(regs: &[u8; 64], ch: usize) -> Self {
+        let hi = regs[32 + ch];
+        let fnum = u32::from(regs[16 + ch]) + (u32::from(hi & 1) << 8);
+        let block = u32::from((hi >> 1) & 7);
+        let inst = regs[48 + ch];
+        let drums = regs[14] & 32 != 0 && ch >= 6;
+        let patch = if drums {
+            PATCHES[15 + ch - 6]
+        } else if inst >> 4 != 0 {
+            PATCHES[usize::from(inst >> 4) - 1]
+        } else {
+            regs[..8].try_into().unwrap()
+        };
+        let mut voice = Self {
+            patch,
+            pitch: (block * 2 + (fnum >> 8)) as u8,
+            sustain: hi & 32 != 0,
+            ..Self::default()
+        };
+        for slot in 0..2 {
+            let ksl = patch[2 + slot] >> 6;
+            let key_level = if ksl == 0 {
+                0
+            } else {
+                ((KSL[(fnum >> 5) as usize] * 2 - (8 - block as i32) * 16).max(0) >> (3 - ksl))
+                    as u32
+            };
+            let volume = if slot == 1 {
+                (inst & 15) * 8
+            } else if drums && ch >= 7 {
+                (inst >> 4) * 8
+            } else {
+                (patch[2] & 63) * 2
+            };
+            voice.level[slot] = key_level + u32::from(volume);
+            let flags = patch[slot];
+            let mul = MULT[(flags & 15) as usize];
+            for (step, delta) in voice.delta.iter_mut().enumerate() {
+                let pm = if flags & 64 != 0 {
+                    LFO_PM[(fnum >> 6) as usize][step]
+                } else {
+                    0
+                };
+                // Work in half F-number units even with no vibrato.
+                let bf = ((block << 9) | fnum) as i32 * 2 + pm;
+                let b = ((bf >> 10) & 7) as u32;
+                let f = (bf & 0x3ff) as u32;
+                delta[slot] = (f * mul) << (b + 5);
+            }
+        }
+        voice
+    }
+}
+
+/// The noise register shifts 18 times per sample. In nine shifts only
+/// the low nine input bits participate in feedback. The remaining bits
+/// just shift down and XOR with that feedback.
+fn advance_noise(mut noise: u32) -> u32 {
+    static FEEDBACK: [u32; 512] = {
+        let mut table = [0; 512];
+        let mut i = 0;
+        while i < table.len() {
+            let mut x = i as u32;
+            let mut n = 0;
+            while n < 9 {
+                if x & 1 != 0 {
+                    x ^= 0x800200;
+                }
+                x >>= 1;
+                n += 1;
+            }
+            table[i] = x;
+            i += 1;
+        }
+        table
+    };
+    for _ in 0..2 {
+        noise = (noise >> 9) ^ FEEDBACK[(noise & 511) as usize];
+    }
+    noise
+}
+
 #[derive(Clone)]
 pub(crate) struct Ym2413 {
+    voices: [Voice; 9],
     regs: [u8; 64],
     pub address: u8,
     ops: [[Operator; 2]; 9],
@@ -288,6 +384,7 @@ pub(crate) struct Ym2413 {
 impl Default for Ym2413 {
     fn default() -> Self {
         Self {
+            voices: [Voice::default(); 9],
             regs: [0; 64],
             address: 0,
             ops: [[Operator::default(); 2]; 9],
@@ -307,7 +404,20 @@ impl Ym2413 {
         if addr >= 16 && addr & 15 >= 9 {
             addr -= 9;
         }
+        let old = self.regs[addr];
         self.regs[addr] = value;
+        if old != value {
+            match addr {
+                // A user patch can be shared by any number of voices.
+                0..=7 => self.refresh(0..9),
+                14 if (old ^ value) & 32 != 0 => self.refresh(6..9),
+                16.. => {
+                    let ch = addr & 15;
+                    self.voices[ch] = Voice::decode(&self.regs, ch);
+                }
+                _ => {}
+            }
+        }
         if addr == 14 || (0x20..=0x28).contains(&addr) {
             let rhythm = self.regs[14];
             for (ch, pair) in self.ops.iter_mut().enumerate() {
@@ -319,6 +429,12 @@ impl Ym2413 {
                     op.key(key || drum_key);
                 }
             }
+        }
+    }
+
+    fn refresh(&mut self, channels: std::ops::Range<usize>) {
+        for ch in channels {
+            self.voices[ch] = Voice::decode(&self.regs, ch);
         }
     }
 
@@ -346,40 +462,17 @@ impl Ym2413 {
         let metal = ((hat >> 2 ^ hat >> 7) | (hat >> 3 ^ cym >> 5) | (cym >> 3 ^ cym >> 5)) & 1;
 
         for ch in 0..9 {
-            let hi = self.regs[32 + ch];
-            let fnum = u32::from(self.regs[16 + ch]) + (u32::from(hi & 1) << 8);
-            let block = u32::from((hi >> 1) & 7);
-            let inst = self.regs[48 + ch];
+            let voice = &self.voices[ch];
+            let patch = &voice.patch;
             let drums = rhythm && ch >= 6;
             let split = drums && ch >= 7;
-            let patch = if drums {
-                PATCHES[15 + ch - 6]
-            } else if inst >> 4 != 0 {
-                PATCHES[usize::from(inst >> 4) - 1]
-            } else {
-                self.regs[..8].try_into().unwrap()
-            };
             // 1-sample modulator delay: carrier sees previous sample's modulator output.
             let prev_mod = self.feedback[ch][1];
             for slot in 0..2 {
                 let op = &self.ops[ch][slot];
                 let flags = patch[slot];
                 let pg = (op.phase >> 16) as i32;
-                let ksl = patch[2 + slot] >> 6;
-                let key_level = if ksl == 0 {
-                    0
-                } else {
-                    ((KSL[(fnum >> 5) as usize] * 2 - (8 - block as i32) * 16).max(0) >> (3 - ksl))
-                        as u32
-                };
-                let volume = if slot == 1 {
-                    (inst & 15) * 8
-                } else if split {
-                    (inst >> 4) * 8
-                } else {
-                    (patch[2] & 63) * 2
-                };
-                let level = key_level + u32::from(volume) + if flags & 128 != 0 { am } else { 0 };
+                let level = voice.level[slot] + if flags & 128 != 0 { am } else { 0 };
                 let fb = patch[3] & 7;
                 let phase = match (ch, slot) {
                     (7, 0) if split => {
@@ -411,34 +504,13 @@ impl Ym2413 {
                     mix += if drums { 2 * out } else { out };
                 }
             }
-        }
 
-        self.time = lfo_t;
-        for ch in 0..9 {
-            let hi = self.regs[32 + ch];
-            let fnum = u32::from(self.regs[16 + ch]) + (u32::from(hi & 1) << 8);
-            let block = u32::from((hi >> 1) & 7);
-            let inst = self.regs[48 + ch];
-            let drums = rhythm && ch >= 6;
-            let patch = if drums {
-                PATCHES[15 + ch - 6]
-            } else if inst >> 4 != 0 {
-                PATCHES[usize::from(inst >> 4) - 1]
-            } else {
-                self.regs[..8].try_into().unwrap()
-            };
-            let pitch = (block * 2 + (fnum >> 8)) as u8;
+            // Hat and cymbal were sampled before this loop. Remaining
+            // envelope and phase changes affect only the next sample.
             let mut reset_phase = false;
-            for slot in 0..2 {
+            for (slot, op) in self.ops[ch].iter_mut().enumerate() {
                 let releases = slot == 1 || drums;
-                let done = self.ops[ch][slot].envelope(
-                    &patch,
-                    slot,
-                    pitch,
-                    hi & 32 != 0,
-                    releases,
-                    self.time,
-                );
+                let done = op.envelope(patch, slot, voice.pitch, voice.sustain, releases, lfo_t);
                 if done && slot == 1 {
                     reset_phase = true;
                 }
@@ -447,31 +519,12 @@ impl Ym2413 {
                 self.ops[ch][0].phase = 0;
                 self.ops[ch][1].phase = 0;
             }
-            for (slot, &flags) in patch.iter().enumerate().take(2) {
-                let mul = MULT[(flags & 15) as usize];
-                let pm = if flags & 64 != 0 {
-                    LFO_PM[((fnum >> 6) & 7) as usize][pm_step]
-                } else {
-                    0
-                };
-                let delta = if pm != 0 {
-                    let bf = ((block << 9) | fnum) as i32 * 2 + pm;
-                    let b = ((bf >> 10) & 7) as u32;
-                    let f = (bf & 0x3ff) as u32;
-                    (f * mul) << (b + 5)
-                } else {
-                    (fnum * mul) << (block + 6)
-                };
-                self.ops[ch][slot].phase =
-                    self.ops[ch][slot].phase.wrapping_add(delta) & 0x03ff_ffff;
+            for (op, delta) in self.ops[ch].iter_mut().zip(voice.delta[pm_step]) {
+                op.phase = op.phase.wrapping_add(delta) & 0x03ff_ffff;
             }
         }
-        for _ in 0..18 {
-            if self.noise & 1 != 0 {
-                self.noise ^= 0x800200;
-            }
-            self.noise >>= 1;
-        }
+        self.time = lfo_t;
+        self.noise = advance_noise(self.noise);
         mix * 195 / 100
     }
 
@@ -495,6 +548,7 @@ impl Ym2413 {
 
     pub fn load(&mut self, r: &mut StateReader) {
         r.bytes_into(&mut self.regs);
+        self.refresh(0..9);
         self.address = r.u8();
         self.time = r.u32();
         self.noise = r.u32();
@@ -613,5 +667,36 @@ mod tests {
         write(&mut c2, 0x20, 0x10);
         write(&mut c2, 0x20, 0x00);
         assert_eq!(c2.ops[0][1].envelope, Envelope::Off);
+    }
+    #[test]
+    fn register_sweep_preserves_opll_samples_and_states() {
+        let mut chip = Ym2413::default();
+        let mut seed = 0x7e23_5e3fu32;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut byte = |v: u8| {
+            hash = (hash ^ u64::from(v)).wrapping_mul(0x100_0000_01b3);
+        };
+        // Cross all PM steps and switch patches, rhythm and key states.
+        // Include mirrored registers and reload into an unrelated chip.
+        for tick in 0..65536 {
+            if tick % 23 == 0 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                write(&mut chip, (seed & 63) as u8, (seed >> 16) as u8);
+            }
+            chip.clock().to_le_bytes().into_iter().for_each(&mut byte);
+            if tick % 997 == 0 {
+                let mut w = StateWriter::new();
+                chip.save(&mut w);
+                w.buf.iter().copied().for_each(&mut byte);
+                let mut r = StateReader::new(&w.buf);
+                chip = Ym2413::default();
+                chip.load(&mut r);
+                assert!(!r.bad);
+            }
+        }
+        // Signature of the per-sample decoder from 671ecda.
+        assert_eq!(hash, 0x377e_1c02_f52c_981f);
     }
 }

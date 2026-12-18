@@ -1770,3 +1770,32 @@ fn sound_batching_preserves_edges_and_filter_history() {
         }
     }
 }
+
+#[test]
+fn long_psg_intervals_keep_filter_cursors_and_stereo_levels() {
+    for model in [Model::MasterSystem, Model::GameGear, Model::Sg1000] {
+        let mut batch = Sms::new(model, SMS, false).unwrap();
+        batch.set_fm(Some(false));
+        let mut split = batch.clone();
+        for (v, cycles) in [
+            (0x8f, 51),
+            (0x3f, 37),
+            (0x90, 23_121),
+            (0x9f, 60_000),
+            (0x93, 9801),
+        ] {
+            for m in [&mut batch, &mut split] {
+                m.hw.psg.stereo = 0xf0;
+                m.hw.psg.write(v);
+                m.push_psg();
+            }
+            batch.clock_audio(cycles);
+            for _ in 0..cycles / 47 {
+                split.clock_audio(47);
+            }
+            split.clock_audio(cycles % 47);
+            assert_eq!(batch.audio, split.audio);
+            assert!(batch.save_state() == split.save_state());
+        }
+    }
+}

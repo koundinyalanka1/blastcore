@@ -841,7 +841,9 @@ impl M68000 {
         let rx = ((op >> 9) & 7) as usize;
         match op >> 12 {
             0x0 => self.group0(bus, op, mode, reg, rx),
-            0x1..=0x3 => self.op_move(bus, op, mode, reg),
+            0x1 => self.op_move::<B, 1>(bus, op, mode, reg),
+            0x2 => self.op_move::<B, 4>(bus, op, mode, reg),
+            0x3 => self.op_move::<B, 2>(bus, op, mode, reg),
             // NOP, which some games run by the thousand, without a call;
             // LEA and TST, which inline the operand lookup, in functions
             // of their own: inlined into `group4`, it would have every other
@@ -1081,12 +1083,16 @@ impl M68000 {
 
     // -------------------------------------------------------------- MOVE
 
-    fn op_move<B: M68kBus>(&mut self, bus: &mut B, op: u16, mode: u16, reg: u16) -> R<()> {
-        let sz = match op >> 12 {
-            1 => 1,
-            3 => 2,
-            _ => 4,
-        };
+    // Specializing by size lets both operand decoders fold the bus
+    // width, timing and partial-register writes into the addressing mode.
+    fn op_move<B: M68kBus, const SIZE: u32>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        mode: u16,
+        reg: u16,
+    ) -> R<()> {
+        let sz = SIZE;
         let dmode = (op >> 6) & 7;
         let dreg = (op >> 9) & 7;
         if !Self::ea_valid(mode, reg) || (sz == 1 && mode == 1) {

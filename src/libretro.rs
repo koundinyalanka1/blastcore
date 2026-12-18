@@ -1028,6 +1028,36 @@ fn convert(
                 }
             }
             FORMAT_RGB565 => {
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                ))]
+                let (row, dst) = {
+                    use std::arch::aarch64::*;
+                    let (src, rest) = row.as_chunks::<16>();
+                    let (out, tail) = dst.as_chunks_mut::<32>();
+                    for (pixels, packed) in src.iter().zip(out) {
+                        // Little-endian XRGB is B,G,R,X in memory. Form the
+                        // two bytes GGGBBBBB and RRRRRGGG independently.
+                        // SAFETY: NEON is enabled and the chunks contain
+                        // exactly 64 input bytes and 32 output bytes. These
+                        // byte loads and stores allow unaligned addresses.
+                        unsafe {
+                            // Splitting B/R from G/X first keeps LLVM from
+                            // scalarizing the load of the unused X channel.
+                            let a = vld2q_u8(pixels.as_ptr().cast());
+                            let b = vld2q_u8(pixels.as_ptr().add(8).cast());
+                            let blue = vuzp1q_u8(a.0, b.0);
+                            let red = vuzp2q_u8(a.0, b.0);
+                            let green = vuzp1q_u8(a.1, b.1);
+                            let lo = vsriq_n_u8::<3>(vshlq_n_u8::<3>(green), blue);
+                            let hi = vsriq_n_u8::<5>(red, green);
+                            vst2q_u8(packed.as_mut_ptr(), uint8x16x2_t(lo, hi));
+                        }
+                    }
+                    (rest, tail)
+                };
                 for (d, &p) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row) {
                     let v =
                         (((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f)) as u16;

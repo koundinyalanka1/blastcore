@@ -8,10 +8,8 @@ mod idle;
 mod tests;
 pub mod vdp;
 
-#[cfg(test)]
-use crate::chips::blip;
 use crate::chips::{
-    blip::{Blip, Delay},
+    blip::{self, Blip, Delay},
     dc_block::DcBlock,
     psg,
     psg::Psg,
@@ -646,6 +644,7 @@ impl Hw {
 }
 
 impl Z80Bus for Hw {
+    #[inline(always)]
     fn read(&mut self, addr: u16) -> u8 {
         self.bus = self.read_mem(addr);
         self.bus
@@ -695,6 +694,7 @@ impl Hw {
         }
     }
 
+    #[inline(always)]
     fn read_mem(&mut self, addr: u16) -> u8 {
         let (v, tablet) = self.peek_mem(addr, false);
         if tablet {
@@ -1734,7 +1734,13 @@ impl Sms {
             } else {
                 u32::MAX
             };
-            let step = cycles.min(to_psg).min(to_sample).min(to_fm);
+            // FM integrates over each sample. A PSG-only run can emit
+            // all samples up to the next edge before touching the counters.
+            let step = if FM {
+                cycles.min(to_psg).min(to_sample).min(to_fm)
+            } else {
+                cycles.min(to_psg)
+            };
             cycles -= step;
             self.psg_acc += step;
             self.sample_cyc += step;
@@ -1747,52 +1753,69 @@ impl Sms {
                 }
             }
             if self.sample_cyc >= SAMPLE_CYCLES {
-                self.sample_cyc -= SAMPLE_CYCLES;
-                let (bl, br) = self.psg_blip.step();
-                let taps = if self.hp.bypass {
-                    &treble::FLAT
-                } else {
-                    &treble::MASTER_SYSTEM
-                };
-                let (mut l, mut r) = self.treble.output(taps, bl, br);
-                let h = &self.hw;
-                let fm_in = if FM && h.audio_control & 1 != 0 {
-                    psg::to_mix(self.fm_sum / SAMPLE_CYCLES as i32)
-                } else {
-                    0
-                };
-                let (fm, _) = self.fm_delay.push((fm_in, 0));
-                if FM {
+                let mut count = self.sample_cyc / SAMPLE_CYCLES;
+                self.sample_cyc %= SAMPLE_CYCLES;
+                // After WIDTH steps the impulse buffer has drained, even if
+                // loaded from a state. Another TAPS steps fill the filter with
+                // that constant level. All three histories can then rotate
+                // without changing values. The DC blocker still runs per sample.
+                const SETTLED: u32 = (blip::WIDTH + treble::TAPS) as u32;
+                let repeated = count.saturating_sub(SETTLED);
+                count -= repeated;
+                for _ in 0..count {
+                    let (bl, br) = self.psg_blip.step();
                     let taps = if self.hp.bypass {
                         &treble::FLAT
                     } else {
-                        &treble::YM2413
+                        &treble::MASTER_SYSTEM
                     };
-                    let (fm, _) = self.fm_treble.output(taps, fm, 0);
-                    let mute_psg = if h.mark3 {
-                        h.audio_control & 1 != 0
+                    let (mut l, mut r) = self.treble.output(taps, bl, br);
+                    let h = &self.hw;
+                    let fm_in = if FM && h.audio_control & 1 != 0 {
+                        psg::to_mix(self.fm_sum / SAMPLE_CYCLES as i32)
                     } else {
-                        h.japan && h.audio_control.wrapping_add(1) & 2 != 0
+                        0
                     };
-                    if mute_psg {
-                        (l, r) = (0, 0);
+                    let (fm, _) = self.fm_delay.push((fm_in, 0));
+                    if FM {
+                        let taps = if self.hp.bypass {
+                            &treble::FLAT
+                        } else {
+                            &treble::YM2413
+                        };
+                        let (fm, _) = self.fm_treble.output(taps, fm, 0);
+                        let mute_psg = if h.mark3 {
+                            h.audio_control & 1 != 0
+                        } else {
+                            h.japan && h.audio_control.wrapping_add(1) & 2 != 0
+                        };
+                        if mute_psg {
+                            (l, r) = (0, 0);
+                        }
+                        // The sums wrap, as a release build's do, so that levels
+                        // from a damaged save state cannot panic a debug build.
+                        l = l.wrapping_add(fm);
+                        r = r.wrapping_add(fm);
                     }
-                    // The sums wrap, as a release build's do, so that levels
-                    // from a damaged save state cannot panic a debug build.
-                    l = l.wrapping_add(fm);
-                    r = r.wrapping_add(fm);
+                    self.fm_sum = 0;
+                    let (ol, or) = self.hp.output(l, r);
+                    self.audio.push(ol);
+                    self.audio.push(or);
                 }
-                self.fm_sum = 0;
-                let (ol, or) = self.hp.output(l, r);
-                self.audio.push(ol);
-                self.audio.push(or);
+                if !FM && repeated != 0 {
+                    let (l, r) = self.psg_blip.advance_flat(repeated as usize);
+                    self.treble.advance_flat(repeated as usize);
+                    self.fm_delay.advance_silence(repeated as usize);
+                    for _ in 0..repeated {
+                        let (ol, or) = self.hp.output(l, r);
+                        self.audio.push(ol);
+                        self.audio.push(or);
+                    }
+                }
             }
             if self.psg_acc >= edge {
                 self.psg_acc -= edge;
-                if edge > 16 {
-                    self.hw.psg.skip(edge / 16 - 1);
-                }
-                self.hw.psg.tick();
+                self.hw.psg.through_edge(edge / 16);
                 self.push_psg();
                 if cycles > 0 {
                     edge = 16 * self.hw.psg.next_edge();
@@ -1801,8 +1824,10 @@ impl Sms {
         }
         // The ticks passed since the last one that could change the output.
         let quiet = self.psg_acc / 16;
-        self.hw.psg.skip(quiet);
-        self.psg_acc -= 16 * quiet;
+        if quiet != 0 {
+            self.hw.psg.skip(quiet);
+            self.psg_acc -= 16 * quiet;
+        }
     }
 
     pub fn save_state(&self) -> Vec<u8> {

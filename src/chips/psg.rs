@@ -29,6 +29,8 @@ pub struct Psg {
     tone: [u16; 3],
     noise: u8,
     vol: [u8; 4],
+    /// Linear levels derived from the four attenuation registers.
+    level: [i16; 4],
     latch: u8,
     counter: [u16; 4],
     out: [bool; 4],
@@ -51,6 +53,7 @@ impl Psg {
             tone: [0; 3],
             noise: 0,
             vol: [15; 4],
+            level: [0; 4],
             // Channel 1's attenuation is latched at power-on (GPGX, verified
             // there on the integrated chips).
             latch: 3,
@@ -94,23 +97,17 @@ impl Psg {
     pub fn write(&mut self, v: u8) {
         if v & 0x80 != 0 {
             self.latch = (v >> 4) & 7;
-            let ch = (self.latch >> 1) as usize;
-            if self.latch & 1 != 0 {
-                self.vol[ch] = v & 15;
-            } else if ch == 3 {
-                self.set_noise(v);
-            } else {
-                self.tone[ch] = (self.tone[ch] & 0x3f0) | (v & 15) as u16;
-            }
+        }
+        let ch = (self.latch >> 1) as usize;
+        if self.latch & 1 != 0 {
+            self.vol[ch] = v & 15;
+            self.level[ch] = VOLUME[(v & 15) as usize];
+        } else if ch == 3 {
+            self.set_noise(v);
+        } else if v & 0x80 != 0 {
+            self.tone[ch] = (self.tone[ch] & 0x3f0) | (v & 15) as u16;
         } else {
-            let ch = (self.latch >> 1) as usize;
-            if self.latch & 1 != 0 {
-                self.vol[ch] = v & 15;
-            } else if ch == 3 {
-                self.set_noise(v);
-            } else {
-                self.tone[ch] = (self.tone[ch] & 15) | ((v & 0x3f) as u16) << 4;
-            }
+            self.tone[ch] = (self.tone[ch] & 15) | ((v & 0x3f) as u16) << 4;
         }
     }
 
@@ -181,6 +178,21 @@ impl Psg {
     /// the noise register, worked out in one step.
     pub fn skip(&mut self, n: u32) {
         debug_assert!(n < self.next_edge());
+        self.advance(n);
+    }
+
+    /// Advance through the next edge. For a long interval this updates
+    /// each counter once, including the transition on the last tick.
+    pub(crate) fn through_edge(&mut self, n: u32) {
+        debug_assert_eq!(n, self.next_edge());
+        if n == 1 {
+            self.tick();
+        } else {
+            self.advance(n);
+        }
+    }
+
+    fn advance(&mut self, n: u32) {
         for ch in 0..4 {
             let count = self.counter[ch] as u32;
             if n < count.max(1) {
@@ -206,6 +218,19 @@ impl Psg {
 
     /// Current (left, right) output.
     pub fn output(&self) -> (i32, i32) {
+        // A stereo mask is needed only for Game Gear panning. In the
+        // usual mono mix a channel contributes its level or zero.
+        if self.stereo == 0xff {
+            let mut mix = i32::from(self.level[3]) * i32::from(self.lfsr & 1);
+            for ch in 0..3 {
+                mix += if self.out[ch] {
+                    i32::from(self.level[ch])
+                } else {
+                    0
+                };
+            }
+            return (mix, mix);
+        }
         let mut l = 0i32;
         let mut r = 0i32;
         for ch in 0..4 {
@@ -215,7 +240,7 @@ impl Psg {
                 self.out[ch]
             };
             if on {
-                let v = VOLUME[self.vol[ch] as usize] as i32;
+                let v = i32::from(self.level[ch]);
                 if self.stereo & (0x10 << ch) != 0 {
                     l += v;
                 }
@@ -247,6 +272,7 @@ impl Psg {
         for v in &mut self.vol {
             *v &= 15;
         }
+        self.level = self.vol.map(|v| VOLUME[v as usize]);
         self.latch = r.u8() & 7;
         r.u16s_into(&mut self.counter);
         for o in self.out.iter_mut() {
@@ -405,7 +431,9 @@ mod tests {
                 // runs pass `MAX_SKIP` with every channel silent.
                 let mut n = random() % if i % 32 == 0 { 3 * MAX_SKIP } else { 3000 };
                 while n > 0 {
-                    let quiet = (b.next_edge() - 1).min(n);
+                    let mut combined = b.clone();
+                    let edge = b.next_edge();
+                    let quiet = (edge - 1).min(n);
                     b.skip(quiet);
                     for _ in 0..quiet {
                         a.tick();
@@ -415,6 +443,11 @@ mod tests {
                     if n > 0 {
                         a.tick();
                         b.tick();
+                        combined.through_edge(edge);
+                        assert_eq!(
+                            (combined.counter, combined.out, combined.lfsr),
+                            (b.counter, b.out, b.lfsr)
+                        );
                         assert_eq!(a.output(), b.output());
                         n -= 1;
                     }

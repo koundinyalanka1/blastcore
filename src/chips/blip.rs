@@ -174,6 +174,17 @@ impl Blip {
         self.pos = (self.pos + 1) & (WIDTH - 1);
         self.acc[0] = self.acc[0].wrapping_add(s[0]);
         self.acc[1] = self.acc[1].wrapping_add(s[1]);
+        self.level()
+    }
+
+    /// Consume a constant run once all pending impulses have drained.
+    pub(crate) fn advance_flat(&mut self, n: usize) -> (i32, i32) {
+        debug_assert_eq!(self.buf, [[0, 0]; WIDTH]);
+        self.pos = (self.pos + n) & (WIDTH - 1);
+        self.level()
+    }
+
+    fn level(&self) -> (i32, i32) {
         let round = |acc: i32| acc.wrapping_add(1 << (SHIFT - 1)) >> SHIFT;
         (round(self.acc[0]), round(self.acc[1]))
     }
@@ -223,6 +234,12 @@ impl<const N: usize> Delay<N> {
 
     pub fn clear(&mut self) {
         *self = Self::new();
+    }
+
+    /// Advance an already silent delay through more silent samples.
+    pub(crate) fn advance_silence(&mut self, n: usize) {
+        debug_assert_eq!(self.buf, [(0, 0); N]);
+        self.pos = (self.pos + n) % N;
     }
 
     pub fn push(&mut self, sample: (i32, i32)) -> (i32, i32) {

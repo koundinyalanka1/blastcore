@@ -64,6 +64,13 @@ impl Treble {
         *self = Self::default();
     }
 
+    /// Advance by more copies of the constant level filling the ring.
+    /// All filters have unity DC gain. Keep the same cursor as output().
+    pub(crate) fn advance_flat(&mut self, n: usize) {
+        debug_assert!(n > 0 && self.ring.iter().all(|v| *v == self.ring[0]));
+        self.pos = (self.pos + n - 1) % (TAPS - 1) + 1;
+    }
+
     /// Filter one stereo sample; the output lags the input by `DELAY` samples.
     pub fn output(&mut self, taps: &Taps, l: i32, r: i32) -> (i32, i32) {
         let p = self.pos % (TAPS - 1);

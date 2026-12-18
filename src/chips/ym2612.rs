@@ -15,8 +15,8 @@ struct Tables {
     /// The output level of each total attenuation below 0xd00 (4.8 fixed
     /// point), shifted left one with a sign in bit 0 as `sin` has it: the
     /// exponential ROM's value shifted right by the whole part, and negated
-    /// for odd entries.
-    pow: [i16; 0x1a00],
+    /// for odd entries. The last entry is the silent saturation value.
+    pow: [i16; 0x1a01],
 }
 
 /// Hardware first-quarter LFO PM table (7 fnum bits x 8 depths x 8 steps).
@@ -129,7 +129,7 @@ fn tables() -> &'static Tables {
         }
         let mut t = Tables {
             sin: [0; 1024],
-            pow: [0; 0x1a00],
+            pow: [0; 0x1a01],
         };
         for (p, sin) in t.sin.iter_mut().enumerate() {
             // The second quarter mirrors the first; the second half is
@@ -659,24 +659,31 @@ impl Ym2612 {
         }
     }
 
+    /// The increment repeats every eight eligible ticks. All rates
+    /// use the same tick divider within a group of four.
     fn eg_inc(eg_cnt: u32, rate: u8) -> u16 {
-        if rate < 2 {
-            return 0;
-        }
-        if rate < 48 {
-            let shift = 11 - (rate >> 2) as u32;
-            if eg_cnt & ((1 << shift) - 1) != 0 {
-                return 0;
+        static STEPS: [[u8; 8]; 64] = {
+            let mut table = [[0; 8]; 64];
+            let mut r = 2;
+            while r < 64 {
+                let mut i = 0;
+                while i < 8 {
+                    table[r][i] = match r {
+                        2..=47 => EG_PATTERN[r & 3][i],
+                        48..=59 => EG_FAST[r & 3][i] << ((r - 48) / 4),
+                        _ => 8,
+                    };
+                    i += 1;
+                }
+                r += 1;
             }
-            EG_PATTERN[(rate & 3) as usize][((eg_cnt >> shift) & 7) as usize] as u16
+            table
+        };
+        let shift = 11u32.saturating_sub(u32::from(rate >> 2));
+        if eg_cnt & ((1 << shift) - 1) == 0 {
+            STEPS[(rate & 63) as usize][((eg_cnt >> shift) & 7) as usize] as u16
         } else {
-            let base = EG_FAST[(rate & 3) as usize][(eg_cnt & 7) as usize] as u16;
-            match rate {
-                48..=51 => base,
-                52..=55 => base * 2,
-                56..=59 => base * 4,
-                _ => 8,
-            }
+            0
         }
     }
 
@@ -796,11 +803,8 @@ impl Ym2612 {
         // The total attenuation, 4.8 fixed point, shifted left one over
         // the sign.
         let x = u32::from(t.sin[(phase & 0x3ff) as usize]) + (att << 3);
-        if x < 0x1a00 {
-            i32::from(t.pow[x as usize])
-        } else {
-            0
-        }
+        // The first entry beyond the audible range is already zero.
+        i32::from(t.pow[x.min(0x1a00) as usize])
     }
 
     /// Generate one output sample (rate = clock / 144). Returns the sum of the
@@ -1261,6 +1265,27 @@ impl Ym2612 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn envelope_table_matches_every_rate_and_counter() {
+        for rate in 0..64u8 {
+            for time in 0..4096u32 {
+                let shift = 11u32.saturating_sub(u32::from(rate >> 2));
+                let pattern = (rate & 3) as usize;
+                let expected = match rate {
+                    0..=1 => 0,
+                    2..=47 if time % (1 << shift) != 0 => 0,
+                    2..=47 => EG_PATTERN[pattern][((time >> shift) & 7) as usize],
+                    48..=51 => EG_FAST[pattern][(time & 7) as usize],
+                    52..=55 => EG_FAST[pattern][(time & 7) as usize] * 2,
+                    56..=59 => EG_FAST[pattern][(time & 7) as usize] * 4,
+                    _ => 8,
+                };
+                assert_eq!(Ym2612::eg_inc(time, rate), u16::from(expected));
+            }
+        }
+        assert_eq!(tables().pow[0x1a00], 0);
+    }
 
     #[test]
     fn phase_modulation_matches_all_bit_contributions() {

@@ -932,10 +932,7 @@ impl Vdp {
                                 let name = n << 3;
                                 let c = read((ct_base + (name & ct_mask) + (y & 7)) & 0x3fff);
                                 let p = read((pg_base + name + (y & 7)) & 0x3fff);
-                                let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
-                                for b in 0..8 {
-                                    idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
-                                }
+                                idx[col * 8..col * 8 + 8].copy_from_slice(&tms_pixels(p, c));
                             }
                         }
                         // Graphics I (m0).
@@ -946,10 +943,7 @@ impl Vdp {
                                 let n = read((nt + row * 32 + col) & 0x3fff) as usize;
                                 let p = read((pg_base + n * 8 + (y & 7)) & 0x3fff);
                                 let c = read((ct_base + (n >> 3)) & 0x3fff);
-                                let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
-                                for b in 0..8 {
-                                    idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
-                                }
+                                idx[col * 8..col * 8 + 8].copy_from_slice(&tms_pixels(p, c));
                             }
                         }
                     }
@@ -971,8 +965,10 @@ impl Vdp {
             };
             // `drawn`: an earlier sprite shows a pixel there. `hit`: an
             // earlier sprite within the hardware limit has a 1 bit there.
-            let mut drawn = [false; 256];
-            let mut hit = [false; 256];
+            // At most 32 pixels per sprite. One extra word lets a row
+            // straddle two words even at the right edge of the screen.
+            let mut drawn = [0u32; 9];
+            let mut hit = [0u32; 9];
             let mut collided = false;
             for (k, &[row, xpos, name, attr]) in self.obj[slot][..hardware]
                 .iter()
@@ -987,32 +983,52 @@ impl Vdp {
                 let x = xpos as i32 - if attr & 0x80 != 0 { 32 } else { 0 };
                 let name = name as usize & if size == 16 { 0xfc } else { 0xff };
                 let row = row as usize;
-                for px in 0..size * mag {
-                    let Ok(sx) = usize::try_from(x + px as i32) else {
-                        continue;
-                    };
-                    if sx >= 256 {
-                        break;
+                let width = size * mag;
+                if x + width as i32 <= 0 {
+                    continue;
+                }
+                let left = x.max(0) as usize;
+                let skip = left as i32 - x;
+                let visible = (width - skip as usize).min(256 - left);
+                let clip = u32::MAX >> (32 - visible);
+                let start = sg + name * 8 + row;
+                let bytes = |offset: usize| {
+                    let p = self.vram[(start + offset) & 0x3fffusize];
+                    if mag == 1 {
+                        u32::from(p.reverse_bits())
+                    } else {
+                        u32::from(DOUBLED[p as usize])
                     }
-                    // GPGX flags a collision for any pixel of the sprite's
-                    // box over a pixel an earlier sprite shows.
-                    if cfg!(feature = "gpgx-parity") && counted && drawn[sx] {
-                        collided = true;
+                };
+                let mut bits = bytes(0usize);
+                if size == 16 {
+                    bits |= bytes(16usize) << (8 * mag);
+                }
+                bits = (bits >> skip) & clip;
+                let i = left >> 5;
+                let shift = left & 31;
+                let mask = (u64::from(bits)) << shift;
+                let old = u64::from(drawn[i]) | (u64::from(drawn[i + 1]) << 32);
+                if counted {
+                    if cfg!(feature = "gpgx-parity") {
+                        // GPGX checks the box against earlier visible pixels.
+                        collided |= old & (u64::from(clip) << shift) != 0;
+                    } else {
+                        // The hardware checks pattern bits, even for colour zero.
+                        let earlier = u64::from(hit[i]) | (u64::from(hit[i + 1]) << 32);
+                        collided |= earlier & mask != 0;
+                        hit[i] |= mask as u32;
+                        hit[i + 1] |= (mask >> 32) as u32;
                     }
-                    let col = px / mag;
-                    let b = self.vram[(sg + name * 8 + (col >> 3) * 16 + row) & 0x3fff];
-                    if b & (0x80 >> (col & 7)) == 0 {
-                        continue;
-                    }
-                    // The TMS9918A sets the coincidence flag where 1 bits of
-                    // two sprites meet, transparent sprites included.
-                    if counted {
-                        collided |= !cfg!(feature = "gpgx-parity") && hit[sx];
-                        hit[sx] = true;
-                    }
-                    if color != 0 && !drawn[sx] {
-                        drawn[sx] = true;
+                }
+                if color != 0 {
+                    drawn[i] |= mask as u32;
+                    drawn[i + 1] |= (mask >> 32) as u32;
+                    bits &= !((old >> shift) as u32);
+                    while bits != 0 {
+                        let sx = left + bits.trailing_zeros() as usize;
                         idx[sx] = 0x10 | color;
+                        bits &= bits - 1;
                     }
                 }
             }
@@ -1136,6 +1152,31 @@ const SPREAD: [u64; 256] = {
     t
 };
 
+/// TMS graphics modes select one of two colours per pixel. The
+/// per-byte product cannot carry because the multiplier is a nibble.
+#[inline(always)]
+fn tms_pixels(pattern: u8, colours: u8) -> [u8; 8] {
+    let bg = colours & 15;
+    let change = bg ^ (colours >> 4);
+    let bits = SPREAD[pattern as usize] * u64::from(change);
+    (bits ^ (BYTE_ONES * u64::from(0x10 | bg))).to_le_bytes()
+}
+
+/// Two copies of each pattern bit, leftmost pixel in the low bit.
+const DOUBLED: [u16; 256] = {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut b = 0;
+        while b < 8 {
+            table[n] |= (((n >> (7 - b)) & 1) as u16 * 3) << (b * 2);
+            b += 1;
+        }
+        n += 1;
+    }
+    table
+};
+
 /// The colours of a Mode 4 tile row's eight pixels from its four bitplanes,
 /// one per byte, leftmost pixel in the low byte (`to_le_bytes` gives them
 /// left to right).
@@ -1150,6 +1191,69 @@ fn row_pixels(planes: [u8; 4]) -> u64 {
 #[cfg(test)]
 mod sprite_limit_tests {
     use super::*;
+
+    #[test]
+    fn tms_row_and_sprite_masks_match_individual_pixels() {
+        for p in 0..=255u8 {
+            for c in 0..=255u8 {
+                let expected =
+                    std::array::from_fn(|i| 16 | if p & (128 >> i) != 0 { c >> 4 } else { c & 15 });
+                assert_eq!(tms_pixels(p, c), expected);
+            }
+        }
+        let mut v = Vdp::new(Kind::Tms, false);
+        v.regs[6] = 4;
+        v.regs[5] = 0x7f;
+        for n in 0..128 {
+            v.vram[0x2000 + n] = (n as u8).wrapping_mul(53) ^ 0xa3;
+        }
+        // Put transparent and opaque sprites across the screen edges
+        // and across the 32-bit word boundaries in the occupancy mask.
+        for zoom in 0..=1 {
+            for big in 0..=1 {
+                v.regs[1] = 0x40 | big << 1 | zoom;
+                for x in 0..=255u8 {
+                    let sprites = [
+                        [0, x, 0, 0x81],
+                        [2, x, 4, 0],
+                        [4, x.wrapping_add(3), 8, 3],
+                        [6, x.wrapping_sub(2), 12, 4],
+                    ];
+                    v.obj[0][..4].copy_from_slice(&sprites);
+                    v.obj_count[0] = 4;
+                    v.status = 0;
+                    v.tms_line(0);
+                    let mut expected = [0x10; 256];
+                    let mut hit = [false; 256];
+                    let mut collision = false;
+                    for [row, xx, name, attr] in sprites {
+                        let left = i32::from(xx) - i32::from(attr >> 7) * 32;
+                        for dx in 0..(8 << (big + zoom)) {
+                            let pos = left + dx;
+                            if !(0..256).contains(&pos) {
+                                continue;
+                            }
+                            let i = pos as usize;
+                            let col = (dx >> zoom) as usize;
+                            let pat = 0x2000 + name as usize * 8 + (col / 8) * 16;
+                            let on = v.vram[pat + row as usize] & (128 >> (col % 8)) != 0;
+                            collision |= if cfg!(feature = "gpgx-parity") {
+                                expected[i] != 0x10
+                            } else {
+                                on && hit[i]
+                            };
+                            hit[i] |= on;
+                            if on && expected[i] == 0x10 {
+                                expected[i] |= attr & 15;
+                            }
+                        }
+                    }
+                    assert_eq!(v.last_idx, expected, "size {big} zoom {zoom} x {x}");
+                    assert_eq!(v.status & 0x20 != 0, collision);
+                }
+            }
+        }
+    }
 
     // Solid opaque sprites on scanline zero, with a transparent background.
     fn sprite_row(sms1: bool, zoom: bool, positions: &[u8], skip: bool) -> Vdp {
