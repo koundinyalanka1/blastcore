@@ -1,4 +1,4 @@
-# M14 RetroPal handoff (updated 2026-12-14)
+# M14 RetroPal handoff (updated 2026-12-18)
 
 Read this first, then `ROADMAP.md` (M14 and the [continuation point](../ROADMAP.md#release-path-and-continuation-point)) and `docs/RETROPAL.md`.
 
@@ -65,9 +65,24 @@ changes have reached a mobile release.
 
 **2026-12-14 status:** the Blastcore changes above are in `main` as `0198c3c`, where CI passed all six jobs, and RetroPal’s `main` pins that revision since `911704f`. Over 10,000 frames of the homebrew set, its pictures and exposed memory match those of the previous pin, `a824acc`, on 125 of 127 ROMs; the other two differ from their address-error crash screens on. RetroPal’s `0f1d397` then shipped Android libraries built from `0198c3c` with its own build script and NDK r30. With them, RetroPal’s Flutter suite, Python script suite, notices check and native host tests passed. All 127 homebrew ROMs also ran through RetroPal’s frontend on Linux, including a save-state replay, with no error or leak under AddressSanitizer. RetroPal’s `main` does not have the Yage loader changes yet (environment calls 65 and 66, `test_blastcore`): `native/yage_env_callback.c` there still acknowledges environment call 65 without applying it.
 
+**2026-12-18 status (Blastcore `main`):** the speed work of 2026-12-15 to 2026-12-18 is merged into `main` after `d18e8a6`. It covers:
+- the 68000's read path, scheduler, operand results and wait loops;
+- the Z80's bus, wait loops and work per instruction;
+- the YM2612's synthesis and vibrato, and the PSG's band-limited steps;
+- the Mega Drive renderer and its fixed-size video and Z80 memory.
+
+A race in the threaded player's `wait_frames`, which only the tests use, is also fixed.
+
+Each speed-up leaves the output bit for bit as it was. `scripts/check-exact.sh` compared every frame, and with `HASH_STATE=1` every frame's save state, of the 112 Mega Drive ROMs (RetroPal's 50 commercial test cartridges and 62 homebrew). The changes that reach the 8-bit systems were also compared on the 215 Master System, Game Gear and SG-1000 ROMs (RetroPal's 150 and 65 homebrew). RetroPal's 600-frame trace probe matched 200 of 200 hashes.
+
+On the x86-64 host, a Gunstar Heroes frame took 36% less CPU time at `c00a6f4` than at `d18e8a6`, and a Sonic 2 frame 42% less (2026-12-15). The later slices cut instruction counts further, and no game measured slower. `scripts/arm-count.sh` makes those audits: it counts ARM64 instructions per frame under qemu-user and x86-64 instructions under callgrind ([DIAGNOSTICS.md](DIAGNOSTICS.md#counting-arm-instructions-scriptsarm-countsh)).
+
+RetroPal still pins `0198c3c`. The speed-ups reach players only once RetroPal moves its pin and rebuilds its Android libraries and iOS frameworks.
+
 **Next steps for later sessions:**
 1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): 9 remaining video-only outliers → early MD RAM (frames 2–255) → 8-bit (SMS/GG/SG-1000) early RAM/input timing → audio-only clusters & threshold calibration (including the `asciiwar` YM2612 instrument and YM2413 rhythm and instrument checks) → M14i (S&K lock-on, unlicensed MD / SMS mappers; the SVP is done) & M14k (overclock and device qualification). Double field, render skip and loading states without copying the ROM are implemented.
-2. RetroPal pins `0198c3c` since `911704f` and ships its Android libraries since `0f1d397`. Rebase the Yage loader changes onto RetroPal’s `main` and push them, build the iOS frameworks from the pin on macOS with Rust 1.100 or newer, and verify the new loader on both platforms. Repeat T4 and complete T3/T5/T6 qualification, including battery saves, FM audio, NTSC video, cheats, simulators, physical devices including 32-bit ARM TV and publisher sign-off.
+2. RetroPal pins `0198c3c` since `911704f` and ships its Android libraries since `0f1d397`. Move the pin to Blastcore's current `main` to ship the speed work. Rebuild the Android libraries with RetroPal's build script, and run its Flutter, Python, notices and native checks. Rebase the Yage loader changes onto RetroPal’s `main` and push them, build the iOS frameworks from the pin on macOS with Rust 1.100 or newer, and verify the new loader on both platforms. Repeat T4 and complete T3/T5/T6 qualification, including battery saves, FM audio, NTSC video, cheats, simulators, physical devices including 32-bit ARM TV, frame times on the slowest of them, and publisher sign-off.
+3. Speed (M14k): continue with the candidates in `ROADMAP.md` ("M14k speed, next"), in order. Each must leave every frame identical (`scripts/check-exact.sh`), and no game may run more ARM64 or x86-64 instructions (`scripts/arm-count.sh` on every game).
 
 Requested ROMs belong in `~/Downloads/retropal_test_roms`. Since 2026-12-04 that test set holds every Sega title requested below, except the Japanese Phantasy Star and Ys for the Master System (their USA versions are present). Its layout and the 10,000-frame sweep are in `docs/DIAGNOSTICS.md` ("Local test set").
 
