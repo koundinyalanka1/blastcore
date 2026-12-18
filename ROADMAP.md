@@ -392,10 +392,10 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
-   - **M14k speed, next (measured 2026-12-17 and 2026-12-18 with the ARM64 and x86-64 instruction counters, frames 3000 onward from a play-time state; see [DIAGNOSTICS.md](docs/DIAGNOSTICS.md)):** the slices of 2026-12-16 to 2026-12-18 cut instruction counts further. Each log entry audits all 112 Mega Drive games. After the 2026-12-18 change, one runs more ARM64 instructions than before: Williams Arcade's Greatest Hits, +0.06% (0.03% fewer on x86-64; candidate 1). Candidates, each to be proven bit for bit with `scripts/check-exact.sh` and audited on every game:
-     1. Williams Arcade's Greatest Hits, the one game slower after the 2026-12-18 change: 1,523 ARM64 instructions a frame. Its sound driver waits in a loop that `ZLoop::arrive` checks on each of the 262 lines. `Z80::repeats` now works Q out of F and the F the last instruction found, 4 instructions a call more than reading a stored latch. LLVM also keeps the NMI vector, which the CPU stores to PC and MEMPTR as one word, 0x00660066, in a register across the check's loop. That costs 6 instructions a call, and with the cheaper Q update `arrive` runs 4 more a call. Comparing `f_in` in `repeats` gives the same answer at each of its calls. Each follows a jump or a halted step, neither of which changes F, so `f_in` is F there, or its complement when a loaded state set Q. An NMI entry out of line would keep the constant out of the loop. That changes the code of every Z80 step, so it needs the whole battery and audits. A first prototype of both changes (2026-12-18, in a scratch tree) runs Williams 0.03% fewer ARM64 instructions than `6ec4712`, and Robocop 3, Phantasy Star IV, Ristar and bottled 0.03% to 0.06% fewer than the 2026-12-18 change. But it runs tgunii 0.06%, Gunstar Heroes 0.04% and Sonic 2 0.01% more than that change, through code layout, so it does not land as it is.
-     2. A halted Master System, Game Gear or SG-1000 CPU could run a line's HALT steps at once. A prototype (slice U, 2026-12-17, in a scratch tree, not landed) runs a line that starts halted in one go when no interrupt can wake the CPU before the line ends (`Z80::halt_steps`, `Sms::halt_line`). It reads the VDP's interrupt line itself, because the first step of a line that `hold` holds sees the frame interrupt alone. Its two tests compare 1, 57 and 300 steps with single steps and five halting programs with lines run step by step. Its output was identical on the 215 Master System, Game Gear and SG-1000 ROMs over 3000 frames, also with each frame's state hashed (`HASH_STATE=1`), and over 2000 frames with a state saved and reloaded every 7 frames on the Game Gear and Master System sets. Championship Lode Runner ran 52.76% fewer ARM64 instructions. But the test costs every line 2 instructions, so the other 8-bit games ran 0.00% to 0.02% more. Land it once that test is free, for example folded into a test the line already makes.
-     3. The YM2612's sample code costs about 515,000 ARM64 instructions a frame in barbarian and 470,000 in genpoker, whose 24 envelopes are all off, and 814,000 in Robocop 3, 22% of its frame. A scratch count over frames 3000 to 3299 of the 112 Mega Drive games found 37 that keep every envelope off. On average, 49% of channel samples have all four envelopes off. Another 3.5% are keyed but silent, with every operator's envelope plus total level at 0x340 or more: 99% in gravitypig, 50% in Robocop 3 and Mortal Kombat II. Of the envelope steps of operators that are not off, 93% have no increment. Candidates: a sample path for a chip whose envelopes are all off, where the outputs are constant and the phases, LFO, envelope counter and timers still advance; envelope steps that skip operators that are off without testing each one, with a table for the increment; and a per-channel silent flag. Phases of operators that are off show only in save states, because key-on resets them.
+   - **M14k speed, next (measured 2026-12-17 and 2026-12-18 with the ARM64 and x86-64 instruction counters, frames 3000 onward from a play-time state; see [DIAGNOSTICS.md](docs/DIAGNOSTICS.md)):** the slices of 2026-12-16 to 2026-12-18 cut instruction counts further. Each log entry audits all 112 Mega Drive games. In the earlier 3,000-frame warm-up audit before the YM2612 and HALT work, one ran more ARM64 instructions than before, Williams Arcade's Greatest Hits, +0.06% (0.03% fewer on x86-64; candidate 1). Candidates, each to be proven bit for bit with `scripts/check-exact.sh` and audited on every game:
+     1. Revisit Williams Arcade's Greatest Hits at frame 3000. In the earlier audit the extra cost was 1,523 ARM64 instructions a frame. Its sound driver waits in a loop that `ZLoop::arrive` checks on each of the 262 lines. `Z80::repeats` now works Q out of F and the F the last instruction found, 4 instructions a call more than reading a stored latch. LLVM also keeps the NMI vector, which the CPU stores to PC and MEMPTR as one word, 0x00660066, in a register across the check's loop. That costs 6 instructions a call, and with the cheaper Q update `arrive` runs 4 more a call. Comparing `f_in` in `repeats` gives the same answer at each of its calls. Each follows a jump or a halted step, neither of which changes F, so `f_in` is F there, or its complement when a loaded state set Q. An NMI entry out of line would keep the constant out of the loop. That changes the code of every Z80 step, so it needs the whole battery and audits. A first prototype of both changes (2026-12-18, in a scratch tree) runs Williams 0.03% fewer ARM64 instructions than `6ec4712`, and Robocop 3, Phantasy Star IV, Ristar and bottled 0.03% to 0.06% fewer than the 2026-12-18 change. But it runs tgunii 0.06%, Gunstar Heroes 0.04% and Sonic 2 0.01% more than that change, through code layout, so it does not land as it is.
+     2. The HALT batch for 8-bit systems is in the December 18 YM2612 and HALT entry below. The scheduler now avoids a per-instruction timing store and rechecks the VDP interrupt level at scanline and port events. Profile games that rarely halt, including Game Gear titles, on a low-end device.
+     3. Silent YM2612 channels and the layout of the operator phases are covered in that same entry. Further candidates include a table for envelope increments and avoiding the four increment lookups when the entire chip is idle. Key-on, CSM, LFO, phase advance, feedback and save states must still agree.
      4. Each `run_z80` call that reaches a Z80 wait loop runs a pass of it on the check's bus before it skips, even when the call before verified the same loop. A prototype that carries a verified loop across calls (slice R, 2026-12-17, in a scratch tree) is parked.
      5. The Mega Drive's `z80_time` and `z80_resume` still copy four bytes of the instruction before they look its time up; `base_cycles_of` reads only the bytes the time needs.
      6. The VDP's plane and line drawing (about 17% and 13% of Robocop 3's frame) and the 68000.
@@ -414,6 +414,141 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-18 · YM2612 attenuation, Z80 HALT and mobile checks (M14k)
+
+Base `b77a4e4`. The local test set combines the 127 homebrew games with
+RetroPal's 200 private cartridges at `9d5fdb9`. No media or reference core is
+part of the change.
+
+- The YM2612 keeps each channel's four phase counters together for the
+  four increments and the wrap mask. Serialization still interleaves them
+  with the operators in the old order. It computes the attenuation before
+  tremolo when a register, key, envelope or SSG transition changes it.
+  Tremolo can only add attenuation. With all four levels at least 0x340
+  the operator network yields zero for any phase. Feedback still drains
+  over two samples, MEM over one, and the DAC holds the sixth channel.
+  Only channels with no running envelopes skip envelope updates. Both
+  state readers reconstruct the derived values.
+- A halted 8-bit Z80 can take the remaining four-cycle fetches of a
+  scanline together. A pending NMI, an enabled IRQ or a line interrupt
+  delayed by one instruction keeps the ordinary steps. Tracing and the
+  parity build also keep them. The scheduler no longer stores the start
+  cycle or tests HALT for every instruction's port timing. The SG-1000 PSG
+  write uses the saved start even after READY has added its wait.
+  The VDP interrupt level is evaluated at the start of the line, after status
+  reads and when R0 or R1 is written. A debug assertion checks it on every
+  step. The one-step delay before a line interrupt still uses the frame
+  interrupt alone. The Z80 now passes the fetch type to memory decoding
+  directly, avoiding two writes to a bus flag per opcode or operand.
+  Opcode and operand fetches still bypass the tablet, EEPROM and Janggun
+  data read handlers. The tablet test checks both the busy bit and the
+  fetched value on the bus.
+- The ARM counter accepts both disassembled QEMU blocks and raw OBJD-T
+  blocks, and the script stops on a failed warm-up. The Android check now
+  detects writable data caught in the trailing 16 KiB RELRO page, including
+  a second writable segment on that page. Both mobile checks reject an
+  executable stack or a segment initially writable and executable.
+
+#### Checks
+
+`bash scripts/check.sh` passed formatting, Clippy, 266 default library tests
+(2 ignored), 334 all-feature library tests (3 ignored), one binary test in
+each mode, both CLI signatures, 28 libretro tests, the C ABI smoke test,
+all five offline rcheevos maps and the client award in the threaded player.
+
+`cargo +stable test --locked --offline --lib -- halted_ silent_channels cached_phase`
+passed four tests covering refresh wrap, interrupt wake-up, paused and
+interrupted scanlines against individual steps, the exact silence threshold,
+DAC hold and 20,000 register changes. `python3 -I tests/test_mobile_checks.py`
+passed four tests, including invalid segment layouts and a mixed-format QEMU
+trace. Debian QEMU 10.0.13 previously yielded only unknown blocks here.
+`bash scripts/arm-count.sh local-media/roms/md/barbarian.bin 5 1` now counts
+the Android ARM64 frame.
+
+For the exact comparison the local file `target/tier/all.list` contains
+one game path per line from `local-media/roms/{md,sms}` and
+`local-media/yage/test-media/Blastcore/{md,sms,gg,sg}`. The command was
+`BASE=b77a4e4 HASH_STATE=1 STATE_EVERY=37 JOBS=2 bash scripts/check-exact.sh target/tier/all.list 600`.
+It hashes video, audio, exposed memory and full serialized state each frame
+and reloads a save every 37 frames. All 327 games matched the base across
+600 frames each, 196,200 frames in total.
+
+The Android builds from `bash scripts/check-mobile.sh` passed with NDK r30
+for arm64-v8a (1,463,632 bytes), armeabi-v7a (1,060,228 bytes and zero
+flagged store loops) and x86_64 (1,463,272 bytes). All three depend only
+on libc, libdl and libm. The host library passed the 25-symbol C ABI smoke
+test. iOS device and simulator builds were **not run**
+because Xcode is unavailable on this host. Final APK/AAB and IPA
+packaging, store review and physical device or thermal tests were **not run**.
+RetroPal's existing shipping pin is unchanged.
+
+#### Performance method
+
+The libretro builds use the default interpreter and XRGB8888. Each game was
+warmed for 1,200 frames with the input script in `tests/arm_count.c`.
+Both Blastcore revisions started from the same baseline state. The reference
+used its own state at the same frame. For the set, a temporary QEMU 7.2
+plugin accumulated translated block lengths between the two
+`arm_count_mark` calls, with states prepared by native builds. To use the
+repository's log counter on a single game run
+`QEMU_CPU=cortex-a53 BASE=b77a4e4 bash scripts/arm-count.sh "$rom" 1200 12`
+with the NDK and Rust Android targets installed. QEMU versions, CPU models
+and C library builds can affect exact counts. These counts describe
+guest instructions in frames 1200–1211. Device timing still needs a hardware test.
+
+The 26-game subset comprises eight Mega Drive games and six per 8-bit
+system. The Android ARM64 build ran under QEMU with the Cortex-A53 CPU
+model. Android ARMv7 counts were **not run** because Bionic startup
+failed on a restricted personality syscall. For this sample
+the Cortex-A7 model ran an ARMv7 Linux build instead. The x86-64 instruction
+counts also used QEMU.
+
+For native timing, build `tests/core_bench.c` with `cc -O2 -o target/bench tests/core_bench.c -ldl`.
+Run `CPU_TIME=1 PAIR="$other" taskset -c 2 target/bench "$first" "$rom" 900`
+on Linux x86-64. Each pair warms up for 900 frames and measures CPU time for
+the next 900 with video on, alternating which core runs first on each frame.
+GPGX `51348f6` and Blastcore each ran the same inputs from boot. Differences
+in emulation can lead to different scenes. Other tests were running on the
+same host.
+
+#### Results
+
+All 327 games executed fewer ARM64 instructions in the 12-frame window.
+The table shows reductions from `b77a4e4`. Each game has equal weight.
+
+| System | Games | Median reduction | Range |
+| --- | ---: | ---: | ---: |
+| Mega Drive | 112 | 3.91% | 0.63–13.45% |
+| Master System | 115 | 4.21% | 1.67–56.13% |
+| Game Gear | 50 | 4.17% | 3.17–36.59% |
+| SG-1000 | 50 | 3.97% | 2.30–53.03% |
+| All | 327 | 4.15% | 0.63–56.13% |
+
+All 26 games in the subset also executed fewer instructions on Linux ARMv7
+(median reduction 4.93%) and x86-64 (3.82%). The largest reductions come
+from games that spend much of each scanline halted.
+
+Host CPU time fell in 21 of the 26 initial pairs, with a 4.68% median
+reduction across all 26. Rechecking the other five in reverse order and
+then in the original order left three with higher medians across the
+three pairs. Phantasy Star (SMS) took 2.33% more time, Sonic Chaos (GG)
+0.89% more and Super Tank (SG-1000) 23.99% more. Super Tank alone ranged
+from 4.33% less to 34.52% more, so a single timing is unreliable.
+
+After the builds and other sweeps finished, five more pairs per flagged
+game on CPU 2, alternating library order between runs, gave lower medians
+for all five. CPU time fell by 0.90% for Sonic 2 (Mega Drive), 1.83% for
+Phantasy Star, 3.80% for Sonic Chaos, 8.84% for Super Tank and 3.28% for
+Space Invaders (SG-1000). Some individual pairs still took longer. Treat
+small differences as inconclusive.
+
+Against GPGX, Blastcore executed fewer ARM64 instructions in 2 of 26 games
+and used less host CPU time in 3 of 26. Median ratios of Blastcore to GPGX
+were 1.88 for ARM64 instructions and 1.37 for host CPU time. Game Gear
+had the largest gap, at 2.35 and 1.73 respectively in six games. Next,
+profile ordinary 8-bit Z80 execution and VDP rendering, and measure sustained
+frame times on physical entry-level devices before updating the app pin.
 
 ### 2026-12-18 · RetroPal pins `0b857b3` and ships its Android libraries
 

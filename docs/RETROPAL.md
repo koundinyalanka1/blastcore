@@ -48,10 +48,22 @@ builds the core with Cargo. Every Rust target needs `rustup target add`.
 
 `scripts/check-mobile.sh` builds every artifact through that makefile with the
 same variables and verifies what RetroPal's verifier checks. On Android that is
-the ELF type, 16 KiB `PT_LOAD` alignment, a GNU build ID, no
-writable-and-executable segment, the exported `retro_*` symbols and the NEEDED
-libraries. On iOS it is the arm64 Mach-O dylib, minimum iOS 15, platform
-(device or simulator), install name, exports and the provenance section.
+the ELF type, 16 KiB `PT_LOAD` alignment, the end of the `GNU_RELRO` page
+([Android's 16 KB checks](https://developer.android.com/guide/practices/page-sizes)),
+a GNU build ID, the exported `retro_*` symbols and the NEEDED libraries.
+On iOS it is the arm64 Mach-O dylib, minimum iOS 15, platform (device or
+simulator), install name, exports and the provenance section. Both checks
+reject an executable stack or a segment initially writable and executable.
+
+Keep the interpreter in the signed app bundle. The Android and iOS builds
+do not need JIT permissions or a downloaded core. Keep test cartridges, BIOS
+files and the GPGX reference build outside the bundle. Before release, check
+the final APK's ZIP alignment and test on a 16 KB device. Review content
+rights, privacy, age restrictions and any catalog, reporting or universal
+link requirements that apply to software offered through the app. Guest
+code should have no access to native APIs or personal data. See
+[Apple 2.5.2 and 4.7](https://developer.apple.com/app-store/review/guidelines/)
+and [Android's guidance on dynamic code loading](https://developer.android.com/privacy-and-security/risks/dynamic-code-loading).
 
 ## Contract
 

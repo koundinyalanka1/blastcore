@@ -649,6 +649,21 @@ impl Z80 {
         self.cycles += cycles * u64::from(passes);
     }
 
+    /// Run a halted CPU to the first M1 boundary at or beyond `ticks`.
+    /// The caller guarantees a constant IRQ level and no bus side effects
+    /// from HALT. Leave a possible wake-up to the ordinary interrupt path.
+    pub(crate) fn halt_until(&mut self, irq: bool, ticks: u32) -> u32 {
+        debug_assert!(self.halted);
+        if self.nmi_pending || (irq && self.iff1) || ticks == 0 {
+            return 0;
+        }
+        self.irq = irq;
+        self.hold = 0;
+        let fetches = ticks.div_ceil(4);
+        self.repeat_passes(fetches, 1, 4);
+        fetches * 4
+    }
+
     /// At a counted delay loop, `code` from `pc` on: `DJNZ` back over up to
     /// five `NOP`s, or `DEC r` and `JR NZ` or `JP NZ` back to it. With no
     /// interrupt to take before it ends, runs at once the passes that jump

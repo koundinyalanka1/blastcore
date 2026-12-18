@@ -127,9 +127,8 @@ pub struct Hw {
     /// then on, and the cartridge slot is empty.
     bios: bool,
     /// The last opcode byte the Z80 fetched, which a data read of an empty
-    /// slot returns (GPGX `z80_last_fetch`), and whether a fetch is under way.
+    /// slot returns (GPGX `z80_last_fetch`).
     last_fetch: u8,
-    fetching: bool,
     /// Game Gear I/O ports $00-$05 (`io_reg[0..6]`).
     gg_io: [u8; 6],
     japan: bool,
@@ -161,9 +160,12 @@ pub struct Hw {
     pub tablet: Option<(u8, bool)>,
     line: u16,
     line_cycle: u32,
-    /// The running instruction's start cycle and PC, and whether its port
-    /// accesses happen at its start (a HALT, or an interrupt being taken).
-    instr: (u32, u16, bool),
+    /// PC of the current instruction and whether its I/O sees the start
+    /// cycle (an asserted, enabled IRQ, including the delay after EI).
+    instr: (u16, bool),
+    /// IRQ level for the current scanline. Only a status read or a control
+    /// register write can change it before the next line. Not serialized.
+    vdp_irq: bool,
     /// The current instruction's write to the PSG, the Game Gear stereo
     /// register or the YM2413 (an instruction makes at most one).
     audio_write: Option<AudioWrite>,
@@ -467,11 +469,15 @@ impl Hw {
     /// changes before its port access, and only those its timing depends
     /// on: for `OUT (n),A`, the opcode.
     fn access(&self) -> u32 {
-        let (start, pc, at_start) = self.instr;
+        self.access_from(self.line_cycle)
+    }
+
+    fn access_from(&self, start: u32) -> u32 {
+        let (pc, at_start) = self.instr;
         if at_start {
             return start;
         }
-        let byte = |i: usize| self.peek_mem(pc.wrapping_add(i as u16)).0;
+        let byte = |i: usize| self.peek_mem(pc.wrapping_add(i as u16), false).0;
         start + crate::cpu::z80::base_cycles_of(byte)
     }
 
@@ -650,10 +656,10 @@ impl Z80Bus for Hw {
     }
 
     fn read_arg(&mut self, addr: u16) -> u8 {
-        self.fetching = true;
-        let v = self.read(addr);
-        self.fetching = false;
-        v
+        // A fetch never acknowledges a tablet read. Pass the type of
+        // access to the slow decoder without toggling a flag on every M1.
+        self.bus = self.peek_mem(addr, true).0;
+        self.bus
     }
 
     fn input(&mut self, port: u16) -> u8 {
@@ -682,7 +688,7 @@ impl Hw {
     }
 
     fn read_mem(&mut self, addr: u16) -> u8 {
-        let (v, tablet) = self.peek_mem(addr);
+        let (v, tablet) = self.peek_mem(addr, false);
         if tablet {
             // Reading the tablet's data clears its busy flag.
             self.tablet = self.tablet.map(|(axis, _)| (axis, false));
@@ -692,10 +698,10 @@ impl Hw {
 
     /// What a read of `addr` returns, without the read's side effects, and
     /// whether it reads the Terebi Oekaki tablet.
-    fn peek_mem(&self, addr: u16) -> (u8, bool) {
+    fn peek_mem(&self, addr: u16, fetching: bool) -> (u8, bool) {
         let page = self.read_map[addr as usize >> 10];
         if page == SLOW_PAGE {
-            return self.peek_slow(addr);
+            return self.peek_slow(addr, fetching);
         }
         let i = (page & !RAM_PAGE) as usize | (addr as usize & 0x3ff);
         (
@@ -711,11 +717,11 @@ impl Hw {
     /// `peek_mem` decoding the address in full. Opcode and operand fetches
     /// (`fetching`) read the memory map and skip a board's read handlers,
     /// as GPGX's `cpu_readop`.
-    fn peek_slow(&self, addr: u16) -> (u8, bool) {
+    fn peek_slow(&self, addr: u16, fetching: bool) -> (u8, bool) {
         if let Some(i) = self.board_ram(addr) {
             return (self.ram[i], false);
         }
-        if !self.fetching {
+        if !fetching {
             if addr == 0x8000 && self.eeprom.is_some_and(|e| e.enabled) {
                 return (self.eeprom.map_or(0xff, |e| e.read()), false);
             }
@@ -732,7 +738,7 @@ impl Hw {
         // Opcodes and operands fetched there are $FF; data reads find the
         // last opcode.
         if self.slot_empty() {
-            return (if self.fetching { 0xff } else { self.last_fetch }, false);
+            return (if fetching { 0xff } else { self.last_fetch }, false);
         }
         if addr >= 0x8000 && self.ram_regs() && self.ram_ctrl & 8 != 0 {
             let bank = ((self.ram_ctrl as usize >> 2) & 1) * 0x4000;
@@ -748,7 +754,7 @@ impl Hw {
             .rev()
             .find(|&&(a, _, compare)| a == addr && compare.is_none_or(|c| c == rom))
             .map_or(rom, |&(_, data, _)| data);
-        if self.reversed(addr) && !self.fetching {
+        if self.reversed(addr) && !fetching {
             return (v.reverse_bits(), false);
         }
         (v, false)
@@ -939,7 +945,9 @@ impl Hw {
         }
         let line = self.effective_line();
         let hc = self.h_counter_at(access + 1);
-        self.vdp.read_status_at(line, hc)
+        let status = self.vdp.read_status_at(line, hc);
+        self.vdp_irq = self.vdp.irq();
+        status
     }
 
     fn vdp_data_write(&mut self, v: u8) {
@@ -958,6 +966,9 @@ impl Hw {
             self.late_render();
         }
         let written = self.vdp.write_ctrl(v);
+        if matches!(written, Some((0 | 1, _, _))) {
+            self.vdp_irq = self.vdp.irq();
+        }
         // GPGX `vdp_reg_w` recomputes the IRQ line when a pending
         // interrupt's enable bit changes.
         #[cfg(feature = "gpgx-parity")]
@@ -1361,7 +1372,6 @@ impl Sms {
                 mem_ctrl: 0xa8,
                 bios: false,
                 last_fetch: 0xff,
-                fetching: false,
                 gg_io: GG_IO_RESET,
                 japan,
                 vdp,
@@ -1396,7 +1406,8 @@ impl Sms {
                 tablet,
                 line: 0,
                 line_cycle: 0,
-                instr: (0, 0, true),
+                instr: (0, true),
+                vdp_irq: false,
                 audio_write: None,
                 rom_patches: Vec::new(),
                 #[cfg(feature = "gpgx-parity")]
@@ -1456,7 +1467,7 @@ impl Sms {
         h.bus = 0xff;
         h.line = 0;
         h.line_cycle = 0;
-        h.instr = (0, 0, true);
+        h.instr = (0, true);
         h.audio_write = None;
         #[cfg(feature = "gpgx-parity")]
         {
@@ -1530,6 +1541,12 @@ impl Sms {
 
     /// Emulate one frame: VBlank first, then the active display (like GPGX).
     pub fn run_frame(&mut self) {
+        // A trace needs every step. Parity builds also latch a sticky IRQ
+        // after the first step of some lines.
+        self.run_lines::<{ !cfg!(any(feature = "trace", feature = "gpgx-parity")) }>();
+    }
+
+    fn run_lines<const BATCH_HALT: bool>(&mut self) {
         let total = self.hw.vdp.total_lines();
         let active = self.hw.vdp.begin_frame();
         let mut skip = false;
@@ -1570,14 +1587,24 @@ impl Sms {
             // it did.
             #[cfg(feature = "gpgx-parity")]
             let mut sticky_next = hint && self.debt == 0;
+            self.hw.vdp_irq = self.hw.vdp.irq();
             // Cycles the sound chips still have to run. Nothing reads them,
             // so they run only before a sound write and at the line's end.
             let mut audio = 0;
+            // With no CPU accesses the IRQ line stays put until the next
+            // scanline. A delayed H-INT is the exception: step it normally.
+            if BATCH_HALT && self.z80.halted && !hold && self.hw.line_cycle < LINE_CYCLES {
+                audio = self
+                    .z80
+                    .halt_until(self.hw.vdp_irq, LINE_CYCLES - self.hw.line_cycle);
+                self.hw.line_cycle += audio;
+            }
             while self.hw.line_cycle < LINE_CYCLES {
+                debug_assert_eq!(self.hw.vdp_irq, self.hw.vdp.irq());
                 self.z80.irq = if hold {
                     self.hw.vdp.frame_irq()
                 } else {
-                    self.hw.vdp.irq()
+                    self.hw.vdp_irq
                 };
                 #[cfg(feature = "gpgx-parity")]
                 {
@@ -1593,7 +1620,9 @@ impl Sms {
                 }
                 let start = self.hw.line_cycle;
                 let z = &self.z80;
-                self.hw.instr = (start, z.pc, z.halted || (z.irq && z.iff1));
+                // HALT never accesses a port. Until an SG-1000 PSG wait,
+                // line_cycle itself is still the start cycle.
+                self.hw.instr = (z.pc, z.irq && z.iff1);
                 let c = self.z80.step(&mut self.hw);
                 #[cfg(feature = "gpgx-parity")]
                 if std::mem::take(&mut sticky_next) {
@@ -1632,7 +1661,7 @@ impl Sms {
     fn sound_write(&mut self, audio: u32, start: u32, c: u32, wait: u32) -> u32 {
         // GPGX writes at the access time, after the sound ticks strictly
         // before it (measured, ROADMAP 2026-12-04).
-        let at = (self.hw.access() - start).clamp(1, c) - 1;
+        let at = (self.hw.access_from(start) - start).clamp(1, c) - 1;
         self.clock_audio(audio + at);
         // Taken only now, after the catch-up: a write taken before it and
         // held across it cost the instruction loop two stack spills per

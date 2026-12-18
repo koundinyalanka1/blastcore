@@ -1,7 +1,7 @@
 /* Guest instruction count of a window of a qemu-user run, for
  * scripts/arm-count.sh. Reads the log of `qemu-aarch64` or `qemu-arm` run
  * with `-d in_asm,exec,nochain` on stdin: each `IN:` block lists a
- * translation block's code as OBJD-T hex, and with chaining off every
+ * translation block as disassembly or OBJD-T hex. With chaining off every
  * execution of a block prints a `Trace` line. Counting toggles each time a
  * block of the marker symbol (argv[1], default arm_count_mark) runs, so only
  * the instructions between two calls of the marker count.
@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     static char line[1 << 16];
     uint64_t pc = 0;
     int in_block = 0, counting = 0, toggles = 0;
-    uint32_t bytes = 0, thumb = 0, skip = 0, half = 0, have = 0;
+    uint32_t lines = 0, bytes = 0, thumb = 0, skip = 0, half = 0, have = 0;
     uint64_t total = 0, blocks = 0, unknown = 0;
     while (fgets(line, sizeof line, stdin)) {
         if (!strncmp(line, "Trace ", 6)) {
@@ -61,9 +61,13 @@ int main(int argc, char **argv) {
         } else if (!strncmp(line, "IN:", 3)) {
             in_block = 1;
             pc = 0;
-            bytes = thumb = skip = have = 0;
-        } else if (in_block && line[0] == '0' && line[1] == 'x' && !pc) {
-            pc = strtoull(line, NULL, 16);
+            lines = bytes = thumb = skip = have = 0;
+        } else if (in_block && line[0] == '0' && line[1] == 'x') {
+            /* With a disassembler (e.g. Debian's QEMU 10), each instruction
+             * has its own address, including mixed-width Thumb instructions.
+             * Without one, the block has a single address and OBJD-T bytes. */
+            if (!lines) pc = strtoull(line, NULL, 16);
+            lines++;
         } else if (in_block && !strncmp(line, "OBJD-T: ", 8)) {
             for (const char *p = line + 8; p[0] && p[1] && p[0] != '\n'; p += 2) {
                 uint32_t byte = (uint32_t)(hexval(p[0]) << 4 | hexval(p[1]));
@@ -79,8 +83,8 @@ int main(int argc, char **argv) {
         } else if (in_block && (line[0] == '\n' || !line[0])) {
             if (pc) {
                 uint32_t i = find(pc);
-                words[i] = bytes / 4;
-                thumbs[i] = thumb;
+                words[i] = bytes ? bytes / 4 : lines;
+                thumbs[i] = bytes ? thumb : lines;
             }
             in_block = 0;
         }

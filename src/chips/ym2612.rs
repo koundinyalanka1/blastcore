@@ -212,7 +212,6 @@ struct Op {
     rr: u8,
     ssg: u8,
     ssgn: u8,
-    phase: u32,
     att: u16,
     eg: Eg,
     key: bool,
@@ -229,8 +228,31 @@ struct Ch {
     ams: u8,
     pms: u8,
     ops: [Op; 4],
+    // Kept together like the four increments, so the sample loop can
+    // advance a whole channel with one vector add and mask.
+    phases: [u32; 4],
     fb_out: [i32; 2],
     mem_value: i32,
+    // Derived from the envelopes and registers, never serialized. Tremolo
+    // only increases attenuation, so even a keyed channel can be silent.
+    levels: [u16; 4],
+    silent: bool,
+    running: bool,
+}
+
+impl Ch {
+    fn refresh_levels(&mut self) {
+        self.levels = self.ops.map(|o| o.att + (u16::from(o.tl) << 3));
+        if self.ops.iter().any(|o| o.ssg & 8 != 0) {
+            for (o, level) in self.ops.iter().zip(&mut self.levels) {
+                if o.ssg & 8 != 0 && o.eg.active() && (o.ssgn ^ (o.ssg & 4)) != 0 {
+                    *level = (0x200u16.wrapping_sub(o.att) & 0x3ff) + (u16::from(o.tl) << 3);
+                }
+            }
+        }
+        self.silent = self.levels.iter().all(|&att| att >= 0x340);
+        self.running = self.ops.iter().any(|o| o.eg != Eg::Off);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +386,7 @@ impl Ym2612 {
                 o.att = 0x3ff;
                 o.eg = Eg::Off;
             }
+            c.refresh_levels();
         }
         for part in 0..2 {
             for r in 0xb4..0xb7 {
@@ -438,6 +461,7 @@ impl Ym2612 {
                     for s in 0..4 {
                         self.key_off_csm(s);
                     }
+                    self.ch[2].refresh_levels();
                     self.key_csm = 0;
                 }
                 if v & 1 != 0 && old & 1 == 0 {
@@ -465,6 +489,7 @@ impl Ym2612 {
                 for (bit, slot) in [(4, 0), (5, 2), (6, 1), (7, 3)] {
                     self.key(c, slot, v & (1 << bit) != 0);
                 }
+                self.ch[c].refresh_levels();
             }
             0x2a => self.dac = v,
             0x2b => self.dac_on = v & 0x80 != 0,
@@ -498,6 +523,9 @@ impl Ym2612 {
                         }
                     }
                     _ => o.ssg = v & 15,
+                }
+                if matches!(r & 0xf0, 0x40 | 0x90) {
+                    self.ch[c + part * 3].refresh_levels();
                 }
             }
             0xa0..=0xb6 => {
@@ -572,7 +600,7 @@ impl Ym2612 {
         let o = &mut self.ch[c].ops[slot];
         if on {
             if !o.key && !csm {
-                o.phase = 0;
+                self.ch[c].phases[slot] = 0;
                 o.ssgn = 0;
                 Self::start_attack(o, kc);
             }
@@ -587,7 +615,7 @@ impl Ym2612 {
         let kc = Self::keycode(fnum, block);
         let o = &mut self.ch[2].ops[slot];
         if !o.key && self.key_csm == 0 {
-            o.phase = 0;
+            self.ch[2].phases[slot] = 0;
             o.ssgn = 0;
             Self::start_attack(o, kc);
         }
@@ -674,18 +702,23 @@ impl Ym2612 {
                     if o.ssg & 2 != 0 {
                         o.ssgn ^= 4;
                     } else {
-                        o.phase = 0;
+                        self.ch[c].phases[s] = 0;
                     }
                     if o.eg != Eg::Attack {
                         Self::start_attack(o, kc);
                     }
                 }
+                self.ch[c].refresh_levels();
             }
         }
     }
 
     fn update_eg(&mut self) {
         for c in 0..6 {
+            if !self.ch[c].running {
+                continue;
+            }
+            let mut changed = false;
             for s in 0..4 {
                 let o = &mut self.ch[c].ops[s];
                 if o.eg == Eg::Off {
@@ -693,6 +726,7 @@ impl Ym2612 {
                 }
                 let r = self.rates[c][s][o.eg as usize & 3];
                 let inc = Self::eg_inc(self.eg_cnt, r);
+                changed |= inc != 0;
                 // Levels never pass 0x3ff, so a step of 0 leaves the level
                 // as it is: only a change of phase can follow.
                 match o.eg {
@@ -726,10 +760,14 @@ impl Ym2612 {
                         if o.att >= if o.ssg & 8 != 0 { 0x200 } else { 0x3ff } {
                             o.att = 0x3ff;
                             o.eg = Eg::Off;
+                            changed = true;
                         }
                     }
                     Eg::Off => {}
                 }
+            }
+            if changed {
+                self.ch[c].refresh_levels();
             }
         }
     }
@@ -789,6 +827,15 @@ impl Ym2612 {
         for c in 0..6 {
             let out = if c == 5 && self.dac_on {
                 ((self.dac as i32) - 128) << 6
+            } else if self.ch[c].silent {
+                // Two samples flush the feedback, one clears MEM. The DAC
+                // above holds both, even when all four envelopes are off.
+                let ch = &mut self.ch[c];
+                ch.fb_out = [ch.fb_out[1], 0];
+                ch.mem_value = 0;
+                l += 4;
+                r += 4;
+                continue;
             } else {
                 self.channel(t, c, am_wave)
             };
@@ -825,8 +872,8 @@ impl Ym2612 {
             } else {
                 self.incs[c]
             };
-            for (o, inc) in self.ch[c].ops.iter_mut().zip(incs) {
-                o.phase = (o.phase + inc) & 0xfffff;
+            for (phase, inc) in self.ch[c].phases.iter_mut().zip(incs) {
+                *phase = (*phase + inc) & 0xfffff;
             }
         }
 
@@ -857,22 +904,11 @@ impl Ym2612 {
             for s in 0..4 {
                 self.key_off_csm(s);
             }
+            self.ch[2].refresh_levels();
             self.key_csm = 0;
         }
 
         (l, r)
-    }
-
-    /// An operator's attenuation: envelope (inverted by SSG-EG), total
-    /// level and, if the operator takes it, the channel's tremolo `am`.
-    #[inline(always)]
-    fn op_att(o: &Op, am: u32) -> u32 {
-        let eg_att = if o.ssg & 8 != 0 && o.eg.active() && (o.ssgn ^ (o.ssg & 4)) != 0 {
-            0x200u16.wrapping_sub(o.att) & 0x3ff
-        } else {
-            o.att
-        };
-        eg_att as u32 + ((o.tl as u32) << 3) + am * o.am as u32
     }
 
     /// Works out again the phase increments, key codes and envelope rates
@@ -931,23 +967,15 @@ impl Ym2612 {
             0
         };
 
-        // An operator whose envelope is off is at attenuation 0x3ff and
-        // silent, whatever its phase. With all four off, every output and so
-        // the next MEM value are 0; otherwise one copy of the operator
-        // network for each algorithm.
-        let (out1, mem, out) = if ch.ops.iter().all(|o| o.eg == Eg::Off) {
-            (0, 0, 0)
-        } else {
-            match ch.alg {
-                0 => Self::outputs::<0>(t, ch, am, fb),
-                1 => Self::outputs::<1>(t, ch, am, fb),
-                2 => Self::outputs::<2>(t, ch, am, fb),
-                3 => Self::outputs::<3>(t, ch, am, fb),
-                4 => Self::outputs::<4>(t, ch, am, fb),
-                5 => Self::outputs::<5>(t, ch, am, fb),
-                6 => Self::outputs::<6>(t, ch, am, fb),
-                _ => Self::outputs::<7>(t, ch, am, fb),
-            }
+        let (out1, mem, out) = match ch.alg {
+            0 => Self::outputs::<0>(t, ch, am, fb),
+            1 => Self::outputs::<1>(t, ch, am, fb),
+            2 => Self::outputs::<2>(t, ch, am, fb),
+            3 => Self::outputs::<3>(t, ch, am, fb),
+            4 => Self::outputs::<4>(t, ch, am, fb),
+            5 => Self::outputs::<5>(t, ch, am, fb),
+            6 => Self::outputs::<6>(t, ch, am, fb),
+            _ => Self::outputs::<7>(t, ch, am, fb),
         };
 
         let ch = &mut self.ch[c];
@@ -963,8 +991,12 @@ impl Ym2612 {
     fn outputs<const ALG: u8>(t: &Tables, ch: &Ch, am: u32, fb: i32) -> (i32, i32, i32) {
         let eval = |slot: usize, phase_mod: i32, carrier: bool| -> i32 {
             let o = &ch.ops[slot];
-            let phase_out = (o.phase >> 10).wrapping_add(phase_mod as u32);
-            let v = Self::op_out_with(t, phase_out, Self::op_att(o, am));
+            let phase_out = (ch.phases[slot] >> 10).wrapping_add(phase_mod as u32);
+            let v = Self::op_out_with(
+                t,
+                phase_out,
+                u32::from(ch.levels[slot]) + am * u32::from(o.am),
+            );
             if carrier { v & CARRIER_MASK } else { v }
         };
 
@@ -1053,6 +1085,7 @@ impl Ym2612 {
                     for s in 0..4 {
                         self.key_on_csm(s);
                     }
+                    self.ch[2].refresh_levels();
                     self.key_csm = 1;
                 }
             }
@@ -1087,8 +1120,8 @@ impl Ym2612 {
             w.i32(c.fb_out[0]);
             w.i32(c.fb_out[1]);
             w.i32(c.mem_value);
-            for o in &c.ops {
-                w.u32(o.phase);
+            for (o, phase) in c.ops.iter().zip(c.phases) {
+                w.u32(phase);
                 w.u16(o.att);
                 w.u8(o.eg as u8);
                 w.u8(o.ssgn);
@@ -1135,8 +1168,8 @@ impl Ym2612 {
             c.block = r.u8() & 7;
             c.fb_out = [r.i32(), r.i32()];
             c.mem_value = r.i32();
-            for o in c.ops.iter_mut() {
-                o.phase = r.u32() & 0xfffff;
+            for (o, phase) in c.ops.iter_mut().zip(&mut c.phases) {
+                *phase = r.u32() & 0xfffff;
                 o.att = r.u16().min(0x3ff);
                 o.eg = match r.u8() {
                     0 => Eg::Attack,
@@ -1152,6 +1185,7 @@ impl Ym2612 {
                 o.ssgn = r.u8() & 4;
                 o.key = r.bool();
             }
+            c.refresh_levels();
         }
         r.u16s_into(&mut self.ch3_fnum);
         for f in &mut self.ch3_fnum {
@@ -1197,8 +1231,8 @@ impl Ym2612 {
         for c in self.ch.iter_mut() {
             c.fb_out = [r.i32(), r.i32()];
             self.fn_h = r.u8() & 0x3f;
-            for o in c.ops.iter_mut() {
-                o.phase = r.u32() & 0xfffff;
+            for (o, phase) in c.ops.iter_mut().zip(&mut c.phases) {
+                *phase = r.u32() & 0xfffff;
                 o.att = r.u16().min(0x3ff);
                 o.eg = match r.u8() {
                     0 => Eg::Attack,
@@ -1209,6 +1243,7 @@ impl Ym2612 {
                 };
                 o.key = r.bool();
             }
+            c.refresh_levels();
         }
         self.ch3_latch = r.u8() & 0x3f;
         self.mode = r.u8() & 0xcf;
@@ -1308,9 +1343,23 @@ mod tests {
             y.write(part + 1, (r >> 16) as u8);
             // The vibrato step of the sample, which the LFO advances after.
             let pm_step = (y.lfo_step >> 2) as usize & 31;
-            let phases: [[u32; 4]; 6] = std::array::from_fn(|c| y.ch[c].ops.map(|o| o.phase));
+            let phases: [[u32; 4]; 6] = std::array::from_fn(|c| y.ch[c].phases);
             y.clock();
             for c in 0..6 {
+                let ch = &y.ch[c];
+                let mut silent = true;
+                for (o, level) in ch.ops.iter().zip(ch.levels) {
+                    let inverted = o.ssg & 8 != 0 && o.eg.active() && o.ssgn != o.ssg & 4;
+                    let att = if inverted {
+                        (0x600 - o.att) & 1023
+                    } else {
+                        o.att
+                    };
+                    assert_eq!(level, att + 8 * u16::from(o.tl));
+                    silent &= level >= 0x340;
+                }
+                assert_eq!(ch.silent, silent);
+                assert_eq!(ch.running, ch.ops.iter().any(|o| o.eg != Eg::Off));
                 // The increments with vibrato that sample used; the DAC's
                 // channel holds.
                 let dac = c == 5 && y.dac_on;
@@ -1336,7 +1385,7 @@ mod tests {
                     // The phase moved on by that increment, from 0 after an
                     // SSG-EG loop, and is 0 after a CSM key-on.
                     let inc = if dac { 0 } else { inc };
-                    let phase = y.ch[c].ops[slot].phase;
+                    let phase = y.ch[c].phases[slot];
                     assert!(
                         phase == (phases[c][slot] + inc) & 0xfffff
                             || phase == inc
@@ -1376,6 +1425,36 @@ mod tests {
         y.write(1, 0x24);
         y.write(0, 0xa0);
         y.write(1, 0x3a);
+    }
+
+    #[test]
+    fn silent_channels_keep_phase_and_drain_feedback_unless_the_dac_holds() {
+        let mut y = Ym2612::new();
+        setup_sine(&mut y);
+        y.write(0, 0x28);
+        y.write(1, 0xf0);
+        y.write(0, 0x4c);
+        y.write(1, 0x68); // Exactly 0x340 attenuation even at peak.
+        assert!(y.ch[0].running && y.ch[0].silent);
+        for c in [0, 5] {
+            y.ch[c].fb_out = [123, -456];
+            y.ch[c].mem_value = 78;
+        }
+        y.write(0, 0x2b);
+        y.write(1, 0x80);
+        assert_eq!(y.clock(), (24, 24));
+        assert_ne!(y.ch[0].phases[3], 0);
+        assert_eq!((y.ch[0].fb_out, y.ch[0].mem_value), ([-456, 0], 0));
+        assert_eq!((y.ch[5].fb_out, y.ch[5].mem_value), ([123, -456], 78));
+        y.write(0, 0x2b);
+        y.write(1, 0);
+        assert_eq!(y.clock(), (24, 24));
+        assert_eq!(y.ch[0].fb_out, [0, 0]);
+        assert_eq!((y.ch[5].fb_out, y.ch[5].mem_value), ([-456, 0], 0));
+        y.write(0, 0x4c);
+        y.write(1, 0);
+        assert!(!y.ch[0].silent);
+        assert!((0..128).any(|_| y.clock() != (24, 24)));
     }
 
     #[test]

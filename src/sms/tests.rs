@@ -16,6 +16,54 @@ fn pixel(m: &Sms, x: usize, y: usize) -> u32 {
 }
 
 #[test]
+fn pending_frame_irq_follows_register_writes_and_status_reads() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    let hw = &mut m.hw;
+    hw.vdp.regs[1] &= !0x20;
+    hw.vdp.set_frame_flag();
+    for (enable, expected) in [(0x20, true), (0, false), (0x20, true)] {
+        hw.vdp_ctrl_write(enable);
+        assert_eq!(hw.vdp_irq, !expected, "first control byte");
+        hw.vdp_ctrl_write(0x81);
+        assert_eq!(hw.vdp_irq, expected, "register 1 committed");
+    }
+    assert_ne!(hw.vdp_status_read() & 0x80, 0);
+    assert!(!hw.vdp_irq);
+}
+
+#[test]
+#[cfg(not(any(feature = "trace", feature = "gpgx-parity")))]
+fn halted_lines_match_single_steps_through_pause_and_interrupts() {
+    for model in [Model::MasterSystem, Model::GameGear, Model::Sg1000] {
+        for enable in [0xf3, 0xfb] {
+            // DI or EI, then HALT until woken
+            let mut rom = vec![0; 0x8000];
+            rom[..6].copy_from_slice(&[enable, 0x76, 0x04, 0xc3, 0, 0]);
+            rom[0x38..0x3e].copy_from_slice(&[0xdb, 0xbf, 0x0c, 0xfb, 0xed, 0x4d]);
+            rom[0x66..0x69].copy_from_slice(&[0x14, 0xed, 0x45]);
+            let mut fast = Sms::new(model, &rom, false).unwrap();
+            fast.hw.vdp.regs[0] |= 0x10;
+            fast.hw.vdp.regs[1] |= 0x20;
+            fast.hw.vdp.regs[10] = 7;
+            let mut slow = fast.clone();
+            for frame in 0..4 {
+                let pad = if frame == 1 { button::START } else { 0 };
+                fast.hw.buttons[0] = pad;
+                slow.hw.buttons[0] = pad;
+                fast.run_frame();
+                slow.run_lines::<false>();
+                assert!(
+                    fast.save_state() == slow.save_state(),
+                    "{model:?} {enable:x} {frame}"
+                );
+                assert_eq!(fast.audio, slow.audio);
+                assert!(fast.hw.vdp.frame == slow.hw.vdp.frame);
+            }
+        }
+    }
+}
+
+#[test]
 fn master_system_smoke_rom_renders_and_counts_frames() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     run(&mut m, 60);
@@ -292,8 +340,15 @@ fn terebi_oekaki_tablet_and_crc() {
     m.hw.buttons[0] = button::B;
     // Timing a port access peeks at the instruction's bytes, which must not
     // count as a read of the tablet.
-    assert_eq!(m.hw.peek_mem(0x8000), (0x80, true));
+    assert_eq!(m.hw.peek_mem(0x8000, false), (0x80, true));
     assert_eq!(m.hw.tablet, Some((0, true)), "a peek leaves it busy");
+    let (operand, tablet) = m.hw.peek_slow(0x8000, true);
+    assert!(!tablet);
+    assert_eq!(m.hw.read_arg(0x8000), operand);
+    assert_eq!(m.hw.bus, operand);
+    assert_eq!(m.hw.read_op(0x8000), operand);
+    assert_eq!(m.hw.last_fetch, operand);
+    assert_eq!(m.hw.tablet, Some((0, true)), "fetches leave it busy");
     assert_eq!(m.hw.read(0x8000), 0x80, "busy after axis write, pen down");
     assert_eq!(m.hw.read(0xa000), 0x12, "X axis");
     assert_eq!(m.hw.read(0x8000), 0x00);
@@ -1548,8 +1603,8 @@ fn the_read_map_matches_a_full_decode() {
                 }
                 for addr in 0..=0xffff {
                     assert_eq!(
-                        m.hw.peek_mem(addr),
-                        m.hw.peek_slow(addr),
+                        m.hw.peek_mem(addr, false),
+                        m.hw.peek_slow(addr, false),
                         "{board:?}, {size:#x} bytes, ${addr:04x}"
                     );
                 }

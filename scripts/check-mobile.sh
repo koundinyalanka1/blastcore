@@ -72,10 +72,8 @@ android() {
         notes=$("$bin/llvm-readelf" --notes "$so")
         grep -Eq "Class:[[:space:]]+$class\$" <<<"$header" || fail "$abi: ELF class is not $class"
         grep -q "Machine:.*$machine" <<<"$header" || fail "$abi: machine is not $machine"
-        awk '$1 == "LOAD" && $NF != "0x4000" && $NF != "0x10000" { bad = 1 } END { exit bad }' <<<"$phdrs" ||
-            fail "$abi: a PT_LOAD segment is not 16 KiB aligned"
-        awk '$1 == "LOAD" && /W/ && / R?W?E / { bad = 1 } END { exit bad }' <<<"$phdrs" ||
-            fail "$abi: a PT_LOAD segment is writable and executable"
+        python3 -I scripts/check-android-segments.py <<<"$phdrs" ||
+            fail "$abi: Android segment checks failed"
         grep -q 'Build ID:' <<<"$notes" || fail "$abi: no GNU build ID"
         grep -q 'TEXTREL' <<<"$dynamic" && fail "$abi: text relocations"
         needed=$(sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' <<<"$dynamic" | sort | tr '\n' ' ')
@@ -150,9 +148,10 @@ EOF
 import struct, sys
 path, platform, marker = sys.argv[1], int(sys.argv[2]), open(sys.argv[3], "rb").read()
 data = open(path, "rb").read()
-magic, cpu, _, filetype, ncmds, _, _, _ = struct.unpack_from("<8I", data)
+magic, cpu, _, filetype, ncmds, _, flags, _ = struct.unpack_from("<8I", data)
 assert magic == 0xFEEDFACF and cpu == 0x0100000C, "not a 64-bit arm64 Mach-O"
 assert filetype == 6, "not MH_DYLIB"
+assert not flags & 0x20000, "MH_ALLOW_STACK_EXECUTION"
 offset, builds, uuid, section = 32, [], None, None
 for _ in range(ncmds):
     cmd, size = struct.unpack_from("<2I", data, offset)
@@ -161,7 +160,8 @@ for _ in range(ncmds):
     elif cmd == 0x1B:
         uuid = data[offset + 8:offset + 24].hex()
     elif cmd == 0x19:
-        nsects = struct.unpack_from("<I", data, offset + 64)[0]
+        initprot, nsects = struct.unpack_from("<II", data, offset + 60)
+        assert initprot & 6 != 6, "writable and executable Mach-O segment"
         for k in range(nsects):
             s = offset + 72 + 80 * k
             name, seg = data[s:s + 16].rstrip(b"\0"), data[s + 16:s + 32].rstrip(b"\0")

@@ -31,6 +31,35 @@ impl Z80Bus for Ram {
     }
 }
 
+#[test]
+fn halted_refresh_and_wake_up_match_individual_steps() {
+    let mut ram = Ram::new(&[], 0);
+    for ticks in [1, 4, 5, 227, 228, 1199] {
+        for irq in [false, true] {
+            let mut cpu = Z80::new();
+            cpu.halted = true;
+            cpu.r = 0xfe;
+            cpu.hold = HOLD_INT;
+            cpu.set_q(true);
+            let mut slow = cpu.clone();
+            slow.irq = irq;
+            let mut cycles = 0;
+            while cycles < ticks {
+                cycles += slow.step(&mut ram);
+            }
+            assert_eq!(cpu.halt_until(irq, ticks), cycles);
+            assert!(cpu.repeats(&slow));
+            assert_eq!((cpu.r, cpu.cycles), (slow.r, slow.cycles));
+            cpu.iff1 = true;
+            assert_eq!(cpu.halt_until(true, ticks), 0);
+            cpu.nmi();
+            assert_eq!(cpu.halt_until(false, ticks), 0);
+            assert_eq!(cpu.step(&mut ram), 11);
+            assert_eq!(cpu.pc, 0x66);
+        }
+    }
+}
+
 fn run_until_halt(cpu: &mut Z80, bus: &mut Ram, limit: usize) -> u64 {
     for _ in 0..limit {
         if cpu.halted {

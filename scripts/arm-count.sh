@@ -71,8 +71,14 @@ build() {
 # count <program> <state file>: instructions per frame of the window
 count() {
   if [ ! -f "$2" ]; then
-    if [ "$arch" = host ]; then "$1" "$rom" "$warm" "$2.$$"; else "$qemu" "$1" "$rom" "$warm" "$2.$$"; fi
-    mv -f "$2.$$" "$2"
+    # Bash clears errexit in command substitutions. Stop here on startup
+    # failure instead of trying to count from a missing state.
+    if [ "$arch" = host ]; then
+      "$1" "$rom" "$warm" "$2.$$" || return 1
+    else
+      "$qemu" "$1" "$rom" "$warm" "$2.$$" || return 1
+    fi
+    mv -f "$2.$$" "$2" || return 1
   fi
   local out
   if [ "$arch" = host ]; then
