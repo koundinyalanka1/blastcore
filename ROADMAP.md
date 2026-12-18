@@ -402,8 +402,8 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
-   - Build RetroPal's iOS Blastcore frameworks. RetroPal's `main` pins Blastcore `0198c3c` since `911704f` and ships Android jniLibs of that build since `0f1d397` (2026-12-14). Build the `iphoneos` frameworks on macOS and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
-   - For a later pin, rebuild RetroPal's Android jniLibs with `python3 scripts/core_builder.py build --platform android --core blastcore`, or with `CORE_FILTER=blastcore bash scripts/build_libretro_cores.sh --pinned` where the Obelisk submodule is not initialized. Both rewrite RetroPal's notices; commit the libraries with the pin.
+   - Build RetroPal's iOS Blastcore frameworks. RetroPal's `main` pins Blastcore `0b857b3` and ships Android jniLibs of that build since `9d5fdb9` (2026-12-18). Build the `iphoneos` frameworks on macOS and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
+   - For a later pin, rebuild RetroPal's Android jniLibs with `python3 scripts/core_builder.py build --platform android --core blastcore`, or with `CORE_FILTER=blastcore bash scripts/build_libretro_cores.sh --pinned` where the Obelisk submodule is not initialized. Both rewrite RetroPal's notices; commit the libraries with the pin. Pushing them needs `lfs.github.com` among the cloud environment's allowed hosts, because Git LFS confirms each upload there.
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
@@ -414,6 +414,45 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-18 · RetroPal pins `0b857b3` and ships its Android libraries
+
+RetroPal's `9d5fdb9` moves its Blastcore pin from `0198c3c` to `0b857b3`, points
+`submodules/blastcore` there, and replaces its three Blastcore Android
+libraries (armeabi-v7a, arm64-v8a and x86_64) with libraries built from the new
+pin. It also regenerates RetroPal's Android notices and records the change in
+RetroPal's `docs/IMPLEMENTATION_PROGRESS.md` and `docs/ARCHITECTURE.md`. Host:
+Linux x86-64 with 4 CPUs, Rust 1.100.1, Android NDK r30 (`30.0.16248370`) and
+Flutter 3.50.1.
+
+- **What reaches RetroPal:** the M14k speed work of 2026-12-14 to 2026-12-18 and nothing else in the core it loads. The extension string, core options, libretro entry points, `Makefile.libretro` and the state versions (Mega Drive 19, Master System 13) are those of `0198c3c`, so RetroPal keeps its iOS `expected_extensions`.
+- **Same output as the old pin:** compared directly with `0198c3c`, every frame's picture, audio, work RAM and whole serialized state is identical over 3,000 frames on all 327 ROMs: RetroPal's 200 samples and Blastcore's 127 homebrew ROMs. A state saved by either build therefore loads in the other. RetroPal's own 600-frame trace probe reproduces its reference file, recorded at `0198c3c` on macOS arm64, on Linux x86-64.
+- **Speed:** on seven games, ARM64 instructions per frame fall by 3.1% (Sonic Chaos, Game Gear) to 62.2% (Williams Arcade's Greatest Hits). Williams, the one game the 2026-12-18 audit found slower than at `6ec4712`, is still much faster than RetroPal's previous build.
+- **Build:** RetroPal's own script built the libraries with `--pinned`, as on 2026-12-14, because `core_builder.py` first checks the Obelisk submodule, which this session leaves uninitialized. It passed the licence audit and verified each library's exports, build ID, 16 KB alignment, stripping and dependencies. The libraries grew by 63 to 87 KiB.
+- **Through RetroPal's frontend:** the scratch harness of 2026-12-14 (not committed) ran the 127 homebrew ROMs through RetroPal's `native/` sources with a Linux build of `0b857b3`, also under AddressSanitizer.
+- **Push:** Git LFS now confirms each upload at `lfs.github.com`. The first push to RetroPal's `main` was refused until the user allowed that host in the cloud environment; the second went through.
+
+Limitations: RetroPal builds its iOS frameworks from the pin when the app is
+packaged on macOS, which this Linux host cannot do; Blastcore's CI built and
+checked RetroPal's iOS artifacts at `0b857b3`. No device, emulator or simulator
+ran the new libraries, and the instruction counts come from qemu-user, not from
+a phone's clock.
+
+| Check | Observed result |
+| --- | --- |
+| RetroPal: `python3 -I scripts/libretro_manifest.py --update --core blastcore`; `submodules/blastcore` checked out at the pin | Pin `0b857b3b7f0d3f0ee91ef3d72a84c6a9a4270e95`, resolved from `main`. |
+| RetroPal: `CORE_FILTER=blastcore ANDROID_NDK_HOME=<NDK r30> bash scripts/build_libretro_cores.sh --pinned` | Built all three ABIs from `0b857b3`; licence audit and verification passed. Build IDs: armeabi-v7a `149eccf7…`, arm64-v8a `ebba4f26…`, x86_64 `74abcd42…`. Sizes: 843,920, 1,192,200 and 1,273,120 bytes, up from 779,816, 1,103,064 and 1,183,936. The `libc++_shared.so` copies are byte-identical; the notices differ only in Blastcore's revision and source link. |
+| The three libraries searched for their strings; `llvm-nm -D --defined-only` on arm64-v8a against the `0198c3c` build; RetroPal's `libretro_manifest.py --verify` with `llvm-readelf` | `0b857b3` and the unchanged extension string in each; the same 25 exports; all three verified. |
+| `HASH_STATE=1 BASE=0198c3c bash scripts/check-exact.sh <folder> 3000` on RetroPal's `test-media/Blastcore/{md,sms,gg,sg}` and `local-media/roms/{md,sms}` | Identical on every frame, and in every frame's whole serialized state: 50 of 50 Mega Drive, 50 of 50 Master System, 50 of 50 Game Gear and 50 of 50 SG-1000 samples, 62 of 62 homebrew Mega Drive and 65 of 65 homebrew Master System ROMs (327 of 327). |
+| RetroPal: `python3 scripts/probe_blastcore.py` | 200 of 200 samples completed 600 frames, and the output equals `docs/measurements/blastcore-600-frame-traces.txt`. |
+| `NDK=<r30> BASE=0198c3c bash scripts/arm-count.sh <rom> 3000 30`: ARM64 instructions per frame, frames 3000 to 3029 | Williams Arcade's Greatest Hits 6,727,102 → 2,544,706 (−62.17%); Robocop 3 7,704,299 → 3,640,682 (−52.74%); Sonic the Hedgehog 2 9,232,920 → 5,273,650 (−42.88%); Streets of Rage 2 9,378,502 → 5,470,286 (−41.67%); Gunstar Heroes 8,829,319 → 6,257,266 (−29.13%); Sonic the Hedgehog (Master System) 2,543,647 → 2,455,535 (−3.46%); Sonic Chaos (Game Gear) 2,664,765 → 2,581,055 (−3.14%). |
+| RetroPal: `flutter analyze` and `flutter test` on Flutter 3.50.1, analytics suppressed | No issues; 1,229 tests passed, 2 skipped. The first run failed 4 tests on the arm64-v8a Obelisk library, a Git LFS pointer file in this checkout; they passed once it was fetched. |
+| RetroPal: `python3 -m unittest discover -s scripts`, with the pin committed | 151 tests passed, 9 skipped. The 4 iOS build tests, which compare the manifest's pin with the committed one, pass once the pin is committed. |
+| RetroPal: `python3 -m unittest scripts/test_libretro_manifest.py`, `python3 scripts/native_notices.py android --check`, `dart run tool/check_core_catalog.dart`, `scripts/libretro_manifest.py --validate` and `--check-buildable`, `ctest --test-dir build/native-test` | 27 tests passed, notices current, 21 Android cores in the catalog, manifest valid (21 cores, 0 unresolved) and pinned, 15 of 15 native tests passed. |
+| Scratch frontend harness over the 127 homebrew ROMs (62 Mega Drive, 65 Master System) | All 127 passed, with 127 load and unload cycles in one process. Each ROM's line (picture size, colours, audio per frame, state calls and replay) equals the `0198c3c` run's, apart from the final frame's colour count, which the harness has reported since. |
+| The same harness built with `-fsanitize=address` and run with `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1` | All 127 passed with no error or leak reported. |
+| A fresh clone of RetroPal's `main` at `9d5fdb9`, then `git lfs pull` of the three libraries | Each library's SHA-256 matches the build; the manifest and `submodules/blastcore` name `0b857b3`. |
+| RetroPal's iOS build, `core_builder.py validate`, device, emulator or simulator runs | **not run**: no Xcode on Linux, and `core_builder.py` stops at the uninitialized Obelisk submodule. |
 
 ### 2026-12-18 · Less work per Z80 instruction (M14k)
 
