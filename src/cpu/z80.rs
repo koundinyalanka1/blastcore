@@ -620,6 +620,7 @@ impl Z80 {
     }
 
     /// Execute one instruction or interrupt response; returns T-states.
+    #[inline(always)]
     pub fn step<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
         let t = self.step_inner(bus);
         #[cfg(feature = "gpgx-parity")]

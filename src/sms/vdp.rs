@@ -28,6 +28,66 @@ const TMS_SMS: [u8; 16] = [
     0x00, 0x00, 0x08, 0x0c, 0x10, 0x30, 0x01, 0x3c, 0x02, 0x03, 0x05, 0x0f, 0x04, 0x33, 0x15, 0x3f,
 ];
 
+/// Bit i of each line marks a sprite slot that covers that line.
+/// Only the Y bytes, sprite height, zoom and the display height affect
+/// membership. X and pattern bytes are always read live in table order.
+#[derive(Clone)]
+struct Coverage {
+    ys: [u8; 64],
+    mode4_height: Option<i32>,
+    size: i32,
+    end: usize,
+    lines: [u64; 241],
+}
+
+impl Coverage {
+    fn build(ys: &[u8; 64], mode4_height: Option<i32>, size: i32) -> Self {
+        let mut lines = [0; 241];
+        let mut end = if mode4_height.is_some() { 64 } else { 32 };
+        for (i, &y) in ys[..end].iter().enumerate() {
+            if y == 208 && matches!(mode4_height, None | Some(192)) {
+                end = i;
+                break;
+            }
+            let mut y = i32::from(y);
+            if y >= mode4_height.map_or(224, |h| h + 17) {
+                y -= 256;
+            }
+            // Sprite parsing starts on line -1. Include the final active
+            // line for display-off parsing.
+            let start = (y + 1).clamp(0, 241) as usize;
+            let end = (y + 1 + size).clamp(0, 241) as usize;
+            for mask in &mut lines[start..end] {
+                *mask |= 1 << i;
+            }
+        }
+        Self {
+            ys: *ys,
+            mode4_height,
+            size,
+            end,
+            lines,
+        }
+    }
+
+    fn scan(
+        cache: &mut Option<Box<Self>>,
+        ys: &[u8; 64],
+        height: Option<i32>,
+        size: i32,
+        line: i32,
+    ) -> (u64, usize) {
+        let rows = cache.get_or_insert_with(|| Box::new(Self::build(ys, height, size)));
+        if rows.mode4_height != height || rows.size != size || &rows.ys != ys {
+            **rows = Self::build(ys, height, size);
+        }
+        (
+            rows.lines.get((line + 1) as usize).copied().unwrap_or(0),
+            rows.end,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct Vdp {
     pub kind: Kind,
@@ -40,6 +100,8 @@ pub struct Vdp {
     pub sms1: bool,
     pal: bool,
     pub vram: Vec<u8>,
+    coverage: Option<Box<Coverage>>,
+    pub(super) background: crate::background::Background<[u8; 11], 256, 256>,
     pub cram: [u16; 32],
     pub regs: [u8; 16],
     addr: u16,
@@ -114,6 +176,8 @@ impl Vdp {
             sms1: mark3,
             pal,
             vram: vec![0; 0x4000],
+            coverage: None,
+            background: Default::default(),
             cram: [0; 32],
             regs,
             addr: 0,
@@ -314,6 +378,7 @@ impl Vdp {
                 self.regs[r] = d;
                 // TMS9918A 4K/16K VRAM address swizzle on R1 bit 7 toggle (GPGX `vdp_reg_w`).
                 if r == 1 && (old ^ d) & 0x80 != 0 {
+                    self.background.end();
                     let copy = self.vram.clone();
                     for i in (0..0x4000).step_by(2) {
                         let dst = if d & 0x80 != 0 {
@@ -350,6 +415,7 @@ impl Vdp {
         self.latch = false;
         let a = self.addr as usize;
         if self.kind == Kind::Tms {
+            self.background.write(a);
             self.vram[a] = v;
             self.addr = (self.addr + 1) & 0x3fff;
             return;
@@ -367,6 +433,7 @@ impl Vdp {
                 self.cram[a & 31] = v as u16;
             }
         } else {
+            self.background.write(a);
             self.vram[a] = v;
         }
         self.buffer = buf;
@@ -456,9 +523,7 @@ impl Vdp {
             self.remap_key = Some(key);
         }
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
-        for (o, &px) in line.iter_mut().zip(&self.last_idx) {
-            *o = self.remap_lut[px as usize];
-        }
+        crate::palette::expand(line, &self.last_idx, &self.remap_lut);
     }
 
     /// The RGB colour of each palette index. Index 0x40 is the backdrop;
@@ -485,6 +550,25 @@ impl Vdp {
                 pal[px & mask]
             }
         })
+    }
+
+    // R0–R4 select the mode and the name, pattern and colour tables.
+    // R7 selects text colours. Include the latched scroll and height.
+    fn background_key(&self) -> [u8; 11] {
+        let r = self.regs;
+        [
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[7],
+            r[8],
+            self.vscroll,
+            self.height as u8,
+            self.kind as u8,
+            self.sms1 as u8,
+        ]
     }
 
     fn mode4_line(&mut self, y: usize) {
@@ -538,31 +622,51 @@ impl Vdp {
         // Bound the 14-bit address space once for all tile and sprite reads.
         let vram = &self.vram[..0x4000];
         // A skipped frame needs no background: sprites collide only with sprites.
-        let columns = if self.skip_render { 0 } else { 32 };
-        for column in 0..columns {
-            if column == 24 && r[0] & 0x80 != 0 {
-                row = y;
-            }
-            let e = name + (((row >> 3) * 64) & nt_mask) + (col_idx & 0x1f) * 2;
-            col_idx += 1;
-            let entry = vram[e & 0x3fff] as usize | (vram[(e + 1) & 0x3fff] as usize) << 8;
-            let py = if entry & 0x400 != 0 {
-                7 - (row & 7)
+        if !self.skip_render {
+            // Store unshifted tiles. A fine scroll only changes the
+            // destination. Locked columns also depend on unscrolled Y.
+            let mut key = self.background_key();
+            key[6] = (hscroll >> 3) as u8;
+            let index = if r[0] & 0x80 == 0 {
+                key[7] = 0;
+                row
             } else {
-                row & 7
+                y
             };
-            let tile = entry & 0x1ff;
-            let (t01, t23) = (tile & tile01, tile & tile23);
-            // Bits 11 and 12 become palette select and priority.
-            let attributes = ((entry >> 7) & 0x30) as u64 * BYTE_ONES;
-            let x0 = shift + column * 8;
-            // Bitplanes 0-1 come from `t01`, 2-3 from `t23`.
-            let (a01, a23) = (t01 * 32 + py * 4, t23 * 32 + py * 4);
-            let mut pixels = row_pixels([vram[a01], vram[a01 + 1], vram[a23 + 2], vram[a23 + 3]]);
-            if entry & 0x200 != 0 {
-                pixels = pixels.swap_bytes();
+            let bg = &mut idx[shift..shift + 256];
+            if let Some(cached) = self.background.get(index, key) {
+                bg.copy_from_slice(cached);
+            } else {
+                let mut pages = 0u64;
+                for column in 0..32 {
+                    if column == 24 && r[0] & 0x80 != 0 {
+                        row = y;
+                    }
+                    let e = name + (((row >> 3) * 64) & nt_mask) + (col_idx & 0x1f) * 2;
+                    col_idx += 1;
+                    let entry = vram[e & 0x3fff] as usize | (vram[(e + 1) & 0x3fff] as usize) << 8;
+                    let py = if entry & 0x400 != 0 {
+                        7 - (row & 7)
+                    } else {
+                        row & 7
+                    };
+                    let tile = entry & 0x1ff;
+                    let (t01, t23) = (tile & tile01, tile & tile23);
+                    // Bits 11 and 12 become palette select and priority.
+                    let attributes = ((entry >> 7) & 0x30) as u64 * BYTE_ONES;
+                    let x0 = column * 8;
+                    // Bitplanes 0-1 come from `t01`, 2-3 from `t23`.
+                    let (a01, a23) = (t01 * 32 + py * 4, t23 * 32 + py * 4);
+                    pages |= (1 << ((e & 0x3fff) >> 8)) | (1 << (a01 >> 8)) | (1 << (a23 >> 8));
+                    let mut pixels =
+                        row_pixels([vram[a01], vram[a01 + 1], vram[a23 + 2], vram[a23 + 3]]);
+                    if entry & 0x200 != 0 {
+                        pixels = pixels.swap_bytes();
+                    }
+                    bg[x0..x0 + 8].copy_from_slice(&(pixels | attributes).to_le_bytes());
+                }
+                self.background.put(index, key, pages, bg);
             }
-            idx[x0..x0 + 8].copy_from_slice(&(pixels | attributes).to_le_bytes());
         }
         let zoom = (r[1] & 1) as usize;
         let slot = y & 1;
@@ -668,34 +772,40 @@ impl Vdp {
             if r[1] & 0x10 == 0 {
                 let sat = (r[5] as usize & 0x7f) << 7;
                 let height = if r[1] & 2 != 0 { 16 } else { 8 };
-                while i < 32 {
-                    let mut y = self.vram[sat + i * 4] as i32;
-                    if y == 0xd0 {
-                        break;
-                    }
-                    if y >= 224 {
-                        y -= 256;
-                    }
-                    let row = (line - y) >> (r[1] & 1);
-                    if (0..height).contains(&row) {
-                        let o = [
-                            row as u8,
-                            self.vram[sat + i * 4 + 1],
-                            self.vram[sat + i * 4 + 2],
-                            self.vram[sat + i * 4 + 3],
-                        ];
-                        if count == 4 {
-                            self.spr_ovr |= line < h;
-                            if self.sprite_limit {
-                                break;
-                            }
-                            self.extra[slot].push(o);
-                        } else {
-                            self.obj[slot][count] = o;
-                            count += 1;
+                let entries = &self.vram[sat..sat + 128];
+                if entries[0] == 0xd0 {
+                    self.obj_count[slot] = 0;
+                    self.status &= 0xe0;
+                    return;
+                }
+                let mut ys = [0u8; 64];
+                for (y, sprite) in ys.iter_mut().zip(entries.as_chunks::<4>().0) {
+                    *y = sprite[0];
+                }
+                let (mut mask, end) =
+                    Coverage::scan(&mut self.coverage, &ys, None, height << (r[1] & 1), line);
+                i = end;
+                while mask != 0 {
+                    let n = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let row = (line as u8).wrapping_sub(ys[n]) >> (r[1] & 1);
+                    let o = [
+                        row,
+                        self.vram[sat + n * 4 + 1],
+                        self.vram[sat + n * 4 + 2],
+                        self.vram[sat + n * 4 + 3],
+                    ];
+                    if count == 4 {
+                        self.spr_ovr |= line < h;
+                        if self.sprite_limit {
+                            i = n;
+                            break;
                         }
+                        self.extra[slot].push(o);
+                    } else {
+                        self.obj[slot][count] = o;
+                        count += 1;
                     }
-                    i += 1;
                 }
             }
             self.obj_count[slot] = count as u8;
@@ -707,33 +817,33 @@ impl Vdp {
         let sat = &self.vram[base..base + 256];
         // 315-5124: register 5 bit 0 masks bit 7 of the X and pattern entries.
         let xn = if self.sms1 && r[5] & 1 == 0 { 0 } else { 0x80 };
+        if h == 192 && sat[0] == 208 {
+            self.obj_count[slot] = 0;
+            return;
+        }
+        let size = height << (r[1] & 1);
+        let ys = sat.first_chunk::<64>().unwrap();
+        let (mut mask, _) = Coverage::scan(&mut self.coverage, ys, Some(h), size, line);
         let mut count = 0;
-        for i in 0..64 {
-            let mut y = sat[i] as i32;
-            if y == 208 && h == 192 {
-                break;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let row = (line as u8).wrapping_sub(ys[i]) >> (r[1] & 1);
+            let mut n = sat[xn + 1 + i * 2];
+            if height == 16 {
+                n &= 0xfe;
             }
-            if y > h + 16 {
-                y -= 256;
-            }
-            let row = (line - y) >> (r[1] & 1);
-            if (0..height).contains(&row) {
-                let mut n = sat[xn + 1 + i * 2];
-                if height == 16 {
-                    n &= 0xfe;
+            let o = [row, sat[xn + i * 2], n, 0];
+            if count == 8 {
+                self.spr_ovr |= (0..h).contains(&line);
+                if self.sprite_limit {
+                    break;
                 }
-                let o = [row as u8, sat[xn + i * 2], n, 0];
-                if count == 8 {
-                    self.spr_ovr |= (0..h).contains(&line);
-                    if self.sprite_limit {
-                        break;
-                    }
-                    self.extra[slot].push(o);
-                    continue;
-                }
-                self.obj[slot][count] = o;
-                count += 1;
+                self.extra[slot].push(o);
+                continue;
             }
+            self.obj[slot][count] = o;
+            count += 1;
         }
         self.obj_count[slot] = count as u8;
     }
@@ -760,78 +870,90 @@ impl Vdp {
             let row = y >> 3;
             // A skipped frame needs no background: sprites collide only with sprites.
             if !self.skip_render {
-                match mode {
-                    // Text (m1) and Text + G2 (m1x).
-                    8 | 9 => {
-                        let fg = 0x10 | (r[7] >> 4);
-                        let bg = 0x10 | (r[7] & 15);
-                        let pg_base = if mode == 9 {
-                            (0x2000 + ((y & 0xc0) << 5)) & pg_mask
-                        } else {
-                            (r[4] as usize & 7) << 11
-                        };
-                        for col in 0..40 {
-                            let n = self.vram[(nt + row * 40 + col) & 0x3fff] as usize;
-                            let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
-                            for b in 0..6 {
-                                idx[8 + col * 6 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                let key = self.background_key();
+                if let Some(bg) = self.background.get(y, key) {
+                    idx = *bg;
+                } else {
+                    let mut pages = 0u64;
+                    let mut read = |addr: usize| {
+                        pages |= 1 << (addr >> 8);
+                        self.vram[addr]
+                    };
+                    match mode {
+                        // Text (m1) and Text + G2 (m1x).
+                        8 | 9 => {
+                            let fg = 0x10 | (r[7] >> 4);
+                            let bg = 0x10 | (r[7] & 15);
+                            let pg_base = if mode == 9 {
+                                (0x2000 + ((y & 0xc0) << 5)) & pg_mask
+                            } else {
+                                (r[4] as usize & 7) << 11
+                            };
+                            for col in 0..40 {
+                                let n = read((nt + row * 40 + col) & 0x3fff) as usize;
+                                let p = read((pg_base + n * 8 + (y & 7)) & 0x3fff);
+                                for b in 0..6 {
+                                    idx[8 + col * 6 + b] =
+                                        if p & (0x80 >> b) != 0 { fg } else { bg };
+                                }
+                            }
+                        }
+                        // Invalid TMS modes (Text + Multicolor, with or without G2).
+                        12 | 13 => {
+                            let fg = 0x10 | (r[7] >> 4);
+                            let bg = 0x10 | (r[7] & 15);
+                            for col in 0..40 {
+                                let x = 8 + col * 6;
+                                idx[x..x + 4].fill(fg);
+                                idx[x + 4..x + 6].fill(bg);
+                            }
+                        }
+                        // Multicolor (m3) and Multicolor + G2 (m3x).
+                        4 | 5 => {
+                            let pg_base = if mode == 5 {
+                                (0x2000 + ((y & 0xc0) << 5)) & pg_mask
+                            } else {
+                                (r[4] as usize & 7) << 11
+                            };
+                            let sub = (y >> 2) & 7;
+                            for col in 0..32 {
+                                let n = read((nt + row * 32 + col) & 0x3fff) as usize;
+                                let c = read((pg_base + n * 8 + sub) & 0x3fff);
+                                idx[col * 8..col * 8 + 4].fill(0x10 | (c >> 4));
+                                idx[col * 8 + 4..col * 8 + 8].fill(0x10 | (c & 15));
+                            }
+                        }
+                        // Graphics II (m2).
+                        1 => {
+                            let ct_base = (0x2000 + ((y & 0xc0) << 5)) & ct_mask;
+                            let pg_base = (0x2000 + ((y & 0xc0) << 5)) & pg_mask;
+                            for col in 0..32 {
+                                let n = read((nt + row * 32 + col) & 0x3fff) as usize;
+                                let name = n << 3;
+                                let c = read((ct_base + (name & ct_mask) + (y & 7)) & 0x3fff);
+                                let p = read((pg_base + name + (y & 7)) & 0x3fff);
+                                let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
+                                for b in 0..8 {
+                                    idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                                }
+                            }
+                        }
+                        // Graphics I (m0).
+                        _ => {
+                            let ct_base = (r[3] as usize) << 6;
+                            let pg_base = (r[4] as usize & 7) << 11;
+                            for col in 0..32 {
+                                let n = read((nt + row * 32 + col) & 0x3fff) as usize;
+                                let p = read((pg_base + n * 8 + (y & 7)) & 0x3fff);
+                                let c = read((ct_base + (n >> 3)) & 0x3fff);
+                                let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
+                                for b in 0..8 {
+                                    idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
+                                }
                             }
                         }
                     }
-                    // Invalid TMS modes (Text + Multicolor, with or without G2).
-                    12 | 13 => {
-                        let fg = 0x10 | (r[7] >> 4);
-                        let bg = 0x10 | (r[7] & 15);
-                        for col in 0..40 {
-                            let x = 8 + col * 6;
-                            idx[x..x + 4].fill(fg);
-                            idx[x + 4..x + 6].fill(bg);
-                        }
-                    }
-                    // Multicolor (m3) and Multicolor + G2 (m3x).
-                    4 | 5 => {
-                        let pg_base = if mode == 5 {
-                            (0x2000 + ((y & 0xc0) << 5)) & pg_mask
-                        } else {
-                            (r[4] as usize & 7) << 11
-                        };
-                        let sub = (y >> 2) & 7;
-                        for col in 0..32 {
-                            let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
-                            let c = self.vram[(pg_base + n * 8 + sub) & 0x3fff];
-                            idx[col * 8..col * 8 + 4].fill(0x10 | (c >> 4));
-                            idx[col * 8 + 4..col * 8 + 8].fill(0x10 | (c & 15));
-                        }
-                    }
-                    // Graphics II (m2).
-                    1 => {
-                        let ct_base = (0x2000 + ((y & 0xc0) << 5)) & ct_mask;
-                        let pg_base = (0x2000 + ((y & 0xc0) << 5)) & pg_mask;
-                        for col in 0..32 {
-                            let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
-                            let name = n << 3;
-                            let c = self.vram[(ct_base + (name & ct_mask) + (y & 7)) & 0x3fff];
-                            let p = self.vram[(pg_base + name + (y & 7)) & 0x3fff];
-                            let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
-                            for b in 0..8 {
-                                idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
-                            }
-                        }
-                    }
-                    // Graphics I (m0).
-                    _ => {
-                        let ct_base = (r[3] as usize) << 6;
-                        let pg_base = (r[4] as usize & 7) << 11;
-                        for col in 0..32 {
-                            let n = self.vram[(nt + row * 32 + col) & 0x3fff] as usize;
-                            let p = self.vram[(pg_base + n * 8 + (y & 7)) & 0x3fff];
-                            let c = self.vram[(ct_base + (n >> 3)) & 0x3fff];
-                            let (fg, bg) = (0x10 | (c >> 4), 0x10 | (c & 15));
-                            for b in 0..8 {
-                                idx[col * 8 + b] = if p & (0x80 >> b) != 0 { fg } else { bg };
-                            }
-                        }
-                    }
+                    self.background.put(y, key, pages, &idx);
                 }
             }
             // Sprites (GPGX `render_obj_tms`).
@@ -1266,6 +1388,73 @@ mod render_tests {
             }
         }
         (idx, hidden)
+    }
+
+    #[test]
+    fn background_cache_keeps_scroll_locks_and_tracks_active_writes() {
+        for kind in [Kind::Tms, Kind::Sms, Kind::Gg, Kind::GgSms] {
+            let mut v = Vdp::new(kind, false);
+            v.regs[1] = 0x40;
+            for (i, x) in v.vram.iter_mut().enumerate() {
+                *x = ((i * 37) ^ (i >> 8)) as u8;
+            }
+            for step in 0..32u8 {
+                v.regs[0] = [0x04, 0x44, 0x84, 0x02][step as usize / 8];
+                v.regs[8] = step;
+                v.vscroll = step.wrapping_mul(13);
+                v.vram[0x3800] ^= 1;
+                v.background.begin(&v.vram, 256);
+                for y in [0, 1, 23, 189] {
+                    for change in [false, false, true] {
+                        if change {
+                            v.addr = 0x3800;
+                            v.write_data(step);
+                            v.addr = 0;
+                            v.write_data(0xaa);
+                        }
+                        let mut fresh = v.clone();
+                        v.render_line(y);
+                        fresh.render_line(y);
+                        assert_eq!(v.last_idx, fresh.last_idx, "{kind:?} {step} {y}");
+                        assert_eq!(v.status, fresh.status);
+                    }
+                }
+                v.background.end();
+            }
+        }
+    }
+
+    #[test]
+    fn sprite_coverage_matches_y_scan_with_wrap_zoom_and_terminators() {
+        let mut ys = std::array::from_fn(|i| (i as u8).wrapping_mul(17));
+        for mode4 in [None, Some(192), Some(224), Some(240)] {
+            let h = mode4.unwrap_or(192);
+            let count = if mode4.is_none() { 32 } else { 64 };
+            for size in [8, 16, 32] {
+                for stop in [0, 9, count - 1] {
+                    ys[stop] = 208;
+                    let coverage = Coverage::build(&ys, mode4, size);
+                    assert_eq!(coverage.end, if h == 192 { stop } else { count });
+                    for line in -1..h {
+                        let mut bits = 0u64;
+                        for (i, &y) in ys[..count].iter().enumerate() {
+                            let mut y = i32::from(y);
+                            if h == 192 && y == 208 {
+                                break;
+                            }
+                            if y > mode4.map_or(223, |h| h + 16) {
+                                y -= 256;
+                            }
+                            if (0..size).contains(&(line - y)) {
+                                bits |= 1 << i;
+                            }
+                        }
+                        assert_eq!(coverage.lines[(line + 1) as usize], bits);
+                    }
+                    ys[stop] = 255;
+                }
+            }
+        }
     }
 
     #[test]

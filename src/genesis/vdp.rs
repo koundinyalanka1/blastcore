@@ -84,6 +84,7 @@ struct Obj {
 #[derive(Clone)]
 pub struct Vdp {
     pub vram: Box<[u8; 0x10000]>,
+    pub(super) background: crate::background::Background<[u16; 6], 328, 1024>,
     /// Internal copy of the sprite table: Y, size and link come from here,
     /// updated only by VRAM writes inside the table (GPGX `sat`).
     sat: Box<[u8; 0x400]>,
@@ -200,6 +201,7 @@ impl Vdp {
             }
         }
         Self {
+            background: Default::default(),
             vram: vec![0; 0x10000].into_boxed_slice().try_into().unwrap(),
             sat: vec![0; 0x400].into_boxed_slice().try_into().unwrap(),
             obj: [[Obj::default(); 20]; 2],
@@ -322,6 +324,7 @@ impl Vdp {
     }
 
     fn vram_write(&mut self, a: usize, v: u8) {
+        self.background.write(a);
         self.vram[a] = v;
         let mask = if self.h40() { 0x3ff } else { 0x1ff };
         if a & !mask == self.sat_base() {
@@ -1100,27 +1103,33 @@ impl Vdp {
         let frame = &mut self.frame[row..row + w];
         let tags = &mut self.last_px[..w];
         if !sh {
-            // Separate priority resolution from the palette lookup so the
-            // compiler can process many independent pixels per instruction.
-            // A pixel's tag is its CRAM index, or 64 for the backdrop.
-            let mut top = [0u8; MAX_W];
-            for x in 0..w {
-                let t = over(s[x], over(a[x], b[x]));
-                top[x] = if t == 0 { 0x40 } else { t & 63 };
+            #[cfg(target_arch = "arm")]
+            {
+                // The 32-bit ARM build cannot assume NEON. Resolve both
+                // priorities and write the pixel and its redraw tag in one pass.
+                self.lut[64] = bg;
+                for x in 0..w {
+                    let tag = priority_tag(s[x], a[x], b[x]);
+                    tags[x] = u16::from(tag);
+                    frame[x] = self.lut[tag as usize];
+                }
             }
-            let top = &top[..w];
-            for (tag, &t) in tags.iter_mut().zip(top) {
-                *tag = t as u16;
-            }
-            self.lut[64] = bg;
-            let lut = &self.lut;
-            let (frame8, frame_rest) = frame.as_chunks_mut::<8>();
-            let (top8, top_rest) = top.as_chunks::<8>();
-            for (dst, t) in frame8.iter_mut().zip(top8) {
-                *dst = t.map(|t| lut[t as usize]);
-            }
-            for (dst, &t) in frame_rest.iter_mut().zip(top_rest) {
-                *dst = lut[t as usize];
+            #[cfg(not(target_arch = "arm"))]
+            {
+                // Separate priority resolution from the palette lookup so the
+                // compiler can process many independent pixels per instruction.
+                // A pixel's tag is its CRAM index, or 64 for the backdrop.
+                let mut top = [0u8; MAX_W];
+                for x in 0..w {
+                    let t = over(s[x], over(a[x], b[x]));
+                    top[x] = if t == 0 { 0x40 } else { t & 63 };
+                }
+                let top = &top[..w];
+                for (tag, &t) in tags.iter_mut().zip(top) {
+                    *tag = t as u16;
+                }
+                self.lut[64] = bg;
+                crate::palette::expand(frame, top, &self.lut);
             }
         } else {
             let colors = &self.colors;
@@ -1221,6 +1230,13 @@ impl Vdp {
         }
     }
 
+    // A tile occupies an aligned 32 bytes, or 64 in interlace mode 2.
+    // All of its rows are on the same 1 KiB page.
+    #[inline(always)]
+    fn pattern_page(entry: u16, im2: bool) -> u64 {
+        1u64 << ((entry >> if im2 { 4 } else { 5 }) & 63)
+    }
+
     /// Draws whole cells from the name-table row at `names`, starting at
     /// column `col` and wrapping by `col_mask`.
     #[inline(always)]
@@ -1232,14 +1248,25 @@ impl Vdp {
         col_mask: u32,
         ty: u32,
         im2: bool,
-    ) {
+    ) -> u64 {
+        let mut pages = 0;
         for dst in out {
-            *dst = self.cell_pixels(self.word(names + col as usize * 2), ty, im2);
+            let entry = self.word(names + col as usize * 2);
+            pages |= Self::pattern_page(entry, im2);
+            *dst = self.cell_pixels(entry, ty, im2);
             col = (col + 1) & col_mask;
         }
+        pages
     }
 
-    fn plane(&self, which: usize, screen_line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
+    fn plane(
+        &mut self,
+        which: usize,
+        screen_line: u32,
+        vline: u32,
+        im2: bool,
+        out: &mut [u8; MAX_W],
+    ) {
         let (cells, shift, hmask) = self.plane_layout(im2);
         let base = if which == 0 {
             ((self.regs[2] as usize) & 0x38) << 10
@@ -1298,6 +1325,45 @@ impl Vdp {
         } else {
             (0, false)
         };
+        // With one vertical scroll value the whole row uses one aligned
+        // name table row. Keep an extra tile for fine horizontal scrolling.
+        // Index by source Y so a vertical scroll can reuse its rows too.
+        if !per_col && !win_bug && width == self.width as u32 {
+            let py = (vline + self.vsram[which] as u32) & hmask;
+            let names = base + (((py / rows) << shift) & 0x1fc0) as usize;
+            let index = which * 256 + (py as usize & 255);
+            let px = hs.wrapping_neg() & wmask;
+            let col = px / 8;
+            let tx = (px & 7) as usize;
+            let key = [
+                names as u16,
+                (py % rows) as u16,
+                im2 as u16,
+                cells as u16,
+                col as u16,
+                width as u16,
+            ];
+            let w = width as usize;
+            if let Some(row) = self.background.get(index, key) {
+                out[..w].copy_from_slice(&row[tx..tx + w]);
+            } else {
+                let mut tiles = [[0u8; 8]; 41];
+                let patterns = self.whole_cells(
+                    &mut tiles[..w / 8 + 1],
+                    names,
+                    col,
+                    wmask / 8,
+                    py % rows,
+                    im2,
+                );
+                let pages = patterns | (1u64 << (names >> 10));
+                let row = tiles.as_flattened();
+                self.background.put(index, key, pages, row);
+                out[..w].copy_from_slice(&row[tx..tx + w]);
+            }
+            return;
+        }
+
         // Draw in runs that share a vertical scroll value and a horizontal
         // offset, one cell row at a time.
         let mut x = 0;
@@ -1345,7 +1411,8 @@ impl Vdp {
                     x += n;
                     continue;
                 }
-                let (row, attr) = self.cell_row(self.word(names + (px / 8) as usize * 2), ty, im2);
+                let entry = self.word(names + (px / 8) as usize * 2);
+                let (row, attr) = self.cell_row(entry, ty, im2);
                 put_cells(&mut out[x as usize..(x + n) as usize], row, tx, attr);
                 x += n;
             }
@@ -1732,7 +1799,7 @@ fn put_cells(out: &mut [u8], row: u32, from: u32, attr: u8) {
 /// else none (0). Pixels are d6 priority, d5-d4 palette and d3-d0 colour,
 /// 0 being transparent. Sprites over plane A over plane B is
 /// `over(s, over(a, b))`.
-fn over(front: u8, back: u8) -> u8 {
+const fn over(front: u8, back: u8) -> u8 {
     let front = if front & 15 == 0 { 0 } else { front };
     let back = if back & 15 == 0 { 0 } else { back };
     if (front != 0) & (front & 0x40 >= back & 0x40) {
@@ -1740,6 +1807,25 @@ fn over(front: u8, back: u8) -> u8 {
     } else {
         back
     }
+}
+
+/// Each 7-bit layer pixel carries priority, palette and colour. The
+/// result uses the same encoding, so both merges share one 16 KiB table.
+#[cfg(any(target_arch = "arm", test))]
+#[inline(always)]
+fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
+    static PRIORITY: [u8; 1 << 14] = {
+        let mut table = [0; 1 << 14];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = over((i >> 7) as u8, (i & 127) as u8);
+            i += 1;
+        }
+        table
+    };
+    let planes = PRIORITY[(a as usize) << 7 | b as usize];
+    let top = PRIORITY[(sprite as usize) << 7 | planes as usize];
+    if top == 0 { 64 } else { top & 63 }
 }
 
 /// Shadow/highlight has additional priority and intensity rules. Index by
@@ -1810,7 +1896,7 @@ const fn sh_merge(bx: u8, sx: u8) -> u8 {
 
 #[cfg(test)]
 mod sh_tests {
-    use super::{layer_tables, over, sh_bg, sh_merge};
+    use super::{layer_tables, over, priority_tag, sh_bg, sh_merge};
 
     #[test]
     fn cell_rows_and_clipped_edges_follow_nibble_order() {
@@ -1851,6 +1937,7 @@ mod sh_tests {
             for a in 0..0x80u8 {
                 for b in 0..0x80u8 {
                     let top = over(s, over(a, b));
+                    assert_eq!(priority_tag(s, a, b), if top == 0 { 64 } else { top & 63 });
                     assert_eq!(top, chain(s, a, b), "s={s:02x} a={a:02x} b={b:02x}");
                 }
                 let bg = sh_bg(s, a);
@@ -2039,6 +2126,50 @@ mod cell_tests {
             *c = xorshift(seed) as u16 & 0xeee;
         }
         v
+    }
+
+    #[test]
+    fn plane_cache_tracks_fine_scroll_flips_pattern_writes_and_direct_vram_edits() {
+        let mut seed = 0x9e37_79b9;
+        let mut v = noisy_vdp(&mut seed);
+        v.regs[2] = 0x38;
+        v.regs[4] = 0x06;
+        v.regs[13] = 0x28;
+        for im2 in [false, true] {
+            for mode in [0, 1, 2, 3] {
+                v.regs[16] = mode;
+                v.im2 = im2;
+                for step in 0..16 {
+                    // Direct edits before the snapshot, including both
+                    // scroll words and an entire pattern row.
+                    v.vram[0xa000..0xa004].copy_from_slice(&[0, step, 0, step]);
+                    v.vram[0xe000..0xe100].fill(0);
+                    v.vram[..4].fill(step.wrapping_mul(17));
+                    v.background.begin(&v.vram[..], 512);
+                    for n in 0..3 {
+                        if n == 2 {
+                            // Active-display changes to both a name and a
+                            // referenced pattern in the other plane.
+                            v.vram_write(0xe001, 1);
+                            v.vram_write(0, 0xa5);
+                            v.vram_write(if im2 { 64 } else { 32 }, 0x5a);
+                        }
+                        for y in [0, 1, 17, 223] {
+                            v.render(y);
+                            let mut fresh = v.clone();
+                            fresh.render(y);
+                            assert_eq!(v.last_px, fresh.last_px);
+                            let start = y as usize * MAX_W;
+                            assert_eq!(
+                                v.frame[start..start + 320],
+                                fresh.frame[start..start + 320]
+                            );
+                        }
+                    }
+                    v.background.end();
+                }
+            }
+        }
     }
 
     #[test]

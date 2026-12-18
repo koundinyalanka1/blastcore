@@ -3,6 +3,7 @@
 
 mod carts;
 mod eeprom;
+mod idle;
 #[cfg(test)]
 mod tests;
 pub mod vdp;
@@ -666,8 +667,15 @@ impl Z80Bus for Hw {
         self.read_port(port as u8)
     }
 
+    #[inline]
     fn write(&mut self, addr: u16, v: u8) {
-        self.write_mem(addr, v);
+        // No board has mapper registers inside this part of work RAM.
+        // A slow page can still redirect the write to cartridge SRAM.
+        if (0xc000..0xffe0).contains(&addr) && self.read_map[addr as usize >> 10] != SLOW_PAGE {
+            self.ram[addr as usize & self.ram_mask] = v;
+        } else {
+            self.write_mem(addr, v);
+        }
     }
 
     fn output(&mut self, port: u16, v: u8) {
@@ -698,6 +706,7 @@ impl Hw {
 
     /// What a read of `addr` returns, without the read's side effects, and
     /// whether it reads the Terebi Oekaki tablet.
+    #[inline(always)]
     fn peek_mem(&self, addr: u16, fetching: bool) -> (u8, bool) {
         let page = self.read_map[addr as usize >> 10];
         if page == SLOW_PAGE {
@@ -717,6 +726,7 @@ impl Hw {
     /// `peek_mem` decoding the address in full. Opcode and operand fetches
     /// (`fetching`) read the memory map and skip a board's read handlers,
     /// as GPGX's `cpu_readop`.
+    #[inline(never)]
     fn peek_slow(&self, addr: u16, fetching: bool) -> (u8, bool) {
         if let Some(i) = self.board_ram(addr) {
             return (self.ram[i], false);
@@ -760,6 +770,7 @@ impl Hw {
         (v, false)
     }
 
+    #[inline(never)]
     fn write_mem(&mut self, addr: u16, v: u8) {
         if let Some(i) = self.board_ram(addr) {
             self.ram[i] = v;
@@ -1546,10 +1557,14 @@ impl Sms {
         self.run_lines::<{ !cfg!(any(feature = "trace", feature = "gpgx-parity")) }>();
     }
 
-    fn run_lines<const BATCH_HALT: bool>(&mut self) {
+    fn run_lines<const BATCH: bool>(&mut self) {
         let total = self.hw.vdp.total_lines();
         let active = self.hw.vdp.begin_frame();
         let mut skip = false;
+        let mut idle = idle::Idle::default();
+        // Neither chip has a readable clock. Accumulate through scanline
+        // boundaries and catch up before each sound write and at frame end.
+        let mut audio = 0;
         for line in (active..total).chain(0..active) {
             self.hw.line = line;
             let was = self.hw.vdp.irq();
@@ -1562,11 +1577,16 @@ impl Sms {
                 let pause = self.hw.buttons[0] & button::START != 0;
                 let gg = self.hw.model == Model::GameGear && !self.hw.gg_sms;
                 if pause && !self.pause && !gg {
+                    idle.clear();
                     self.z80.nmi();
                 }
                 self.pause = pause;
                 // The glasses shutter byte the game last wrote to $FFFB.
                 skip = self.hw.left_lens();
+            }
+            if line == 0 && !skip && !self.hw.vdp.skip_render {
+                let vdp = &mut self.hw.vdp;
+                vdp.background.begin(&vdp.vram, 256);
             }
             // GPGX draws each line at its start.
             if line < active && !skip && !early {
@@ -1588,16 +1608,19 @@ impl Sms {
             #[cfg(feature = "gpgx-parity")]
             let mut sticky_next = hint && self.debt == 0;
             self.hw.vdp_irq = self.hw.vdp.irq();
-            // Cycles the sound chips still have to run. Nothing reads them,
-            // so they run only before a sound write and at the line's end.
-            let mut audio = 0;
             // With no CPU accesses the IRQ line stays put until the next
             // scanline. A delayed H-INT is the exception: step it normally.
-            if BATCH_HALT && self.z80.halted && !hold && self.hw.line_cycle < LINE_CYCLES {
-                audio = self
-                    .z80
-                    .halt_until(self.hw.vdp_irq, LINE_CYCLES - self.hw.line_cycle);
-                self.hw.line_cycle += audio;
+            if BATCH && !hold && self.hw.line_cycle < LINE_CYCLES {
+                let ticks = LINE_CYCLES - self.hw.line_cycle;
+                let advanced = if self.z80.halted {
+                    self.z80.halt_until(self.hw.vdp_irq, ticks)
+                } else {
+                    idle.run(&mut self.z80, &mut self.hw, ticks)
+                };
+                self.hw.line_cycle += advanced;
+                audio += advanced;
+            } else {
+                idle.clear();
             }
             while self.hw.line_cycle < LINE_CYCLES {
                 debug_assert_eq!(self.hw.vdp_irq, self.hw.vdp.irq());
@@ -1642,11 +1665,12 @@ impl Sms {
                     audio += c + wait;
                 }
             }
-            if audio > 0 {
-                self.clock_audio(audio);
-            }
             self.debt = self.hw.line_cycle - LINE_CYCLES;
         }
+        if audio > 0 {
+            self.clock_audio(audio);
+        }
+        self.hw.vdp.background.end();
         #[cfg(feature = "gpgx-parity")]
         self.hw
             .vdp
@@ -1685,19 +1709,27 @@ impl Sms {
         );
     }
 
-    fn clock_audio(&mut self, mut cycles: u32) {
+    fn clock_audio(&mut self, cycles: u32) {
+        if self.hw.fm_enabled {
+            self.mix::<true>(cycles);
+        } else {
+            self.mix::<false>(cycles);
+        }
+    }
+
+    fn mix<const FM: bool>(&mut self, mut cycles: u32) {
         if self.psg_acc >= 16 {
             self.psg_acc -= 16;
             self.hw.psg.tick();
             self.push_psg();
         }
+        // Samples and FM ticks cannot change the PSG counters. Keep the
+        // next audible edge until the tick that actually reaches it.
+        let mut edge = 16 * self.hw.psg.next_edge();
         while cycles > 0 {
-            // Only a PSG tick on which a counter expires can change the
-            // output; the ticks before it just count down (`Psg::skip`).
-            let edge = 16 * self.hw.psg.next_edge();
             let to_psg = edge - self.psg_acc;
             let to_sample = SAMPLE_CYCLES - self.sample_cyc;
-            let to_fm = if self.hw.fm_enabled {
+            let to_fm = if FM {
                 72 - self.hw.fm_cycles as u32
             } else {
                 u32::MAX
@@ -1706,7 +1738,7 @@ impl Sms {
             cycles -= step;
             self.psg_acc += step;
             self.sample_cyc += step;
-            if self.hw.fm_enabled {
+            if FM {
                 self.fm_sum += self.hw.fm_sample * step as i32;
                 self.hw.fm_cycles += step as u8;
                 if self.hw.fm_cycles >= 72 {
@@ -1724,13 +1756,13 @@ impl Sms {
                 };
                 let (mut l, mut r) = self.treble.output(taps, bl, br);
                 let h = &self.hw;
-                let fm_in = if h.fm_enabled && h.audio_control & 1 != 0 {
+                let fm_in = if FM && h.audio_control & 1 != 0 {
                     psg::to_mix(self.fm_sum / SAMPLE_CYCLES as i32)
                 } else {
                     0
                 };
                 let (fm, _) = self.fm_delay.push((fm_in, 0));
-                if h.fm_enabled {
+                if FM {
                     let taps = if self.hp.bypass {
                         &treble::FLAT
                     } else {
@@ -1757,9 +1789,14 @@ impl Sms {
             }
             if self.psg_acc >= edge {
                 self.psg_acc -= edge;
-                self.hw.psg.skip(edge / 16 - 1);
+                if edge > 16 {
+                    self.hw.psg.skip(edge / 16 - 1);
+                }
                 self.hw.psg.tick();
                 self.push_psg();
+                if cycles > 0 {
+                    edge = 16 * self.hw.psg.next_edge();
+                }
             }
         }
         // The ticks passed since the last one that could change the output.

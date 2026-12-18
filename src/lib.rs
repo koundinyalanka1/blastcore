@@ -1,3 +1,4 @@
+mod background;
 mod bus;
 #[cfg(feature = "libretro")]
 mod cheats;
@@ -11,6 +12,7 @@ mod m68k;
 mod machine;
 #[cfg(feature = "player")]
 mod netplay;
+mod palette;
 #[cfg(feature = "player")]
 pub mod player;
 pub mod scd;

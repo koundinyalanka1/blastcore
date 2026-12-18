@@ -1,0 +1,76 @@
+//! Convert an indexed scanline to 32-bit pixels. Both VDPs use indices
+//! 0..=63 for colours and 64 for the backdrop. The high byte is constant
+//! within a palette (0xff on Mega Drive and 0 on the 8-bit VDPs).
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+pub(crate) fn expand(frame: &mut [u32], indices: &[u8], lut: &[u32; 256]) {
+    use std::arch::aarch64::*;
+
+    assert_eq!(frame.len(), indices.len());
+    let (out, tail) = frame.as_chunks_mut::<16>();
+    let (input, rest) = indices.as_chunks::<16>();
+    // SAFETY: NEON is enabled at build time. Each interleaved load reads
+    // 16 u32 entries of the 256-entry table. Each input and output chunk
+    // contains exactly 16 pixels. These intrinsics allow unaligned memory.
+    unsafe {
+        let p = lut.as_ptr();
+        let a = vld4q_u8(p.cast());
+        let b = vld4q_u8(p.add(16).cast());
+        let c = vld4q_u8(p.add(32).cast());
+        let d = vld4q_u8(p.add(48).cast());
+        let blue = uint8x16x4_t(a.0, b.0, c.0, d.0);
+        let green = uint8x16x4_t(a.1, b.1, c.1, d.1);
+        let red = uint8x16x4_t(a.2, b.2, c.2, d.2);
+        let [b, g, r, alpha] = lut[64].to_le_bytes().map(|v| vdupq_n_u8(v));
+        for (dst, src) in out.iter_mut().zip(input) {
+            let x = vld1q_u8(src.as_ptr());
+            // TBX keeps the backdrop in lanes outside the 64-entry table.
+            let pixels = uint8x16x4_t(
+                vqtbx4q_u8(b, blue, x),
+                vqtbx4q_u8(g, green, x),
+                vqtbx4q_u8(r, red, x),
+                alpha,
+            );
+            vst4q_u8(dst.as_mut_ptr().cast(), pixels);
+        }
+    }
+    for (dst, &index) in tail.iter_mut().zip(rest) {
+        *dst = lut[index as usize];
+    }
+}
+
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+)))]
+#[inline(always)]
+pub(crate) fn expand(frame: &mut [u32], indices: &[u8], lut: &[u32; 256]) {
+    let (frame8, frame_rest) = frame.as_chunks_mut::<8>();
+    let (top8, top_rest) = indices.as_chunks::<8>();
+    for (dst, t) in frame8.iter_mut().zip(top8) {
+        *dst = t.map(|t| lut[t as usize]);
+    }
+    for (dst, &t) in frame_rest.iter_mut().zip(top_rest) {
+        *dst = lut[t as usize];
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn palette_expansion_matches_scalar_lookup() {
+    for alpha in [0, 0xff00_0000] {
+        let lut = std::array::from_fn(|i| alpha | ((i as u32 * 0x357ad) & 0xff_ffff));
+        let input: [u8; 320] = std::array::from_fn(|i| (i % 65) as u8);
+        for n in [0, 1, 15, 16, 17, 256, 319, 320] {
+            let mut buf = [0u32; 322];
+            expand(&mut buf[1..n + 1], &input[..n], &lut);
+            assert_eq!(&buf[1..n + 1], &input.map(|x| lut[x as usize])[..n]);
+            assert_eq!((buf[0], buf[n + 1]), (0, 0));
+        }
+    }
+}

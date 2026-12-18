@@ -1668,3 +1668,105 @@ fn a_status_read_on_the_line_boundary_cancels_the_line_interrupt() {
         assert_eq!(m.hw.ram[0], taken as u8, "first instruction {first:02x?}");
     }
 }
+
+#[test]
+fn read_only_polls_replay_every_instruction_boundary_until_irq() {
+    // LD A,($c001), OR A, JR Z back. Each pass is 29 T-states.
+    let mut rom = vec![0u8; 0x8000];
+    rom[..6].copy_from_slice(&[0x3a, 1, 0xc0, 0xb7, 0x28, 0xfa]);
+    let mut fast = Sms::new(Model::GameGear, &rom, false).unwrap();
+    fast.z80.iff1 = true;
+    fast.z80.r = 0xf9;
+    for _ in 0..3 {
+        fast.z80.step(&mut fast.hw);
+    }
+    let mut slow = fast.clone();
+    let mut idle = idle::Idle::default();
+    for ticks in [29, 1, 16, 227, 213, 228, 200, 228, 201, 228] {
+        let mut total = 0;
+        while total < ticks {
+            total += slow.z80.step(&mut slow.hw);
+        }
+        assert_eq!(idle.run(&mut fast.z80, &mut fast.hw, ticks), total);
+        assert_eq!(fast.hw.bus, slow.hw.bus);
+        assert_eq!(fast.hw.last_fetch, slow.hw.last_fetch);
+        assert!(fast.save_state() == slow.save_state());
+    }
+    fast.hw.vdp_irq = true;
+    assert_eq!(idle.run(&mut fast.z80, &mut fast.hw, 228), 0);
+    assert_eq!(fast.z80.step(&mut fast.hw), 13);
+    assert_eq!(fast.z80.pc, 0x38);
+}
+
+#[test]
+fn poll_probe_never_commits_writes_ports_or_refresh_reads() {
+    for code in [
+        &[0x32, 0, 0xc0][..], // LD ($c000),A
+        &[0xd3, 0x7f],        // OUT (PSG),A
+        &[0xdb, 0xbf],        // IN A,(VDP status)
+        &[0xed, 0x5f],        // LD A,R
+        &[0xed, 0x4f],        // LD R,A
+    ] {
+        let mut rom = vec![0; 0x8000];
+        rom[..code.len()].copy_from_slice(code);
+        rom[code.len()..code.len() + 2]
+            .copy_from_slice(&[0x18, 0u8.wrapping_sub(code.len() as u8 + 2)]);
+        let mut m = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+        m.hw.vdp.set_frame_flag();
+        m.hw.last_fetch = 0x18;
+        m.hw.bus = rom[code.len() + 1];
+        let state = m.save_state();
+        assert_eq!(idle::Idle::default().run(&mut m.z80, &mut m.hw, 228), 0);
+        assert!(state == m.save_state());
+        assert!(m.hw.audio_write.is_none());
+    }
+}
+
+#[test]
+fn read_only_loops_match_single_steps_with_pause_and_line_interrupts() {
+    let mut rom = vec![0u8; 0x8000];
+    // EI, LD HL,$c001, BIT 0,(HL), JR Z back to BIT
+    rom[..8].copy_from_slice(&[0xfb, 0x21, 1, 0xc0, 0xcb, 0x46, 0x28, 0xfc]);
+    rom[0x38..0x3e].copy_from_slice(&[0xdb, 0xbf, 0x0c, 0xfb, 0xed, 0x4d]);
+    rom[0x66..0x69].copy_from_slice(&[0x14, 0xed, 0x45]);
+    for model in [Model::MasterSystem, Model::GameGear, Model::Sg1000] {
+        let mut fast = Sms::new(model, &rom, false).unwrap();
+        fast.hw.vdp.regs[0] |= 0x10;
+        fast.hw.vdp.regs[1] |= 0x20;
+        fast.hw.vdp.regs[10] = 15;
+        let mut slow = fast.clone();
+        for frame in 0..5 {
+            fast.hw.buttons[0] = if frame == 2 { button::START } else { 0 };
+            slow.hw.buttons[0] = fast.hw.buttons[0];
+            fast.run_frame();
+            slow.run_lines::<false>();
+            assert!(fast.save_state() == slow.save_state(), "{model:?} {frame}");
+            assert_eq!(fast.audio, slow.audio);
+            assert!(fast.hw.vdp.frame == slow.hw.vdp.frame);
+        }
+    }
+}
+
+#[test]
+fn sound_batching_preserves_edges_and_filter_history() {
+    for model in [Model::MasterSystem, Model::GameGear, Model::Sg1000] {
+        let mut batched = Sms::new(model, SMS, false).unwrap();
+        batched.set_fm(Some(true));
+        let mut split = batched.clone();
+        for (n, v) in [0x81, 0, 0x90, 0xe7, 0xf0, 0x9f, 0xff, 0xa3, 0x08, 0xb0]
+            .into_iter()
+            .enumerate()
+        {
+            batched.hw.psg.write(v);
+            split.hw.psg.write(v);
+            let ticks = 6001 + n as u32;
+            batched.clock_audio(ticks);
+            for _ in 0..ticks / 228 {
+                split.clock_audio(228);
+            }
+            split.clock_audio(ticks % 228);
+            assert_eq!(batched.audio, split.audio);
+            assert!(batched.save_state() == split.save_state());
+        }
+    }
+}

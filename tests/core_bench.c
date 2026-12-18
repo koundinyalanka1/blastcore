@@ -10,7 +10,8 @@
  * otherwise idle machine. DETAIL=1 appends median and p95 frame times for
  * the video-on pass. CPU_TIME=1 measures process CPU time instead of wall
  * time. FMT=rgb565 requests 16-bit video. PAIR=other.so compares the two
- * video-on passes in alternating order, without the other measurements.
+ * video-on passes in alternating order. DETAIL=1 also reports each core's
+ * median, p95 and p99 in paired mode.
  * Optional, outside the baseline.
  */
 #include <dlfcn.h>
@@ -120,9 +121,11 @@ static void controls(unsigned i) {
 /* Alternate which core runs first for each frame, including the warmup.
  * Time only retro_run. Both cores receive the same input, including while
  * timing. The paired mode compares execution cost, not output accuracy. */
-static int compare_runs(struct core a, struct core b, int frames) {
+static int compare_runs(struct core a, struct core b, int frames, bool detail) {
     struct core cores[2] = {a, b};
     double total[2] = {0};
+    double *times = detail ? calloc((size_t)frames, 2 * sizeof *times) : NULL;
+    if (detail && !times) { perror("frame times"); return 2; }
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < frames; i++) {
             controls((unsigned)pass * (unsigned)frames + (unsigned)i);
@@ -130,18 +133,34 @@ static int compare_runs(struct core a, struct core b, int frames) {
                 int k = (i & 1) ^ j;
                 double start = pass ? now() : 0;
                 cores[k].run();
-                if (pass) total[k] += now() - start;
+                if (pass) {
+                    double elapsed = now() - start;
+                    total[k] += elapsed;
+                    if (detail) times[(size_t)k * frames + i] = elapsed * 1e3;
+                }
             }
         }
     }
     if (null_frames || total[0] <= 0 || total[1] <= 0) {
         fprintf(stderr, "invalid comparison: skipped frames or missing timing\n");
+        free(times);
         return 1;
     }
-    printf("frames %d  first %.5f ms  second %.5f ms  change %+.2f%%  %s time\n",
+    printf("frames %d  first %.5f ms  second %.5f ms  change %+.2f%%  %s time",
            frames, total[0] * 1e3 / frames, total[1] * 1e3 / frames,
            (total[1] / total[0] - 1) * 100,
            bench_clock == CLOCK_PROCESS_CPUTIME_ID ? "CPU" : "wall");
+    if (detail) {
+        for (int k = 0; k < 2; k++) {
+            double *t = times + (size_t)k * frames;
+            qsort(t, (size_t)frames, sizeof *t, compare_times);
+            printf("  %s median %.5f ms p95 %.5f ms p99 %.5f ms",
+                   k ? "second" : "first", (t[(frames - 1) / 2] + t[frames / 2]) / 2,
+                   t[frames - 1 - frames / 20], t[frames - 1 - frames / 100]);
+        }
+    }
+    putchar('\n');
+    free(times);
     return 0;
 }
 
@@ -170,7 +189,7 @@ int main(int argc, char **argv) {
     const char *pair = getenv("PAIR");
     if (pair && *pair) {
         struct core other = open_core(pair, &game, c.run);
-        return compare_runs(c, other, frames);
+        return compare_runs(c, other, frames, detail);
     }
     double *times = detail ? calloc((size_t)frames, sizeof *times) : NULL;
     if (detail && !times) return 2;

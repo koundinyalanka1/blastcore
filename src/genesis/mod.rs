@@ -342,21 +342,25 @@ impl Hw {
     /// `psg_update`), band-limited into each output sample.
     fn psg_to(&mut self, t: u32) {
         let s = &mut self.snd;
+        // Producing a sample does not advance the PSG counters. Only
+        // recompute the next edge after a counter has actually expired.
+        let mut quiet = self.psg.next_edge() - 1;
+        let mut edge = s.psg_next + quiet * PSG_DIV;
         loop {
-            // The next tick on which a PSG counter expires; the ticks before
-            // it just count down (`Psg::skip`) and change no output.
-            let quiet = self.psg.next_edge() - 1;
-            let edge = s.psg_next + quiet * PSG_DIV;
             if s.psg_end <= edge && s.psg_end <= t {
                 s.psg_out.push_back(s.psg_blip.step());
                 s.psg_end += YM_DIV;
             } else if edge < t && edge < s.psg_end {
                 let frac = YM_DIV.saturating_sub(s.psg_end - edge);
-                self.psg.skip(quiet);
+                if quiet != 0 {
+                    self.psg.skip(quiet);
+                }
                 self.psg.tick();
                 let (l, r) = self.psg.output();
                 s.psg_blip.set(psg::to_mix(l), psg::to_mix(r), frac, YM_DIV);
                 s.psg_next = edge + PSG_DIV;
+                quiet = self.psg.next_edge() - 1;
+                edge = s.psg_next + quiet * PSG_DIV;
             } else {
                 break;
             }
@@ -1913,6 +1917,10 @@ impl Genesis {
                     self.hw.z80_dma_wait = self.hw.vdp.mem_dma_active();
                 }
             }
+            if line == 0 && !self.hw.vdp.skip_render {
+                let vdp = &mut self.hw.vdp;
+                vdp.background.begin(&vdp.vram[..], 512);
+            }
             // Like GPGX, the line is drawn after its DMA chunk.
             self.hw.vdp.draw_active_line();
             let before = self.hw.vdp.ipl();
@@ -1944,6 +1952,7 @@ impl Genesis {
             }
             self.mix_audio(self.hw.frame_mclk + LINE_MCLK);
         }
+        self.hw.vdp.background.end();
         #[cfg(feature = "gpgx-parity")]
         self.hw.snd.gpgx_slip(total as u32 * LINE_MCLK);
         self.hw.snd.rebase(total as u32 * LINE_MCLK);

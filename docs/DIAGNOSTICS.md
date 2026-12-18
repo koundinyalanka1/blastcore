@@ -447,6 +447,38 @@ FMT=rgb565 CPU_TIME=1 PAIR=target/before.so \
   target/core_bench target/release/libblastcore.so rom.bin 1200
 ```
 
+### Paired timing on an Android test device
+
+Build the optional harness for the phone's ABI. This example uses Linux,
+NDK API 24 and arm64-v8a. For a 32-bit ARM device use
+`armv7a-linux-androideabi24-clang` and the `armeabi-v7a` libraries.
+
+```sh
+bash scripts/check-mobile.sh android
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
+  -std=gnu11 -O2 -Wall -Wextra tests/core_bench.c -ldl -o target/core_bench_android
+```
+
+On a dedicated test device, put the harness, the two matching-ABI test
+libraries and a permitted local test cartridge in a private test directory
+under `/data/local/tmp`. For example, with the files named as below, run
+from that directory in an ADB shell. The candidate comes from
+`target/mobile/android/arm64-v8a/libblastcore_libretro_android.so`. Keep
+the test loader, reference core and test content outside app packages.
+
+```sh
+DETAIL=1 PAIR=./candidate.so ./core_bench_android ./reference.so ./test.gg 3000
+DETAIL=1 PAIR=./reference.so ./core_bench_android ./candidate.so ./test.gg 3000
+```
+
+Compare the mean, median, p95 and p99 per core in milliseconds. Repeat in
+both orders after the device warms up. Record the device, ABI, OS, thermal
+status, core commits, options and pixel format. Use `CPU_TIME=1` for a
+separate CPU comparison. A wall-time pass includes scheduling delays.
+For Sega CD provide the cue sheet, its tracks and the region's BIOS in
+the working directory. Confirm the same gameplay scene on both cores.
+Check frame pacing, audio underruns and power in the signed app separately.
+
 ### Counting ARM instructions (`scripts/arm-count.sh`)
 
 The low-end phones and TV boxes RetroPal targets have in-order ARM cores,
@@ -468,7 +500,13 @@ second per frame. Linux only; it needs `qemu-user`, the NDK (`NDK`, else
 sudo apt-get install qemu-user
 NDK=~/Android/Sdk/ndk/<version> BASE=HEAD~1 bash scripts/arm-count.sh rom.gg 300 20
 ARCH=a32 NDK=~/Android/Sdk/ndk/<version> bash scripts/arm-count.sh rom.bin
+SETTLE=12 BASE=HEAD~1 bash scripts/arm-count.sh rom.gg 1200 36
 ```
+
+`SETTLE` defaults to zero. The last example restores the state at frame
+1200, runs 12 uncounted frames with continuing input to refill derived
+caches, then measures frames 1212–1247. Measure both immediate and warmed
+windows when changing how save states rebuild the renderer.
 
 `ARCH=host` counts this host's instructions instead, with a native build
 under callgrind (`valgrind`, a few frames a second), which suits a check of

@@ -9,7 +9,9 @@
 # tests/arm_count.c statically with the NDK's clang, runs `warm` frames
 # (default 3000) of core_bench's controller script and saves a state there,
 # then counts the instructions of the next `frames` frames (default 30) from
-# that state with qemu's in_asm and exec logs (tests/tb_count.c). Counting
+# that state with qemu's in_asm and exec logs (tests/tb_count.c). SETTLE
+# advances both builds by this many uncounted frames after loading the
+# state (default 0), using the same ongoing input script. Counting
 # runs at about a second per frame. ARCH=host counts this host's
 # instructions instead, with a native build under callgrind (a few frames a
 # second).
@@ -27,6 +29,12 @@ cd "$(dirname "$0")/.."
 rom=${1:?usage: scripts/arm-count.sh <rom> [warm] [frames]}
 warm=${2:-3000}
 frames=${3:-30}
+settle=${SETTLE:-0}
+for value in "$warm" "$frames" "$settle"; do
+  [[ $value =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "arm-count: invalid frame count: $value" >&2; exit 2; }
+done
+(( frames > 0 )) || { echo "arm-count: frames must be positive" >&2; exit 2; }
+start=$((warm + settle))
 arch=${ARCH:-a64}
 case $arch in
   a64) target=aarch64-linux-android clang=aarch64-linux-android24-clang qemu=qemu-aarch64 ;;
@@ -83,11 +91,11 @@ count() {
   local out
   if [ "$arch" = host ]; then
     valgrind --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file="$tmp/cg" \
-      "$1" "$rom" "$warm" "$2" "$frames" >/dev/null 2>"$tmp/cg.err" ||
+      "$1" "$rom" "$warm" "$2" "$frames" "$settle" >/dev/null 2>"$tmp/cg.err" ||
       { echo "arm-count: callgrind failed: $(tail -3 "$tmp/cg.err")" >&2; exit 1; }
     out="total $(grep -E '^(summary|totals):' "$tmp/cg" | head -1 | awk '{print $2}')"
   else
-    out=$("$qemu" -d in_asm,exec,nochain -D /dev/fd/3 "$1" "$rom" "$warm" "$2" "$frames" \
+    out=$("$qemu" -d in_asm,exec,nochain -D /dev/fd/3 "$1" "$rom" "$warm" "$2" "$frames" "$settle" \
       3>&1 1>/dev/null | "$tmp/tb_count" arm_count_mark "$arch") ||
       { echo "arm-count: counting failed: $out" >&2; exit 1; }
   fi
@@ -102,7 +110,8 @@ new=$(count "$dir/arm_count-new-$arch" "$tmp/new-$key.state")
 name=$(basename "$rom")
 if [ -n "${BASE:-}" ]; then
   base=$(git rev-parse --verify "$BASE^{commit}")
-  old=$dir/arm_count-${base:0:12}-$arch
+  # A cached executable must support the same arguments as the current harness.
+  old=$dir/arm_count-${base:0:12}-$arch-$(cksum < tests/arm_count.c | awk '{print $1}')
   # One run at a time builds a base revision.
   exec 9>"$dir/base.lock"
   flock 9
@@ -114,9 +123,9 @@ if [ -n "${BASE:-}" ]; then
   fi
   flock -u 9
   was=$(count "$old" "$dir/${base:0:12}-$key.state")
-  awk -v n="$name" -v a="$arch" -v w="$warm" -v f="$frames" -v b="${base:0:12}" -v o="$was" -v c="$new" \
+  awk -v n="$name" -v a="$arch" -v w="$start" -v f="$frames" -v b="${base:0:12}" -v o="$was" -v c="$new" \
     'BEGIN { printf "%s %s frames %d-%d: %s %d, this tree %d instructions per frame (%+.2f%%)\n",
              n, a, w, w + f - 1, b, o, c, (c / o - 1) * 100 }'
 else
-  echo "$name $arch frames $warm-$((warm + frames - 1)): $new instructions per frame"
+  echo "$name $arch frames $start-$((start + frames - 1)): $new instructions per frame"
 fi

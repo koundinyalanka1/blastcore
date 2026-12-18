@@ -3,12 +3,13 @@
  * under callgrind). The core is linked in as a static library, so the
  * program needs no dynamic linker and runs as it is under qemu-aarch64 or
  * qemu-arm.
- * Usage: arm_count rom warm state [frames]
+ * Usage: arm_count rom warm state [frames] [settle]
  * Without the state file, runs `warm` frames from power-on under core_bench's
  * controller script and saves the state there. With it, loads it and runs
  * `frames` frames (default 30) more of the script in arm_count_window,
  * between two calls of arm_count_mark, the markers tests/tb_count.c counts
- * between; callgrind collects inside arm_count_window.
+ * between; callgrind collects inside arm_count_window. Optional settle
+ * frames after the load rebuild derived caches outside the measured window.
  * XRGB8888 video, as RetroPal asks for; FMT=rgb565 asks for 16-bit video.
  * Optional, outside the baseline.
  */
@@ -84,7 +85,7 @@ static void *slurp(const char *path, size_t *len) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: %s rom warm state [frames]\n", argv[0]); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: %s rom warm state [frames] [settle]\n", argv[0]); return 2; }
     if (getenv("FMT") && !strcmp(getenv("FMT"), "rgb565")) want_format = 2;
     size_t len;
     void *rom = slurp(argv[1], &len);
@@ -114,6 +115,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (got != size || !retro_unserialize(state, got)) { fprintf(stderr, "cannot load %s\n", argv[3]); return 2; }
-    arm_count_window(warm, frames);
+    long settle = argc > 5 ? strtol(argv[5], NULL, 10) : 0;
+    for (long i = 0; i < settle; i++) { controls((unsigned)(warm + i)); retro_run(); }
+    arm_count_window(warm + settle, frames);
     return 0;
 }
