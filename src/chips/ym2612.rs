@@ -238,6 +238,10 @@ struct Ch {
     levels: [u16; 4],
     silent: bool,
     running: bool,
+    // All four envelope periods are powers of two. Once a tick has
+    // checked transitions, the fastest operator bounds the next tick
+    // that can change anything. Zero forces a fresh check.
+    eg_mask: u32,
 }
 
 impl Ch {
@@ -252,6 +256,7 @@ impl Ch {
         }
         self.silent = self.levels.iter().all(|&att| att >= 0x340);
         self.running = self.ops.iter().any(|o| o.eg != Eg::Off);
+        self.eg_mask = if self.running { 0 } else { u32::MAX };
     }
 }
 
@@ -283,10 +288,7 @@ pub struct Ym2612 {
     dac: u8,
     dac_on: bool,
     /// Each operator's phase increment without LFO vibrato, as the
-    /// registers give it; worked out again at the next sample after a write
-    /// to its channel's registers, a reset or a state load. Not saved. Apart
-    /// from the key codes, as `pm_incs` is: a sample reads a channel's four
-    /// increments in one piece either way.
+    /// registers give it. Refreshed on writes, reset and state load.
     incs: [[u32; 4]; 6],
     /// Each operator's key code, worked out with `incs`. Not saved.
     kcs: [[u8; 4]; 6],
@@ -300,11 +302,10 @@ pub struct Ym2612 {
     /// Whether any operator has SSG-EG on, worked out with `incs`. Not
     /// saved.
     ssg_on: bool,
-    /// Each channel's phase increments with LFO vibrato, for the PMS and
-    /// vibrato step in `pm_key` (PMS times 32 plus the step; 0 for none),
-    /// which they depend on besides what `incs` does. Not saved.
-    pm_incs: [[u32; 4]; 6],
-    pm_key: [u8; 6],
+    /// Increments for the current vibrato step, including the base
+    /// increments for unmodulated channels. All are derived, never saved.
+    active_incs: [[u32; 4]; 6],
+    pm_step: u8,
 }
 
 impl Default for Ym2612 {
@@ -344,8 +345,8 @@ impl Ym2612 {
             rates: [[[0; 4]; 4]; 6],
             freq_stale: 0x3f,
             ssg_on: false,
-            pm_incs: [[0; 4]; 6],
-            pm_key: [0; 6],
+            active_incs: [[0; 4]; 6],
+            pm_step: 0,
         };
         y.reset();
         y
@@ -553,7 +554,10 @@ impl Ym2612 {
                         ch.left = v & 0x80 != 0;
                         ch.right = v & 0x40 != 0;
                         ch.ams = (v >> 4) & 3;
-                        ch.pms = v & 7;
+                        if ch.pms != v & 7 {
+                            ch.pms = v & 7;
+                            self.freq_stale |= 1 << (c + part * 3);
+                        }
                     }
                     _ => {}
                 }
@@ -722,16 +726,18 @@ impl Ym2612 {
 
     fn update_eg(&mut self) {
         for c in 0..6 {
-            if !self.ch[c].running {
+            if self.eg_cnt & self.ch[c].eg_mask != 0 {
                 continue;
             }
             let mut changed = false;
+            let mut fastest = 0u8;
             for s in 0..4 {
                 let o = &mut self.ch[c].ops[s];
                 if o.eg == Eg::Off {
                     continue;
                 }
                 let r = self.rates[c][s][o.eg as usize & 3];
+                let phase = o.eg;
                 let inc = Self::eg_inc(self.eg_cnt, r);
                 changed |= inc != 0;
                 // Levels never pass 0x3ff, so a step of 0 leaves the level
@@ -772,9 +778,16 @@ impl Ym2612 {
                     }
                     Eg::Off => {}
                 }
+                // A new phase may use a faster rate or transition even
+                // with a zero increment, so check it on the very next tick.
+                fastest = if phase == o.eg { fastest.max(r) } else { 63 };
             }
+            let ch = &mut self.ch[c];
             if changed {
-                self.ch[c].refresh_levels();
+                ch.refresh_levels();
+            }
+            if ch.running {
+                ch.eg_mask = (1 << 11u32.saturating_sub(u32::from(fastest >> 2))) - 1;
             }
         }
     }
@@ -823,7 +836,15 @@ impl Ym2612 {
         // Hardware AM waveform: 126 -> 0 -> 126 (held at 126 when LFO is off).
         let s = self.lfo_step as u32;
         let am_wave = if s < 64 { (s ^ 63) << 1 } else { (s & 63) << 1 };
-        let pm_step = (self.lfo_step >> 2) as usize & 31;
+        let pm_step = self.lfo_step >> 2;
+        if pm_step != self.pm_step {
+            self.pm_step = pm_step;
+            for c in 0..6 {
+                if self.ch[c].pms != 0 {
+                    self.refresh_pm(c);
+                }
+            }
+        }
 
         // 2. Compute channel outputs (and advance operator phases).
         let t = tables();
@@ -863,19 +884,7 @@ impl Ym2612 {
             if c == 5 && self.dac_on {
                 continue;
             }
-            let pms = self.ch[c].pms;
-            let incs = if pms != 0 {
-                // A vibrato step lasts four LFO steps, 20 samples or more:
-                // work the increments out again only when it or PMS has
-                // changed.
-                let key = pms << 5 | pm_step as u8;
-                if self.pm_key[c] != key {
-                    self.refresh_pm(c, key);
-                }
-                self.pm_incs[c]
-            } else {
-                self.incs[c]
-            };
+            let incs = self.active_incs[c];
             for (phase, inc) in self.ch[c].phases.iter_mut().zip(incs) {
                 *phase = (*phase + inc) & 0xfffff;
             }
@@ -925,7 +934,9 @@ impl Ym2612 {
             if self.freq_stale & 1 << c == 0 {
                 continue;
             }
-            self.pm_key[c] = 0;
+            if self.ch[c].running {
+                self.ch[c].eg_mask = 0;
+            }
             // Each slot's F-number and key code once, and its rates one by
             // one: left to LLVM, how it built this loop moved with code
             // elsewhere in the crate.
@@ -942,22 +953,26 @@ impl Ym2612 {
                     Self::rate(o.rr * 2 + 1, kc, o.ks),
                 ];
             }
+            if self.ch[c].pms == 0 {
+                self.active_incs[c] = self.incs[c];
+            } else {
+                self.refresh_pm(c);
+            }
         }
         self.freq_stale = 0;
         self.ssg_on = self.ch.iter().flat_map(|c| &c.ops).any(|o| o.ssg & 8 != 0);
     }
 
-    /// Works out channel `c`'s phase increments with vibrato for the PMS and
-    /// vibrato step in `key`.
+    /// A vibrato step lasts at least 20 samples. Only the step
+    /// transition or a register write changes these four increments.
     #[inline(never)]
-    fn refresh_pm(&mut self, c: usize, key: u8) {
-        let (pms, pm_step) = (usize::from(key >> 5), usize::from(key & 31));
-        self.pm_incs[c] = std::array::from_fn(|slot| {
+    fn refresh_pm(&mut self, c: usize) {
+        let key = usize::from(self.ch[c].pms << 5 | self.pm_step);
+        self.active_incs[c] = std::array::from_fn(|slot| {
             let fnum = self.op_freq(c, slot).0;
-            let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + pms * 32 + pm_step;
+            let idx = (((fnum as usize) >> 4) & 0x7f) * 256 + key;
             self.phase_inc(c, slot, LFO_PM[idx] as i32)
         });
-        self.pm_key[c] = key;
     }
 
     fn channel(&mut self, t: &Tables, c: usize, am_wave: u32) -> i32 {
@@ -1388,9 +1403,9 @@ mod tests {
                 // The increments with vibrato that sample used; the DAC's
                 // channel holds.
                 let dac = c == 5 && y.dac_on;
-                let pms = if dac { 0 } else { y.ch[c].pms };
+                let pms = y.ch[c].pms;
                 if pms != 0 {
-                    assert_eq!(y.pm_key[c], pms << 5 | pm_step as u8, "channel {c}");
+                    assert_eq!(usize::from(y.pm_step), pm_step);
                     vibrato += 1;
                 }
                 for slot in 0..4 {
@@ -1405,8 +1420,8 @@ mod tests {
                     if pms != 0 {
                         let idx = ((fnum as usize >> 4) & 0x7f) * 256 + pms as usize * 32 + pm_step;
                         inc = y.phase_inc(c, slot, LFO_PM[idx] as i32);
-                        assert_eq!(y.pm_incs[c][slot], inc, "channel {c} slot {slot}");
                     }
+                    assert_eq!(y.active_incs[c][slot], inc, "channel {c} slot {slot}");
                     // The phase moved on by that increment, from 0 after an
                     // SSG-EG loop, and is 0 after a CSM key-on.
                     let inc = if dac { 0 } else { inc };
@@ -1607,6 +1622,43 @@ mod tests {
         y.write(1, 0x00);
         y.reset();
         assert_eq!((y.eg_cnt, y.eg_div, y.dac, y.lfo_step), (0, 0, 0x80, 0));
+    }
+
+    #[test]
+    fn masked_envelope_ticks_match_checking_every_operator() {
+        let mut y = Ym2612::new();
+        setup_sine(&mut y);
+        y.write(0, 0x28);
+        y.write(1, 0xf0);
+        let mut full = y.clone();
+        let mut seed = 0x3b63_a4e7u32;
+        for tick in 0..65_536 {
+            if tick % 43 == 0 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let reg = [0x22, 0x28, 0x5c, 0x6c, 0x7c, 0x8c, 0x9c, 0xb4, 0xa0][seed as usize % 9];
+                let value = (seed >> 16) as u8 & if reg == 0x28 { 0xf0 } else { 0xff };
+                for chip in [&mut y, &mut full] {
+                    chip.write(0, reg);
+                    chip.write(1, value);
+                }
+            }
+            if tick % 2047 == 0 {
+                let mut w = StateWriter::new();
+                y.save(&mut w);
+                y.load(&mut StateReader::new(&w.buf));
+            }
+            for ch in &mut full.ch {
+                ch.eg_mask = 0;
+            }
+            assert_eq!(y.clock(), full.clock(), "sample {tick}");
+            for (a, b) in y.ch[0].ops.iter().zip(&full.ch[0].ops) {
+                assert_eq!(
+                    (a.eg, a.att, a.ssgn),
+                    (b.eg, b.att, b.ssgn),
+                    "sample {tick}"
+                );
+            }
+        }
     }
 
     #[test]

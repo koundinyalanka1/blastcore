@@ -81,6 +81,55 @@ struct Obj {
     size: u8,
 }
 
+/// The internal sprite table supplies Y, size and link. Bit n refers to
+/// the nth link visited, so a cyclic list repeats sprites in the same order.
+/// X and pattern attributes still come from live VRAM at evaluation time.
+#[derive(Clone)]
+struct SpriteRows {
+    mode: Option<(bool, bool, bool, usize)>,
+    // A late R5 write can evaluate the line just past the last active one.
+    visible: [[u64; 2]; MAX_H + 1],
+    entries: [(u16, u16, u8); 80],
+}
+
+impl SpriteRows {
+    fn new() -> Self {
+        Self {
+            mode: None,
+            visible: [[0; 2]; MAX_H + 1],
+            entries: [(0, 0, 0); 80],
+        }
+    }
+
+    fn rebuild(&mut self, sat: &[u8; 1024], mode: (bool, bool, bool, usize)) {
+        let (h40, im2, odd, links) = mode;
+        self.visible.fill([0; 2]);
+        let (total, mask) = if h40 { (80, 127) } else { (64, 63) };
+        let mut link = 0usize;
+        for n in 0..total {
+            let [hi, lo, size, next, ..] = sat.as_chunks::<8>().0[link & mask];
+            let y = u16::from_be_bytes([hi, lo]) & if im2 { 0x3ff } else { 0x1ff };
+            self.entries[n] = (link as u16 * 8, y, size & 15);
+            // In IM2 a field visits every other row. Both fields display
+            // exactly eight lines per cell, starting on the first matching row.
+            let first = if im2 { (y + u16::from(!odd)) / 2 } else { y } as usize;
+            let end = first + ((size & 3) as usize + 1) * 8;
+            let start = first.saturating_sub(128);
+            let stop = end.saturating_sub(128).min(MAX_H + 1);
+            if start < stop {
+                for bits in &mut self.visible[start..stop] {
+                    bits[n >> 6] |= 1u64 << (n & 63);
+                }
+            }
+            link = (next & 0x7f) as usize;
+            if link == 0 || link >= links {
+                break;
+            }
+        }
+        self.mode = Some(mode);
+    }
+}
+
 #[derive(Clone)]
 pub struct Vdp {
     pub vram: Box<[u8; 0x10000]>,
@@ -88,6 +137,7 @@ pub struct Vdp {
     /// Internal copy of the sprite table: Y, size and link come from here,
     /// updated only by VRAM writes inside the table (GPGX `sat`).
     sat: Box<[u8; 0x400]>,
+    sprite_rows: Box<SpriteRows>,
     /// Sprites for the next line, found one line ahead (GPGX `obj_info`).
     obj: [[Obj; 20]; 2],
     obj_count: [u8; 2],
@@ -164,9 +214,9 @@ pub struct Vdp {
     pub pal: bool,
     pub line: u16,
     pub frame: Vec<u32>,
-    /// Last rendered active scanline's pre-CRAM pixel indices for palette-only
-    /// HBlank remapping (`bits 0..5` color, `bit 6` backdrop, `bits 7..8` intensity).
-    last_px: [u16; MAX_W],
+    /// Last active scanline before palette lookup, for HBlank remapping.
+    /// Bits 0..5 select a colour (0 for R7), bits 6..7 its intensity.
+    last_px: [u8; MAX_W],
     last_px_line: u16,
     pub width: usize,
     pub height: usize,
@@ -174,7 +224,7 @@ pub struct Vdp {
     /// The 64 CRAM colours per intensity, in the order encoded by
     /// sh_merge (shadow, normal, highlight). Colour zero in each block
     /// is the current backdrop. The byte-indexed lut keeps the normal
-    /// colours with backdrop at 64. Both caches are derived on demand.
+    /// colours with backdrop at 0. Both caches are derived on demand.
     sh_colors: [u32; 256],
     colors_cram: [u16; 64],
     colors_mask: u16,
@@ -204,6 +254,7 @@ impl Vdp {
             background: Default::default(),
             vram: vec![0; 0x10000].into_boxed_slice().try_into().unwrap(),
             sat: vec![0; 0x400].into_boxed_slice().try_into().unwrap(),
+            sprite_rows: Box::new(SpriteRows::new()),
             obj: [[Obj::default(); 20]; 2],
             obj_count: [0; 2],
             sprite_limit: true,
@@ -328,63 +379,61 @@ impl Vdp {
         self.vram[a] = v;
         let mask = if self.h40() { 0x3ff } else { 0x1ff };
         if a & !mask == self.sat_base() {
-            self.sat[a & mask] = v;
+            let byte = &mut self.sat[a & mask];
+            if a & 4 == 0 && *byte != v {
+                self.sprite_rows.mode = None;
+            }
+            *byte = v;
         }
     }
 
     /// Finds the sprites on line `line + 1` (GPGX `parse_satb_m5`).
     fn parse_sprites(&mut self, line: i32) {
         let h40 = self.h40();
-        let (max, default_total, mask) = if h40 {
-            (20, 80, 0x3ff)
-        } else {
-            (16, 64, 0x1ff)
-        };
-        let total = if self.sprite_pixels != 0 {
-            (self.sprite_pixels >> 2) as usize
-        } else {
-            default_total
-        };
-        let (l, ymask, rows) = if self.im2 {
-            ((line + 0x81) * 2 + self.odd as i32, 0x3ff, 16)
-        } else {
-            (line + 0x81, 0x1ff, 8)
-        };
+        let max = if h40 { 20 } else { 16 };
+        let mode = (h40, self.im2, self.im2 && self.odd, self.width / 4);
+        if self.sprite_rows.mode != Some(mode) {
+            self.sprite_rows.rebuild(&self.sat, mode);
+        }
+        let next = (line + 1) as usize;
+        let slot = next & 1;
+        let mut visible = self.sprite_rows.visible[next];
+        // A late display enable shortens the scan to 32 links.
+        if self.sprite_pixels != 0 {
+            visible = [visible[0] & 0xffff_ffff, 0];
+        }
         let base = self.sat_base();
-        let slot = ((line + 1) & 1) as usize;
-        let (mut count, mut extra, mut link) = (0, 0, 0usize);
-        let links = self.width / 4;
-        for _ in 0..total {
-            let e = link * 8;
-            // Each SAT entry is aligned, so its first four bytes always
-            // wrap together. Fetch the link before testing the Y range.
-            let [hi, lo, size, next, ..] = self.sat.as_chunks::<8>().0[(e & mask) >> 3];
-            let y = u16::from_be_bytes([hi, lo]) & ymask;
-            let row = l - y as i32;
-            if (row as u32) < ((size & 3) as u32 + 1) * rows {
+        let l = if self.im2 {
+            (next as u16 + 128) * 2 + self.odd as u16
+        } else {
+            next as u16 + 128
+        };
+        let (mut count, mut extra) = (0, 0);
+        'scan: for (i, mut bits) in visible.into_iter().enumerate() {
+            while bits != 0 {
+                let n = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if count == max {
+                    self.sprite_ovf = true;
+                    if self.sprite_limit || extra == self.extra[slot].len() {
+                        break 'scan;
+                    }
+                }
+                let (offset, y, size) = self.sprite_rows.entries[n];
+                let e = base + offset as usize;
                 let o = Obj {
-                    attr: self.word(base + e + 4),
-                    xpos: self.word(base + e + 6) & 0x1ff,
-                    row: row as u16,
-                    size: size & 15,
+                    attr: self.word(e + 4),
+                    xpos: self.word(e + 6) & 0x1ff,
+                    row: l - y,
+                    size,
                 };
                 if count < max {
                     self.obj[slot][count] = o;
                     count += 1;
                 } else {
-                    self.sprite_ovf = true;
-                    if self.sprite_limit || extra == self.extra[slot].len() {
-                        break;
-                    }
                     self.extra[slot][extra] = o;
                     extra += 1;
                 }
-            }
-            link = (next & 0x7f) as usize;
-            // Fewer entries may be parsed, but a link can still reach the
-            // whole 64- or 80-entry table (GPGX bounds it by the width).
-            if link == 0 || link >= links {
-                break;
             }
         }
         self.obj_count[slot] = count as u8;
@@ -965,7 +1014,7 @@ impl Vdp {
                 return;
             }
             if self.last_px_line == line {
-                self.last_px[from..to].fill(0x200);
+                self.last_px[from..to].fill(0);
                 self.remap_line_pixels(line);
             } else {
                 let row = line as usize * MAX_W;
@@ -981,20 +1030,15 @@ impl Vdp {
         let row = line as usize * MAX_W;
         let mask = self.cram_mask();
         let bgc = self.cram[(self.regs[7] & 0x3f) as usize] & mask;
-        let bg = self.palette[rgb(bgc)];
         for x in 0..self.width {
-            let tag = self.last_px[x];
-            if tag & 0x200 != 0 {
-                self.frame[row + x] = bg;
+            let tag = self.last_px[x] as usize;
+            let index = tag & 63;
+            let c = if index == 0 {
+                bgc
             } else {
-                let c = if tag & 0x40 != 0 {
-                    bgc
-                } else {
-                    self.cram[(tag & 0x3f) as usize] & mask
-                };
-                let mode = ((tag >> 7) & 3) as usize;
-                self.frame[row + x] = self.palette[mode * 512 + rgb(c)];
-            }
+                self.cram[index] & mask
+            };
+            self.frame[row + x] = self.palette[(tag >> 6) * 512 + rgb(c)];
         }
     }
 
@@ -1063,7 +1107,7 @@ impl Vdp {
             // GPGX blanks the visible part of its line buffer.
             #[cfg(feature = "gpgx-parity")]
             self.gpgx_lb[32..32 + w].fill(false);
-            self.last_px[..MAX_W].fill(0x200);
+            self.last_px[..MAX_W].fill(0);
             self.frame[row..row + MAX_W].fill(bg);
             return;
         }
@@ -1108,41 +1152,35 @@ impl Vdp {
         let frame = &mut self.frame[row..row + w];
         let tags = &mut self.last_px[..w];
         if !sh {
+            self.lut[0] = bg;
             #[cfg(target_arch = "arm")]
             {
                 // The 32-bit ARM build cannot assume NEON. Resolve both
                 // priorities and write the pixel and its redraw tag in one pass.
-                self.lut[64] = bg;
                 for x in 0..w {
                     let tag = priority_tag(s[x], a[x], b[x]);
-                    tags[x] = u16::from(tag);
+                    tags[x] = tag;
                     frame[x] = self.lut[tag as usize];
                 }
             }
             #[cfg(not(target_arch = "arm"))]
             {
-                // Separate priority resolution from the palette lookup so the
-                // compiler can process many independent pixels per instruction.
-                // A pixel's tag is its CRAM index, or 64 for the backdrop.
-                let mut top = [0u8; MAX_W];
+                // The ordinary redraw tags are the palette indices. Both
+                // transparent planes select the backdrop in slot zero.
                 let slot = (line & 1) as usize;
                 if self.obj_count[slot] == 0 && (self.sprite_limit || self.extra_count[slot] == 0) {
                     for x in 0..w {
-                        let t = over(a[x], b[x]);
-                        top[x] = if t == 0 { 0x40 } else { t & 63 };
+                        tags[x] = over(a[x], b[x]) & 63;
                     }
                 } else {
                     for x in 0..w {
-                        let t = over(s[x], over(a[x], b[x]));
-                        top[x] = if t == 0 { 0x40 } else { t & 63 };
+                        // Sprite drawing only writes opaque pixels. Empty
+                        // positions are already zero, as is a blank plane.
+                        let planes = over(a[x], b[x]);
+                        tags[x] = opaque_over(s[x], planes) & 63;
                     }
                 }
-                let top = &top[..w];
-                for (tag, &t) in tags.iter_mut().zip(top) {
-                    *tag = t as u16;
-                }
-                self.lut[64] = bg;
-                crate::palette::expand(frame, top, &self.lut);
+                crate::palette::expand(frame, tags, &self.lut);
             }
         } else {
             // Colour zero in each intensity is always the backdrop.
@@ -1162,7 +1200,7 @@ impl Vdp {
         }
         if blank_left {
             let n = w.min(8);
-            tags[..n].fill(0x200);
+            tags[..n].fill(0);
             frame[..n].fill(bg);
         }
     }
@@ -1527,6 +1565,14 @@ impl Vdp {
                         row = reverse_nibbles(row);
                     }
                     let x0 = sx + (cx * 8) as i32;
+                    if row == 0 {
+                        continue;
+                    }
+                    if x0 >= 0 && x0 + 8 <= w {
+                        let dst = &mut out[x0 as usize..x0 as usize + 8];
+                        self.sprite_col |= merge_sprite(dst.try_into().unwrap(), row, bits);
+                        continue;
+                    }
                     for px in 0..8 {
                         let x = x0 + px;
                         let c = (row >> (28 - 4 * px)) as u8 & 15;
@@ -1749,6 +1795,7 @@ impl Vdp {
             self.frame_active = self.active_lines();
         }
         r.bytes_into(&mut self.sat[..]);
+        self.sprite_rows.mode = None;
         for (list, n) in self.obj.iter_mut().zip(&mut self.obj_count) {
             *n = r.u8().min(20);
             for o in list {
@@ -1790,6 +1837,27 @@ fn spread(row: u32) -> u64 {
     (x | x << 4) & 0x0f0f_0f0f_0f0f_0f0f
 }
 
+/// Merge eight visible sprite pixels. Adding 15 sets bit 4 of each
+/// nonzero nibble without carrying between bytes. Palette and priority
+/// apply only to opaque pixels, and the first sprite wins a collision.
+#[inline(always)]
+fn merge_sprite(dst: &mut [u8; 8], row: u32, attr: u8) -> bool {
+    const LOW: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    let pixels = spread(row);
+    let occupied = |x: u64| (((x & LOW) + LOW) >> 4) & ONE;
+    let mask = occupied(pixels);
+    let colors = pixels | (mask * u64::from(attr));
+    let prev = u64::from_be_bytes(*dst);
+    if prev == 0 {
+        *dst = colors.to_be_bytes();
+        return false;
+    }
+    let old = occupied(prev);
+    *dst = (prev | (colors & !(old * 255))).to_be_bytes();
+    mask & old != 0
+}
+
 /// Spread the eight nibbles into separate bytes. Transparent pixels may
 /// carry palette bits: both compositors test just the low nibble for opacity,
 /// and shadow/highlight needs the priority even on transparent pixels.
@@ -1812,11 +1880,13 @@ fn put_cells(out: &mut [u8], row: u32, from: u32, attr: u8) {
 const fn over(front: u8, back: u8) -> u8 {
     let front = if front & 15 == 0 { 0 } else { front };
     let back = if back & 15 == 0 { 0 } else { back };
-    if (front != 0) & (front & 0x40 >= back & 0x40) {
-        front
-    } else {
-        back
-    }
+    opaque_over(front, back)
+}
+
+// With transparent pixels already zeroed, an opaque low-priority
+// colour is 1..63 and an opaque high-priority colour is 65..127.
+const fn opaque_over(front: u8, back: u8) -> u8 {
+    if front > (back & 0x40) { front } else { back }
 }
 
 /// Each 7-bit layer pixel carries priority, palette and colour. The
@@ -1835,7 +1905,7 @@ fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
     };
     let planes = PRIORITY[(a as usize) << 7 | b as usize];
     let top = PRIORITY[(sprite as usize) << 7 | planes as usize];
-    if top == 0 { 64 } else { top & 63 }
+    top & 63
 }
 
 /// Shadow/highlight has additional priority and intensity rules. Index by
@@ -1843,7 +1913,7 @@ fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
 struct LayerTables {
     sh_bg: [u8; 1 << 14],
     sh_merge: [u8; 1 << 15],
-    sh_tag: [u16; 256],
+    sh_tag: [u8; 256],
 }
 
 fn layer_tables() -> &'static LayerTables {
@@ -1857,9 +1927,8 @@ fn layer_tables() -> &'static LayerTables {
         };
         let mut i = 0;
         while i < 192 {
-            let mode = [1u16, 0, 2][i >> 6];
-            let idx = (i & 63) as u16;
-            t.sh_tag[i] = (mode << 7) | if idx == 0 { 64 } else { idx };
+            let mode = [1u8, 0, 2][i >> 6];
+            t.sh_tag[i] = (mode << 6) | (i & 63) as u8;
             i += 1;
         }
         i = 0;
@@ -1918,6 +1987,120 @@ mod sh_tests {
     use super::{layer_tables, over, priority_tag, sh_bg, sh_merge};
 
     #[test]
+    fn sprite_masks_match_the_link_walk_across_modes_and_writes() {
+        let mut v = super::Vdp::new(false);
+        v.width = 320;
+        v.regs[12] = 1;
+        v.regs[5] = 0x78;
+        let base = v.sat_base();
+        // Cycle through links 0, 1, 2, 1, 2, ... including link 64+
+        // in the traversal. Repeated entries must count toward overflow.
+        for (i, y, next) in [(0, 128u16, 1), (1, 131, 2), (2, 138, 1)] {
+            let a = base + i * 8;
+            let [hi, lo] = y.to_be_bytes();
+            for (j, byte) in [hi, lo, 0x0b, next, 0x80, i as u8, 0, 157]
+                .into_iter()
+                .enumerate()
+            {
+                v.vram_write(a + j, byte);
+            }
+        }
+        for trial in 0..24 {
+            v.im2 = trial & 1 != 0;
+            v.odd = trial & 2 != 0;
+            v.regs[12] = u8::from(trial & 4 == 0);
+            v.sprite_limit = trial & 8 != 0;
+            v.width = if trial & 16 == 0 { 320 } else { 256 };
+            let h40 = v.h40();
+            let max = if h40 { 20 } else { 16 };
+            for n in 0..=240usize {
+                v.sprite_pixels = if n % 5 == 0 { 128 } else { 0 };
+                if n % 33 == 0 {
+                    let y = ((128 + n as u16) << v.im2 as u32) + 1;
+                    for (j, byte) in y.to_be_bytes().into_iter().enumerate() {
+                        v.vram_write(base + 8 + j, byte);
+                    }
+                }
+                v.vram_write(base + 15, n as u8);
+                v.sprite_ovf = false;
+                v.parse_sprites(n as i32 - 1);
+                let total = if v.sprite_pixels != 0 {
+                    32
+                } else if h40 {
+                    80
+                } else {
+                    64
+                };
+                let mut expected = Vec::new();
+                let mut link = 0usize;
+                for _ in 0..total {
+                    let e = link * 8;
+                    let a = e & if h40 { 1023 } else { 511 };
+                    let y = u16::from_be_bytes([v.sat[a], v.sat[a + 1]]);
+                    let size = v.sat[a + 2] & 15;
+                    let (l, y, rows) = if v.im2 {
+                        (2 * (n + 128) + usize::from(v.odd), y & 1023, 16)
+                    } else {
+                        (n + 128, y & 511, 8)
+                    };
+                    let row = (l as u16).wrapping_sub(y);
+                    if row < rows * u16::from((size & 3) + 1) {
+                        expected.push((
+                            v.word(base + e + 4),
+                            v.word(base + e + 6) & 511,
+                            row,
+                            size,
+                        ));
+                    }
+                    link = usize::from(v.sat[a + 3] & 127);
+                    if link == 0 || link >= v.width / 4 {
+                        break;
+                    }
+                }
+                let slot = n & 1;
+                assert_eq!(v.sprite_ovf, expected.len() > max);
+                assert_eq!(v.obj_count[slot] as usize, expected.len().min(max));
+                if v.sprite_limit {
+                    expected.truncate(max);
+                }
+                let actual: Vec<_> = v.obj[slot][..v.obj_count[slot] as usize]
+                    .iter()
+                    .chain(&v.extra[slot][..v.extra_count[slot] as usize])
+                    .map(|o| (o.attr, o.xpos, o.row, o.size))
+                    .collect();
+                assert_eq!(actual, expected, "trial {trial} row {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_sprite_merge_matches_individual_pixels() {
+        for incoming in 0..=255u32 {
+            for front in 0..=255u32 {
+                let mut row = 0;
+                let mut expected = [0u8; 8];
+                for (i, pixel) in expected.iter_mut().enumerate() {
+                    if incoming & (1 << i) != 0 {
+                        row |= (i as u32 + 8) << (28 - 4 * i);
+                    }
+                    if front & (1 << i) != 0 {
+                        *pixel = 0x21 + i as u8;
+                    }
+                }
+                let mut actual = expected;
+                let hit = super::merge_sprite(&mut actual, row, 0x70);
+                for (i, pixel) in expected.iter_mut().enumerate() {
+                    if *pixel == 0 && incoming & (1 << i) != 0 {
+                        *pixel = 0x78 + i as u8;
+                    }
+                }
+                assert_eq!(actual, expected);
+                assert_eq!(hit, incoming & front != 0);
+            }
+        }
+    }
+
+    #[test]
     fn cell_rows_and_clipped_edges_follow_nibble_order() {
         for attr in (0..128).step_by(16) {
             for row in [0, 0x0123_4567, 0x89ab_cdef, 0xfe10_7a08, u32::MAX] {
@@ -1956,7 +2139,7 @@ mod sh_tests {
             for a in 0..0x80u8 {
                 for b in 0..0x80u8 {
                     let top = over(s, over(a, b));
-                    assert_eq!(priority_tag(s, a, b), if top == 0 { 64 } else { top & 63 });
+                    assert_eq!(priority_tag(s, a, b), top & 63);
                     assert_eq!(top, chain(s, a, b), "s={s:02x} a={a:02x} b={b:02x}");
                 }
                 let bg = sh_bg(s, a);

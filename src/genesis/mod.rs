@@ -423,7 +423,8 @@ impl Hw {
                 let end = self.line_cycle + crate::cpu::m68000::base_cycles(self.op) * 7;
                 // Unused bits return the prefetched word at the 68000 PC.
                 let pc = self.pc & 0xff_fffe;
-                let pre = (self.peek(pc) as u16) << 8 | self.peek(pc + 1) as u16;
+                // Only D15..D10 come from the prefetch. Peeking has no bus effects.
+                let pre = (self.peek(pc) as u16) << 8;
                 self.vdp.read_status(end, false) & 0x3ff | pre & 0xfc00
             }
             4 => self.vdp.read_status(cycle, false) & 0x3ff | 0xfc00,
@@ -1603,9 +1604,10 @@ impl Genesis {
             return None;
         }
         self.hw.irq_delaying = false;
+        let mut ipl = self.hw.vdp.ipl();
+        self.cpu.ipl = ipl;
         loop {
-            let ipl = self.hw.vdp.ipl();
-            self.cpu.ipl = ipl;
+            debug_assert_eq!(ipl, self.hw.vdp.ipl());
             if !self.cpu.next_is_instruction() {
                 return None;
             }
@@ -1649,6 +1651,13 @@ impl Genesis {
             }
             if self.hw.irq_hold.is_some() {
                 return None;
+            }
+            // Only VDP control writes can raise the level within this
+            // loop. Both paths out (irq_mid, irq_hold) were checked above.
+            // A write can also silence an already asserted interrupt.
+            if ipl != 0 {
+                ipl = self.hw.vdp.ipl();
+                self.cpu.ipl = ipl;
             }
         }
     }
@@ -1870,8 +1879,7 @@ impl Genesis {
             };
             let (l, r) = add(mix, cd);
             let (l, r) = self.hp.output(l, r);
-            self.audio.push(l);
-            self.audio.push(r);
+            self.audio.extend_from_slice(&[l, r]);
         }
     }
 

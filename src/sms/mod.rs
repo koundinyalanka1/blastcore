@@ -1799,8 +1799,7 @@ impl Sms {
                     }
                     self.fm_sum = 0;
                     let (ol, or) = self.hp.output(l, r);
-                    self.audio.push(ol);
-                    self.audio.push(or);
+                    self.audio.extend_from_slice(&[ol, or]);
                 }
                 if !FM && repeated != 0 {
                     let (l, r) = self.psg_blip.advance_flat(repeated as usize);
@@ -1808,8 +1807,7 @@ impl Sms {
                     self.fm_delay.advance_silence(repeated as usize);
                     for _ in 0..repeated {
                         let (ol, or) = self.hp.output(l, r);
-                        self.audio.push(ol);
-                        self.audio.push(or);
+                        self.audio.extend_from_slice(&[ol, or]);
                     }
                 }
             }

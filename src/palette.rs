@@ -1,6 +1,6 @@
-//! Convert an indexed scanline to 32-bit pixels. Both VDPs use indices
-//! 0..=63 for colours and 64 for the backdrop. The high byte is constant
-//! within a palette (0xff on Mega Drive and 0 on the 8-bit VDPs).
+//! Convert an indexed scanline to 32-bit pixels. The Mega Drive uses
+//! indices 0..=63 with its backdrop at 0. The 8-bit VDPs also use 64 for
+//! the backdrop. Entries 0..=63 share their high byte (0xff or 0).
 
 #[cfg(all(
     target_arch = "aarch64",
@@ -25,7 +25,10 @@ pub(crate) fn expand(frame: &mut [u32], indices: &[u8], lut: &[u32; 256]) {
         let blue = uint8x16x4_t(a.0, b.0, c.0, d.0);
         let green = uint8x16x4_t(a.1, b.1, c.1, d.1);
         let red = uint8x16x4_t(a.2, b.2, c.2, d.2);
-        let [b, g, r, alpha] = lut[64].to_le_bytes().map(|v| vdupq_n_u8(v));
+        // The first 16 palette entries supply the constant high byte.
+        // Slot 64 may be unused on the Mega Drive.
+        let alpha = a.3;
+        let [b, g, r, _] = lut[64].to_le_bytes().map(|v| vdupq_n_u8(v));
         for (dst, src) in out.iter_mut().zip(input) {
             let x = vld1q_u8(src.as_ptr());
             // TBX keeps the backdrop in lanes outside the 64-entry table.
@@ -73,4 +76,17 @@ fn palette_expansion_matches_scalar_lookup() {
             assert_eq!((buf[0], buf[n + 1]), (0, 0));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mega_drive_expansion_needs_only_the_first_64_colours() {
+    let mut lut = [0; 256];
+    for (i, c) in lut[..64].iter_mut().enumerate() {
+        *c = 0xff00_0000 | (i as u32 * 0x031711);
+    }
+    let indices: [u8; 65] = std::array::from_fn(|i| (i & 63) as u8);
+    let mut pixels = [0; 65];
+    expand(&mut pixels, &indices, &lut);
+    assert_eq!(pixels, indices.map(|i| lut[i as usize]));
 }

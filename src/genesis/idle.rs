@@ -224,7 +224,7 @@ impl IdleLoop {
         let Some(s) = body(mem, cpu, head, branch) else {
             return false;
         };
-        let words = ((branch - head) / 2) as usize + 1;
+        let words = s.words;
         for (k, w) in self.code[..words].iter_mut().enumerate() {
             // `body` read each word of it.
             *w = word(mem, head + 2 * k as u32).unwrap_or(0);
@@ -360,6 +360,8 @@ impl Src {
 
 /// What [`body`] found about a loop.
 struct Shape {
+    /// All code words, including a possible branch extension.
+    words: usize,
     /// The CPU cycles of the instructions before the branch.
     cycles: [u32; BODY + 1],
     len: usize,
@@ -373,16 +375,20 @@ struct Shape {
 /// in work RAM or plain ROM; and if no branch depends on bits that may vary
 /// from pass to pass, which no pass reads before writing them.
 fn body(mem: Mem, cpu: &M68000, head: u32, branch: u32) -> Option<Shape> {
-    // The branch: a short Bcc or BRA (not BSR) back to `head`, at most
-    // `CODE` words from it.
+    // Bcc or BRA back to the head. Include a word displacement in
+    // the code checked on subsequent calls, even for a loop in RAM.
     let op = word(mem, branch)?;
-    let disp = op as u8 as i8 as u32;
-    if op & 0xf000 != 0x6000
-        || op & 0x0f00 == 0x0100
-        || op & 0xff == 0
-        || branch.wrapping_add(2).wrapping_add(disp) != head
-        || branch.wrapping_sub(head) > 2 * (CODE as u32 - 1)
-    {
+    if op & 0xf000 != 0x6000 || op & 0x0f00 == 0x0100 {
+        return None;
+    }
+    let mut words = (branch.checked_sub(head)? / 2) as usize + 1;
+    let disp = if op & 0xff == 0 {
+        words += 1;
+        word(mem, branch.checked_add(2)?)? as i16 as u32
+    } else {
+        op as u8 as i8 as u32
+    };
+    if words > CODE || branch.wrapping_add(2).wrapping_add(disp) != head {
         return None;
     }
     let mut flow = Flow::default();
@@ -419,6 +425,7 @@ fn body(mem: Mem, cpu: &M68000, head: u32, branch: u32) -> Option<Shape> {
     // unless the first instruction makes it.
     let spare = spare != 0 || flow.status != first_status;
     Some(Shape {
+        words,
         cycles,
         len: n,
         flow,

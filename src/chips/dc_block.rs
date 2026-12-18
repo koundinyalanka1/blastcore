@@ -37,22 +37,20 @@ impl DcBlock {
 
     /// Filter one stereo sample of the mix and clip it to 16 bits.
     pub fn output(&mut self, l: i32, r: i32) -> (i16, i16) {
-        let mut out = [l, r];
-        if !self.bypass {
-            for (i, x) in out.iter_mut().enumerate() {
-                // The arithmetic wraps, as a release build's does, so that a
-                // level from a damaged save state cannot panic a debug build.
-                let level = &mut self.level[i];
-                *level = level.wrapping_add((x.wrapping_sub(self.last[i]) as i64) << 16);
-                *level = level.wrapping_sub(level.wrapping_mul(self.leak) >> 16);
-                self.last[i] = *x;
-                *x = (*level >> 16).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-            }
+        if self.bypass {
+            return (l.clamp(-32768, 32767) as i16, r.clamp(-32768, 32767) as i16);
         }
-        (
-            out[0].clamp(-32768, 32767) as i16,
-            out[1].clamp(-32768, 32767) as i16,
-        )
+        let mut out = [0i16; 2];
+        for (i, x) in [l, r].into_iter().enumerate() {
+            // Wrap even for damaged states. Clip directly from the
+            // accumulator to the output range before narrowing.
+            let level = &mut self.level[i];
+            *level = level.wrapping_add((x.wrapping_sub(self.last[i]) as i64) << 16);
+            *level = level.wrapping_sub(level.wrapping_mul(self.leak) >> 16);
+            self.last[i] = x;
+            out[i] = (*level >> 16).clamp(-32768, 32767) as i16;
+        }
+        (out[0], out[1])
     }
 
     /// Forget the signal history (power-on and reset).

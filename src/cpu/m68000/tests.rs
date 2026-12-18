@@ -300,6 +300,42 @@ impl M68kBus for WriteLogBus {
     }
 }
 
+#[test]
+fn dbcc_checks_all_conditions_and_only_decrements_the_low_word() {
+    let mut bus = WriteLogBus::new();
+    bus.put16(0x1002, 0xfffa);
+    for flags in 0..16 {
+        let [c, v, z, n] = [C, V, Z, N].map(|bit| flags & bit != 0);
+        // Even conditions T, HI, CC, NE, VC, PL, GE, GT. The following
+        // odd condition inverts each, including DBF (always decrement).
+        let even = [true, !(c || z), !c, !z, !v, !n, n == v, !z && n == v];
+        for cc in 0..16u16 {
+            bus.put16(0x1000, 0x50cd | cc << 8); // DBcc D5,$0FFC
+            let met = even[usize::from(cc / 2)] ^ (cc & 1 != 0);
+            for counter in [0u16, 1, 0xffff] {
+                let mut cpu = M68000::new();
+                cpu.pc = 0x1000;
+                cpu.set_sr(0x2710 | flags);
+                cpu.d[5] = 0x1234_0000 | u32::from(counter);
+                let (pc, low, clocks) = if met {
+                    (0x1004, counter, 12)
+                } else if counter == 0 {
+                    (0x1004, 0xffff, 14)
+                } else {
+                    (0x0ffc, counter - 1, 10)
+                };
+                let elapsed = cpu.step(&mut bus);
+                assert_eq!(
+                    (cpu.pc, cpu.d[5], cpu.sr(), elapsed),
+                    (pc, 0x1234_0000 | u32::from(low), 0x2710 | flags, clocks),
+                    "cc {cc}, flags {flags}, counter {counter}"
+                );
+            }
+        }
+    }
+    assert!(bus.writes16.is_empty());
+}
+
 /// Logs data byte accesses; instruction words come from `mem`.
 struct ByteLogBus {
     mem: Vec<u8>,

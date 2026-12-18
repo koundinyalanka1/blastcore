@@ -1647,11 +1647,18 @@ fn wait_rom(code: &[u16], d1: u8) -> Vec<u8> {
 fn wait_loops_fast_forward_exactly_within_a_call() {
     // Each loop runs on line 0 with the display on, outside VBlank, and
     // ends in STOP #$2700 if it exits. Whether some pass must be skipped:
-    let forms: [(&[u16], bool); 10] = [
+    let forms: [(&[u16], bool); 12] = [
         // TST.W ($FF0000).l; BEQ.S
         (&[0x4a79, 0x00ff, 0x0000, 0x67f8], true),
         // MOVE.W ($C00004).l,D1; BTST #3,D1; BEQ.S (Soleil)
         (&[0x3239, 0x00c0, 0x0004, 0x0801, 0x0003, 0x67f4], true),
+        // Word displacement from the extension PC. VBlank is stable
+        // within this call, but HBlank can change under the reader.
+        (
+            &[0x3239, 0x00c0, 0x0004, 0x0801, 0x0003, 0x6700, 0xfff4],
+            true,
+        ),
+        (&[0x3010, 0x0240, 0x0004, 0x6600, 0xfff8], false),
         // MOVE.W (A0),D0; MOVE.W D0,D1; BTST #3,D1; BEQ.S (SGDK). The
         // varying status bits reach D1 after the loop's first instruction,
         // so the last whole pass before the target runs as usual.
@@ -1773,7 +1780,7 @@ fn wait_loops_fast_forward_whole_frames_exactly() {
     // Each waits for VBlank to end, then for it to start (the V counter
     // forms: for line $E0, then line 0), counts the frame at $FF0010 and
     // waits again.
-    let waits: [&[u16]; 3] = [
+    let waits: [&[u16]; 4] = [
         // SGDK: MOVE.W (A0),D0; MOVE.W D0,D1; BTST #3,D1; BNE.S/BEQ.S
         &[
             0x3010, 0x3200, 0x0801, 0x0003, 0x66f6, 0x3010, 0x3200, 0x0801, 0x0003, 0x67f6,
@@ -1782,6 +1789,11 @@ fn wait_loops_fast_forward_whole_frames_exactly() {
         &[
             0x3239, 0x00c0, 0x0004, 0x0801, 0x0003, 0x66f4, 0x3239, 0x00c0, 0x0004, 0x0801, 0x0003,
             0x67f4,
+        ],
+        // The same VBlank transitions with BNE.W and BEQ.W.
+        &[
+            0x3239, 0x00c0, 0x0004, 0x0801, 0x0003, 0x6600, 0xfff4, 0x3239, 0x00c0, 0x0004, 0x0801,
+            0x0003, 0x6700, 0xfff4,
         ],
         // CMP.B 8(A4),D1; BNE.S; CMPI.B #0,8(A4); BNE.S
         &[0xb22c, 0x0008, 0x66fa, 0x0c2c, 0x0000, 0x0008, 0x66f8],

@@ -25,7 +25,7 @@ pub trait M68kBus {
     fn opcode(&mut self, _op: u16) {}
     /// The program counter at the next data read, for open-bus prefetch bits.
     fn data_pc(&mut self, _pc: u32) {}
-    /// A short BRA or Bcc has just been taken back over at most 16 bytes,
+    /// A BRA or Bcc has just been taken back over at most 16 bytes,
     /// from `cpu.inst_pc()` to `cpu.pc`, `cpu.inst_cycles()` CPU cycles into
     /// the instruction: the close of a possible wait loop, which the bus's
     /// scheduler may fast-forward (the Mega Drive's `idle`).
@@ -575,8 +575,29 @@ impl M68000 {
         r
     }
 
+    /// One truth mask per combination of N, Z, V and C. All conditional
+    /// instructions use the same four-bit selector.
+    #[inline(always)]
     fn cond(&self, cc: u16) -> bool {
-        let sr = self.sr;
+        const MASKS: [u16; 16] = {
+            let mut masks = [0; 16];
+            let mut flags = 0;
+            while flags < 16 {
+                let mut code = 0;
+                while code < 16 {
+                    if M68000::condition(flags as u16, code) {
+                        masks[flags] |= 1 << code;
+                    }
+                    code += 1;
+                }
+                flags += 1;
+            }
+            masks
+        };
+        MASKS[usize::from(self.sr & 15)] & (1 << (cc & 15)) != 0
+    }
+
+    const fn condition(sr: u16, cc: u16) -> bool {
         let (c, v, z, n) = (sr & C != 0, sr & V != 0, sr & Z != 0, sr & N != 0);
         match cc & 15 {
             0 => true,
@@ -693,10 +714,8 @@ impl M68000 {
     pub fn next_is_instruction(&self) -> bool {
         let level = self.ipl & 7;
         let edge7 = level == 7 && self.ipl_prev != 7;
-        !self.halted
-            && !self.trace_pending
+        !(self.halted | self.trace_pending | self.stopped)
             && !(level > ((self.sr >> 8) & 7) as u8 || edge7)
-            && !self.stopped
     }
 
     /// Whether `step` would only idle for 4 cycles (halted, or stopped with no
@@ -854,6 +873,7 @@ impl M68000 {
                 0x4a00..=0x4abf => self.op_tst(bus, mode, reg, 1 << ((op >> 6) & 3)),
                 _ => self.group4(bus, op, mode, reg, rx),
             },
+            0x5 if op & 0xf8 == 0xc8 => self.dbcc(bus, op, reg),
             0x5 => self.group5(bus, op, mode, reg),
             0x6 => self.op_branch(bus, op),
             0x7 => {
@@ -1111,6 +1131,10 @@ impl M68000 {
         if dmode == 1 {
             self.a[dreg as usize] = if sz == 2 { sext16(v) } else { v };
             return Ok(());
+        }
+        if dmode == 0 {
+            self.set_nz_keep_x(v, sz);
+            return self.write_op(bus, Op::D(dreg as u8), sz, v);
         }
         let dst_time = match dmode {
             4 => 4,
@@ -1669,31 +1693,35 @@ impl M68000 {
 
     // ----------------------------------------------------------- group 5
 
+    // DBcc fetches a single displacement, with no destination operand
+    // decode or write cycle. Keep it out of ADDQ/SUBQ and Scc.
+    fn dbcc<B: M68kBus>(&mut self, bus: &mut B, op: u16, reg: u16) -> R<()> {
+        let cc = (op >> 8) & 15;
+        let disp = sext16(self.fetch(bus)?);
+        if self.cond(cc) {
+            self.cycles += 8;
+            return Ok(());
+        }
+        let r = reg as usize;
+        let cnt = (self.d[r] as u16).wrapping_sub(1);
+        // DBcc prefetches before committing the decrement.
+        if !cfg!(feature = "gpgx-parity") && disp & 1 != 0 && cnt != 0xffff {
+            self.cycles += 6;
+            return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
+        }
+        self.d[r] = (self.d[r] & 0xffff_0000) | u32::from(cnt);
+        if cnt == 0xffff {
+            self.cycles += 10;
+        } else {
+            self.cycles += 6;
+            return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
+        }
+        Ok(())
+    }
+
     fn group5<B: M68kBus>(&mut self, bus: &mut B, op: u16, mode: u16, reg: u16) -> R<()> {
         let cc = (op >> 8) & 15;
         if (op >> 6) & 3 == 3 {
-            if mode == 1 {
-                let disp = sext16(self.fetch(bus)?);
-                if self.cond(cc) {
-                    self.cycles += 8;
-                    return Ok(());
-                }
-                let r = reg as usize;
-                let cnt = (self.d[r] as u16).wrapping_sub(1);
-                // DBcc prefetches before committing the decrement.
-                if !cfg!(feature = "gpgx-parity") && disp & 1 != 0 && cnt != 0xffff {
-                    self.cycles += 6;
-                    return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
-                }
-                self.d[r] = (self.d[r] & 0xffff_0000) | u32::from(cnt);
-                if cnt == 0xffff {
-                    self.cycles += 10;
-                } else {
-                    self.cycles += 6;
-                    return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
-                }
-                return Ok(());
-            }
             if !Self::alterable(mode, reg) {
                 return self.illegal(bus);
             }
@@ -1730,7 +1758,11 @@ impl M68000 {
             return Ok(());
         }
         let long = sz == 4;
-        let dst = self.ea(bus, mode, reg, sz)?;
+        let dst = if mode == 0 {
+            Op::D(reg as u8)
+        } else {
+            self.ea(bus, mode, reg, sz)?
+        };
         let d = self.read_op(bus, dst, sz)?;
         self.cycles += if mode == 0 {
             if long { 4 } else { 0 }
@@ -1769,7 +1801,13 @@ impl M68000 {
             if cfg!(feature = "gpgx-parity") {
                 self.pc = base.wrapping_add(2);
             }
-            return self.jump(base.wrapping_add(sext16(u32::from(disp))));
+            self.jump(base.wrapping_add(sext16(u32::from(disp))))?;
+            // Like the byte displacement below, but the loop also has
+            // to fit the extension word. Its base is the extension PC.
+            if disp >= 0xfff0 {
+                bus.loop_branch(self);
+            }
+            return Ok(());
         }
         if !self.cond(cc) {
             self.cycles += 4;
