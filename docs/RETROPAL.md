@@ -74,7 +74,7 @@ which RetroPal acknowledges and then discards.
 | Content | The local Yage loader applies per-extension overrides (environment 65) and supplies extended file information (66) during load. | Blastcore copies cartridge data during load so Yage can then release its temporary buffer. The core requests CUE, ISO and M3U by path and reads sectors on demand. | Verified on Linux with 127 cartridge games and a loader contract test. RetroPal still excludes Sega CD at import. Mobile releases need both changes. |
 | Disc changes | RetroPal integration needs verification | The core offers the extended libretro disk interface with a basic fallback. Eject before changing images, then close the tray. | Tested with RetroArch. Wire up and test the controls and playlist file access in RetroPal. Keep disc order stable for saved states. |
 | RetroAchievements memory | `SYSTEM_RAM` and `SAVE_RAM` in GPGX layout; Sega CD descriptors | Same layout; the offline rcheevos check covers every system | Done (`scripts/check-rcheevos.sh`) |
-| Battery saves | `SAVE_RAM` bridged to `<rom>.sav` | Uses Blastcore’s native battery layout and a separate save location in RetroPal | Native round-trip covered by the player tests. EEPROM carts are missing (M14h) |
+| Battery saves | `SAVE_RAM` bridged to `<rom>.sav` | Uses Blastcore’s native battery layout and a separate save location in RetroPal | Native round-trip covered by the player tests. Serial EEPROM carts (24Cxx I2C) and the Codemasters J-Cart are emulated, and EEPROM contents go through `SAVE_RAM` like SRAM (M14h). Persistence on RetroPal devices is qualified in M14o |
 | States, rewind | GPGX format | Blastcore format with a magic header and full validation. GPGX states are rejected without side effects. The size is fixed for a loaded game | Done: rejection test (M14c). RetroPal keys state slots by core (migration below) |
 | Netplay | Input-delay lockstep | Deterministic frames and RAM for identical inputs; states reproduce the same future | Done: replay-determinism test (M14c). Two-device run in T5 |
 | Audio | 44,100 Hz | Blastcore reports the native mix rate (53,267 Hz on an NTSC Mega Drive). RetroPal trusts a reported rate between 8 and 192 kHz | Check at T5. If Android rejects the rate, add a 44.1 kHz output stage (M14m) |
@@ -83,14 +83,17 @@ which RetroPal acknowledges and then discards.
 | Extensions | `m3u\|mdx\|md\|smd\|gen\|bin\|cue\|iso\|chd\|bms\|sms\|gg\|sg\|68k\|sgd` | Blastcore supports `bin\|md\|gen\|smd\|sms\|gg\|sg\|sc\|cue\|iso\|m3u` | Add `mdx`, `68k`, `sgd`, `bms` and `chd` with their formats (M14i, M14l) |
 | 32-bit ARM TVs | GPGX needed `-DALIGN_LONG` (SIGBUS from misaligned store-multiple on a Sony BRAVIA BF1) | Pass RetroPal's store-multiple scan on armeabi-v7a, and run on that TV class | T1 scan; T6 device |
 | Threading | `serialized` execution model | Blastcore's libretro core is single-threaded | Done |
+| Speed | GPGX's C interpreters, with frameskip set to auto | Full speed on the slowest supported phones and TVs with interpreters only, since the App Store does not allow JIT compilation. A speed-up may not change any output or slow any game | Each speed-up is exact (`scripts/check-exact.sh`) and audited on every game (`scripts/arm-count.sh`). At `c00a6f4` (2026-12-15), on an x86-64 host, a Mega Drive frame took 1.24 to 1.80 times GPGX's CPU time and an 8-bit frame 1.54 to 2.13 times. Against `0198c3c`, `0b857b3` runs 3% to 62% fewer ARM64 instructions per frame on seven games. Frame times on devices: T6 |
 
 ## Test strategy
 
 Each tier runs where it is cheapest. Tiers 0 to 3 run in this repository and need
 neither RetroPal nor a phone. Tiers 4 to 6 run in RetroPal, which is the test
 vehicle for everything user-visible. Real ROMs follow RetroPal's policy: they
-come only from `/Users/koundinya/Downloads/retropal_test_roms` (or this repo's
-ignored `games/`), are never committed, and no automated baseline depends on them.
+come from `/Users/koundinya/Downloads/retropal_test_roms`, from RetroPal's
+private Git LFS samples in `test-media/Blastcore/` or from this repo's ignored
+`games/`. They are never committed to Blastcore, and no automated baseline
+depends on them.
 
 | Tier | Where | What | Command or procedure |
 | --- | --- | --- | --- |
@@ -98,15 +101,17 @@ ignored `games/`), are never committed, and no automated baseline depends on the
 | T1 Artifacts | Blastcore, host with NDK and Xcode | Build every RetroPal artifact through `Makefile.libretro` with RetroPal's variables, then verify ELF and Mach-O properties and run RetroPal's store-multiple scan on armeabi-v7a | `bash scripts/check-mobile.sh` |
 | T2 Contract | Blastcore, host | Every option key and value RetroPal uses is declared and accepted through both the `SET_VARIABLES` and v2 paths, and changing it has an observable effect. Cheat decoding and application. Foreign-state rejection. Fixed state size. Rollback determinism: save, run N frames and hash, then reload, run N frames and compare | `cargo test --features libretro`, plus the C contract test in `check.sh`; `scripts/check-gpgx-cheats.sh` compares cheat decoding with GPGX's decoder |
 | T3 Differential | Blastcore, local media | Compare against GPGX at RetroPal's pin `51348f6`: homebrew sweeps, real ROMs (frames and work RAM), plus native battery round trips | `scripts/check-gpgx-diff.sh`, `sweep-gpgx.sh`, `check-homebrew.sh` ([DIAGNOSTICS.md](DIAGNOSTICS.md)) |
-| T4 RetroPal host suites | RetroPal branch | RetroPal's binary-pin tests against the Blastcore binaries (extensions, option values, `setOption` values, console options, settings wiring, iOS core host), plus its native C tests and script tests (manifest, builder, notices) | `flutter test`, the `native/test` CTest suite, `python3 -m unittest` in `scripts/` |
+| T4 RetroPal host suites | RetroPal branch | RetroPal's binary-pin tests against the Blastcore binaries (extensions, option values, `setOption` values, console options, settings wiring, iOS core host), plus its native C tests and script tests (manifest, builder, notices), and its 600-frame trace probe of the 200 private samples against a recorded reference | `flutter test`, the `native/test` CTest suite, `python3 -m unittest` in `scripts/`, `python3 scripts/probe_blastcore.py` |
 | T5 Emulator and simulator | RetroPal on the Android emulator (x86_64) and iOS simulator | Per console, with a real ROM: boot to animated frames, input, audio pitch and continuity, battery save → unload → reload, state round trip, one cheat of each format, every registry option toggled and observed, RA hash identity, and a 10-minute two-instance netplay run without desync | Manual checklist recorded in the ROADMAP log; RetroPal's simulator qualification |
 | T6 Devices | Physical iPhone, iPad, arm64 Android phone, Android TV (including a 32-bit ARM model) | Release build without a debugger: sustained full speed, no audio underruns, thermals, frameskip under load, controllers | RetroPal Orders 3 and 6 |
 
-**Real ROMs to add** (from the user's own cartridges, placed in
-`retropal_test_roms`): at least one per console (MD, SMS, GG, SG-1000), and
-ideally a battery-save cart, an EEPROM-save cart, a six-button game, a
-Japanese Master System game with FM sound, a Light Phaser or Menacer game, and
-a Sonic 3 & Knuckles lock-on dump.
+**Real ROMs.** The user's local test set (`retropal_test_roms`, swept as the
+3,154 commercial ROMs of `tset2`; layout in
+[DIAGNOSTICS.md](DIAGNOSTICS.md#local-test-set-user-supplied-roms)) holds every
+title requested in the [handoff](HANDOFF.md) except the Japanese Phantasy Star
+and Ys, whose USA versions it has. RetroPal keeps 200 private samples, 50 per
+system, in Git LFS at `test-media/Blastcore/`; its trace probe and Blastcore's
+exact comparisons and speed audits run on them.
 
 ### Gates
 
@@ -119,7 +124,7 @@ a Sonic 3 & Knuckles lock-on dump.
 
 ## RetroPal integration branch
 
-RetroPal commit `1313a97` on `blastcore-integration` includes the following changes.
+RetroPal commit `1313a97` on `blastcore-integration` includes the following changes. They are in RetroPal's `main`, which pins Blastcore `0b857b3` and ships its Android libraries since `9d5fdb9` (2026-12-18).
 
 | File | Change |
 | --- | --- |
@@ -141,8 +146,8 @@ RetroPal commit `1313a97` on `blastcore-integration` includes the following chan
 
 - **Battery saves.** Keep existing GPGX files for use with their original core.
   RetroPal writes new battery saves as `<game>.blastcore.sav`. A shared extension or matching
-  file size cannot identify a cartridge’s byte layout. EEPROM carts still
-  need emulation and save support in M14h.
+  file size cannot identify a cartridge’s byte layout. EEPROM carts save
+  through the same `SAVE_RAM` path (M14h).
 - **States:** the formats are incompatible. Blastcore returns `false` for a GPGX
   state and leaves the running game untouched.
 - **Options:** per-console overrides are renamed. The values do not change.

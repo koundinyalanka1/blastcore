@@ -104,6 +104,12 @@ the way the RetroPal app's core builder does, for Android, iOS or the host, and
 `scripts/check-mobile.sh` verifies the Android and iOS libraries. The plan for
 replacing Genesis Plus GX in RetroPal is in [docs/RETROPAL.md](docs/RETROPAL.md).
 
+A speed-up must leave every output bit unchanged and no game slower.
+`scripts/check-exact.sh` compares this tree's frames, audio, memory and, with
+`HASH_STATE=1`, save states with another revision's, and `scripts/arm-count.sh`
+counts each frame's instructions on ARM64 under qemu-user, or on the host under
+callgrind ([docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
+
 ## Multi-disc Sega CD games
 
 In a libretro frontend such as RetroArch, load a UTF-8 `.m3u` file with one

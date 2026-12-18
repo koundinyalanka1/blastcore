@@ -71,6 +71,7 @@ Then follow [DIAGNOSTICS.md](DIAGNOSTICS.md).
 | Xcode, Rust iOS targets | `scripts/check-mobile.sh ios` (the RetroPal core for device and simulator), `check-flutter.sh --ios`, `flutter/blastcore/tool/build_ios.sh` (xcframework) | `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios` | not available |
 | RetroArch, Xvfb, xauth, Python 3 | `scripts/check-retroarch.sh` on Linux checks disc swaps and saved states with synthetic content. It needs local UDP for frontend commands. | not supported | `apt-get install retroarch xvfb xauth python3` |
 | Python 3 with Pillow | the montage written by `check-homebrew.sh` | `pip install pillow` | `apt-get install python3-pil` |
+| qemu-user, the Android NDK, valgrind | `scripts/arm-count.sh` counts instructions per frame on ARM64 or ARM32 under qemu-user, or with `ARCH=host` on this host under callgrind ([DIAGNOSTICS.md](DIAGNOSTICS.md#counting-arm-instructions-scriptsarm-countsh)) | not supported | `apt-get install qemu-user valgrind`, plus the NDK and the Rust Android targets above |
 
 `tool/build_android.sh` and `scripts/check-mobile.sh` find the NDK through
 `ANDROID_NDK_HOME`, or else the newest `$ANDROID_HOME/ndk/*`. `check-mobile.sh`
