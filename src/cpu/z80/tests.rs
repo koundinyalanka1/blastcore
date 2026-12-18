@@ -152,6 +152,40 @@ fn z80_state_round_trip() {
 }
 
 #[test]
+fn z80_q_latch_survives_state_round_trip() {
+    // `INC A` changes F and `NOP` does not: Q set, then clear.
+    let mut bus = Ram::new(&[0x3c, 0x00], 0);
+    let mut cpu = Z80::new();
+    for q in [1, 0] {
+        cpu.step(&mut bus);
+        assert_eq!(cpu.q(), q);
+        let mut w = StateWriter::new();
+        cpu.save(&mut w);
+        let mut back = Z80::new();
+        back.load(&mut StateReader::new(&w.buf));
+        assert_eq!(back.q(), q);
+        let mut again = StateWriter::new();
+        back.save(&mut again);
+        assert_eq!(again.buf, w.buf);
+    }
+}
+
+#[test]
+fn z80_f_set_from_outside_keeps_the_q_latch() {
+    // At power-on, as the Master System sets it.
+    let mut cpu = Z80::new();
+    cpu.set_f(0x40);
+    assert_eq!(cpu.q(), 0);
+    // After `INC A`, which sets Q, and `NOP`, which clears it.
+    let mut bus = Ram::new(&[0x3c, 0x00], 0);
+    for q in [1, 0] {
+        cpu.step(&mut bus);
+        cpu.set_f(0x12);
+        assert_eq!((cpu.f, cpu.q()), (0x12, q));
+    }
+}
+
+#[test]
 fn z80_scf_ccf_and_bounded_dd_prefix_stream() {
     // SCF preserves prior F & XY OR'd with A & XY.
     let mut bus = Ram::new(&[0x37, 0x3f, 0xdd, 0xdd, 0xdd, 0xdd], 0);
@@ -238,8 +272,7 @@ fn base_cycles_exclude_taken_extras() {
     }
 }
 
-/// `base_cycles` builds its table with trial runs on one bus that drops
-/// writes. Every entry it can return equals the shortest of the same four
+/// Every entry `base_cycles` can return equals the shortest of four
 /// trials, each on fresh memory holding only the instruction's bytes.
 #[test]
 fn base_cycles_match_trials_on_fresh_memory() {
@@ -279,5 +312,25 @@ fn base_cycles_match_trials_on_fresh_memory() {
             code[..bytes.len()].copy_from_slice(&bytes);
             assert_eq!(base_cycles(code), trials(&bytes), "{code:02x?}");
         }
+    }
+}
+
+#[test]
+fn base_cycles_reads_only_the_bytes_the_timing_needs() {
+    // The opcode alone for `OUT (n),A`, the byte after a prefix, the one
+    // after `ED` under `FD`, and the fourth after `DD CB`.
+    for (code, read) in [
+        ([0xd3, 0x7f, 0, 0], 1),
+        ([0xed, 0x79, 0, 0], 2),
+        ([0xdd, 0x21, 0, 0], 2),
+        ([0xfd, 0xed, 0x44, 0], 3),
+        ([0xdd, 0xcb, 0x05, 0x46], 4),
+    ] {
+        let mut end = 0;
+        let t = base_cycles_of(|i| {
+            end = end.max(i + 1);
+            code[i]
+        });
+        assert_eq!((t, end), (base_cycles(code), read), "{code:02x?}");
     }
 }

@@ -33,56 +33,122 @@ pub trait Z80Bus {
 /// from its first bytes. GPGX adds these before the instruction's memory
 /// accesses, so a Z80 access happens at this offset from the start.
 pub fn base_cycles(code: [u8; 4]) -> u32 {
-    struct Flat([u8; 4]);
-    impl Z80Bus for Flat {
-        fn read(&mut self, a: u16) -> u8 {
-            self.0.get(a as usize).copied().unwrap_or(0)
-        }
-        fn write(&mut self, _: u16, _: u8) {}
-        fn input(&mut self, _: u16) -> u8 {
-            0
-        }
-        fn output(&mut self, _: u16, _: u8) {}
-    }
-    // Groups: plain, CB, ED, DD/FD, DD/FD CB (opcode after the offset).
-    static TABLE: std::sync::OnceLock<[u8; 5 * 256]> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        // One bus for every trial run: it drops writes, so clearing the
-        // instruction's bytes afterwards leaves it all zeros again.
-        let mut bus = Flat([0; 4]);
-        std::array::from_fn(|i| {
-            let op = (i & 0xff) as u8;
-            let bytes: &[u8] = match i >> 8 {
-                0 => &[op],
-                1 => &[0xcb, op],
-                2 => &[0xed, op],
-                3 => &[0xdd, op],
-                _ => &[0xdd, 0xcb, 0, op],
-            };
-            bus.0[..bytes.len()].copy_from_slice(bytes);
-            let mut min = u32::MAX;
-            for (bc, f) in [(1, 0), (1, 0xff), (0x100, 0), (0x100, 0xff)] {
-                let mut z = Z80::new();
-                z.set_bc(bc);
-                z.f = f;
-                // `step_inner`: without the time GPGX adds after the accesses.
-                min = min.min(z.step_inner(&mut bus));
-            }
-            bus.0[..bytes.len()].fill(0);
-            min as u8
-        })
-    });
-    let i = match code {
-        [0xcb, op, ..] => 256 + op as usize,
-        [0xed, op, ..] => 512 + op as usize,
-        [0xdd | 0xfd, 0xdd | 0xfd, ..] => return 4,
-        [0xdd | 0xfd, 0xed, op, ..] => return 4 + t[512 + op as usize] as u32,
-        [0xdd | 0xfd, 0xcb, _, op] => 1024 + op as usize,
-        [0xdd | 0xfd, op, ..] => 768 + op as usize,
-        [op, ..] => op as usize,
-    };
-    t[i] as u32
+    base_cycles_of(|i| code[i])
 }
+
+/// `base_cycles`, reading the instruction's byte `i` as `byte(i)` only if
+/// it needs it: the opcode, the byte after a prefix, the one after `ED`
+/// under `DD` or `FD`, and the fourth after `DD CB` or `FD CB`.
+#[inline]
+pub fn base_cycles_of(mut byte: impl FnMut(usize) -> u8) -> u32 {
+    let i = match byte(0) {
+        0xcb => 256 + byte(1) as usize,
+        0xed => 512 + byte(1) as usize,
+        0xdd | 0xfd => match byte(1) {
+            0xdd | 0xfd => return 4,
+            0xed => return 4 + CYCLES[512 + byte(2) as usize] as u32,
+            0xcb => 1024 + byte(3) as usize,
+            op => 768 + op as usize,
+        },
+        op => op as usize,
+    };
+    CYCLES[i] as u32
+}
+
+/// `base_cycles` by group, 256 opcodes each: the least of four trial runs
+/// (BC 1 or $100, flags clear or set) from memory holding only the
+/// instruction's bytes, without the time GPGX adds after the accesses
+/// (`Z80::step_inner`). `tests::base_cycles_match_trials_on_fresh_memory`
+/// runs them again for every entry `base_cycles` returns. A table built at
+/// first use would cost each lookup a check and the first one the build.
+#[rustfmt::skip]
+static CYCLES: [u8; 5 * 256] = [
+    // Plain.
+    4, 10, 7, 6, 4, 4, 7, 4, 4, 11, 7, 6, 4, 4, 7, 4,
+    8, 10, 7, 6, 4, 4, 7, 4, 12, 11, 7, 6, 4, 4, 7, 4,
+    7, 10, 16, 6, 4, 4, 7, 4, 7, 11, 16, 6, 4, 4, 7, 4,
+    7, 10, 13, 6, 11, 11, 10, 4, 7, 11, 13, 6, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    7, 7, 7, 7, 7, 7, 4, 7, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    5, 10, 10, 10, 10, 11, 7, 11, 5, 10, 10, 8, 10, 17, 7, 11,
+    5, 10, 10, 11, 10, 11, 7, 11, 5, 4, 10, 11, 10, 8, 7, 11,
+    5, 10, 10, 19, 10, 11, 7, 11, 5, 4, 10, 4, 10, 8, 7, 11,
+    5, 10, 10, 4, 10, 11, 7, 11, 5, 6, 10, 4, 10, 8, 7, 11,
+    // CB.
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    // ED.
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    12, 12, 15, 20, 8, 14, 8, 9, 12, 12, 15, 20, 8, 14, 8, 9,
+    12, 12, 15, 20, 8, 14, 8, 9, 12, 12, 15, 20, 8, 14, 8, 9,
+    12, 12, 15, 20, 8, 14, 8, 18, 12, 12, 15, 20, 8, 14, 8, 18,
+    12, 12, 15, 20, 8, 14, 8, 8, 12, 12, 15, 20, 8, 14, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    16, 16, 16, 16, 8, 8, 8, 8, 16, 16, 16, 16, 8, 8, 8, 8,
+    16, 16, 16, 16, 8, 8, 8, 8, 16, 16, 16, 16, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    // DD/FD.
+    8, 14, 11, 10, 8, 8, 11, 8, 8, 15, 11, 10, 8, 8, 11, 8,
+    12, 14, 11, 10, 8, 8, 11, 8, 16, 15, 11, 10, 8, 8, 11, 8,
+    11, 14, 20, 10, 9, 9, 12, 8, 11, 15, 20, 10, 9, 9, 12, 8,
+    11, 14, 17, 10, 23, 23, 19, 8, 11, 15, 17, 10, 8, 8, 11, 8,
+    8, 8, 8, 8, 9, 9, 19, 8, 8, 8, 8, 8, 9, 9, 19, 8,
+    8, 8, 8, 8, 9, 9, 19, 8, 8, 8, 8, 8, 9, 9, 19, 8,
+    9, 9, 9, 9, 9, 9, 19, 9, 9, 9, 9, 9, 9, 9, 19, 9,
+    19, 19, 19, 19, 19, 19, 8, 19, 8, 8, 8, 8, 9, 9, 19, 8,
+    8, 8, 8, 8, 9, 9, 19, 8, 8, 8, 8, 8, 9, 9, 19, 8,
+    8, 8, 8, 8, 9, 9, 19, 8, 8, 8, 8, 8, 9, 9, 19, 8,
+    8, 8, 8, 8, 9, 9, 19, 8, 8, 8, 8, 8, 9, 9, 19, 8,
+    8, 8, 8, 8, 9, 9, 19, 8, 8, 8, 8, 8, 9, 9, 19, 8,
+    9, 14, 14, 14, 14, 15, 11, 15, 9, 14, 14, 23, 14, 21, 11, 15,
+    9, 14, 14, 15, 14, 15, 11, 15, 9, 8, 14, 15, 14, 4, 11, 15,
+    9, 14, 14, 23, 14, 15, 11, 15, 9, 8, 14, 8, 14, 12, 11, 15,
+    9, 14, 14, 8, 14, 15, 11, 15, 9, 10, 14, 8, 14, 4, 11, 15,
+    // DD/FD CB, by the opcode after the offset.
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+];
 
 /// Opcodes that, after DD/FD, use IXH/IXL/IYH/IYL; GPGX's (MAME's) table
 /// gives them one cycle more than the unprefixed form plus 4.
@@ -149,7 +215,10 @@ pub struct Z80 {
     /// Interrupts held until the next instruction ends: `HOLD_INT` after
     /// `EI`, `HOLD_ALL` inside a DD/FD prefix chain.
     hold: u8,
-    q: u8,
+    /// F as the last instruction found it. The Q latch, set when an
+    /// instruction changes F, is `q`: only the saved state and `repeats`
+    /// read it, so no instruction works it out.
+    f_in: u8,
     /// MEMPTR, the internal address latch: `BIT n,(HL)` copies its high
     /// byte's bits 5 and 3 into the flags. Set as in GPGX (MAME's core).
     pub wz: u16,
@@ -170,7 +239,7 @@ impl Z80 {
     pub fn new() -> Self {
         let mut z = Self::default();
         z.reset();
-        (z.a, z.f, z.sp) = (0xff, 0xff, 0xffff);
+        (z.a, z.f, z.f_in, z.sp) = (0xff, 0xff, 0xff, 0xffff);
         z
     }
 
@@ -187,6 +256,24 @@ impl Z80 {
         self.hold = 0;
         self.nmi_pending = false;
         self.wz = 0;
+    }
+
+    /// The Q latch: 1 if the last instruction changed F.
+    fn q(&self) -> u8 {
+        u8::from(self.f != self.f_in)
+    }
+
+    /// Sets the Q latch: any F but this one stands for a set Q.
+    fn set_q(&mut self, q: bool) {
+        self.f_in = if q { !self.f } else { self.f };
+    }
+
+    /// Sets F from outside an instruction, as at power-on: the Q latch, which
+    /// only instructions change, keeps its value.
+    pub fn set_f(&mut self, f: u8) {
+        let q = self.q() != 0;
+        self.f = f;
+        self.set_q(q);
     }
 
     pub fn nmi(&mut self) {
@@ -549,7 +636,7 @@ impl Z80 {
         let addr = |z: &Z80| (z.ix, z.iy, z.sp, z.pc, z.wz, z.i, z.r & 0x80);
         let ctl = |z: &Z80| {
             let flags = (z.iff1, z.iff2, z.halted, z.irq, z.nmi_pending);
-            (flags, z.im, z.hold, z.q)
+            (flags, z.im, z.hold, z.q())
         };
         regs(self) == regs(before) && addr(self) == addr(before) && ctl(self) == ctl(before)
     }
@@ -598,7 +685,7 @@ impl Z80 {
             self.set_reg(y, Idx::Hl, v);
         }
         // As the taken jump back leaves them, whatever came before.
-        (self.wz, self.q) = (self.pc, 0);
+        (self.wz, self.f_in) = (self.pc, self.f);
         self.repeat_passes(n, m1 as u8, u64::from(t));
         Some(n * t)
     }
@@ -654,17 +741,14 @@ impl Z80 {
             bus.jumped_back(self.pc, self.pc);
             return 4;
         }
-        let prev_q = self.q;
-        let f_before = self.f;
-        let t = self.exec(bus, prev_q);
-        self.q = if self.f != f_before { 1 } else { 0 };
-        t
+        self.f_in = self.f;
+        self.exec(bus)
     }
 
     // `exec` and `exec_main` are always inlined into `step`: as calls, their
     // register saves and restores cost each system 1% to 4% of a frame.
     #[inline(always)]
-    fn exec<B: Z80Bus>(&mut self, bus: &mut B, _prev_q: u8) -> u32 {
+    fn exec<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
         self.inc_r();
         let mut op = self.fetch_op(bus);
         let mut x = Idx::Hl;
@@ -1310,7 +1394,7 @@ impl Z80 {
         w.bool(self.irq);
         w.bool(self.nmi_pending);
         w.u8(self.hold);
-        w.u8(self.q);
+        w.u8(self.q());
         w.u64(self.cycles);
         w.u16(self.wz);
     }
@@ -1344,7 +1428,7 @@ impl Z80 {
         self.nmi_pending = r.bool();
         // States before the prefix hold stored a bool: 1 was `EI`'s hold.
         self.hold = r.u8().min(HOLD_ALL);
-        self.q = r.u8();
+        self.set_q(r.u8() != 0);
         self.cycles = r.u64();
         self.wz = 0;
     }

@@ -464,14 +464,15 @@ impl Hw {
     /// GPGX counts an instruction's cycles before running it, so they see
     /// the time at its end (its untaken path). Worked out only when a port
     /// is accessed, from the instruction's bytes, which no instruction
-    /// changes before its port access.
+    /// changes before its port access, and only those its timing depends
+    /// on: for `OUT (n),A`, the opcode.
     fn access(&self) -> u32 {
         let (start, pc, at_start) = self.instr;
         if at_start {
             return start;
         }
-        let code = std::array::from_fn(|i| self.peek_mem(pc.wrapping_add(i as u16)).0);
-        start + crate::cpu::z80::base_cycles(code)
+        let byte = |i: usize| self.peek_mem(pc.wrapping_add(i as u16)).0;
+        start + crate::cpu::z80::base_cycles_of(byte)
     }
 
     fn effective_line(&self) -> u16 {
@@ -1425,7 +1426,8 @@ impl Sms {
         sms.reset();
         // GPGX powers the Z80 on with every register pair cleared except F,
         // which holds the zero flag, and SP at $DFF0 as the BIOS leaves it.
-        (sms.z80.a, sms.z80.f, sms.z80.sp) = (0, 0x40, 0xdff0);
+        (sms.z80.a, sms.z80.sp) = (0, 0xdff0);
+        sms.z80.set_f(0x40);
         Ok(sms)
     }
 
@@ -1602,6 +1604,10 @@ impl Sms {
                 self.hw.line_cycle += c;
                 // A test with no store on the usual path.
                 if self.hw.audio_write.is_some() {
+                    // Rare, which keeps what the write needs across its
+                    // calls out of the loop's registers: left to guess, LLVM
+                    // added a register move to every instruction.
+                    std::hint::cold_path();
                     audio = self.sound_write(audio, start, c, wait);
                 } else {
                     audio += c + wait;

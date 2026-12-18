@@ -1736,58 +1736,69 @@ impl Genesis {
         false
     }
 
+    /// Runs the Z80 up to `target`, or, while the 68000 holds it (BUSREQ or
+    /// RESET), moves its clock there. Inline: the test is all a held Z80
+    /// costs, without the run's register saves.
+    #[inline]
     fn run_z80(&mut self, target: u32) {
         // Only the 68000 moves BUSREQ and RESET (`z80_control`, which runs
         // the Z80 up to its write first).
-        if !self.hw.z80_running() {
+        if self.hw.z80_running() {
+            self.run_z80_to(target);
+        } else {
             self.z80_mclk = self.z80_mclk.max(target);
-            return;
         }
+    }
+
+    #[inline(never)]
+    fn run_z80_to(&mut self, target: u32) {
         // The interrupt line holds for the whole call: `run_frame` moves it
         // between calls.
         if self.z80_mclk < target {
             self.z80.irq = self.hw.z80_irq;
         }
-        while self.z80_mclk < target {
+        // In a local, the clock stays in a register: nothing the loop calls
+        // reads `z80_mclk`.
+        let mut mclk = self.z80_mclk;
+        while mclk < target {
             #[cfg(feature = "trace")]
             {
                 let z = &self.z80;
-                let mclk = self.frame_line * LINE_MCLK + self.z80_mclk;
-                crate::trace::z80(self.frames, z.pc, mclk, z.a, z.irq, z.iff1);
+                let at = self.frame_line * LINE_MCLK + mclk;
+                crate::trace::z80(self.frames, z.pc, at, z.a, z.irq, z.iff1);
             }
             // A HALT, an interrupt being taken and code outside Z80 RAM
             // access at the instruction's start.
             let z = &self.z80;
             let pc = z.pc;
             if z.halted || (z.irq && z.iff1) || pc >= 0x4000 {
-                (self.hw.z80_cycle, self.hw.z80_instr) = (self.z80_mclk, None);
+                (self.hw.z80_cycle, self.hw.z80_instr) = (mclk, None);
             } else {
-                self.hw.z80_instr = Some((self.z80_mclk, pc));
+                self.hw.z80_instr = Some((mclk, pc));
             }
             let instr = self.hw.z80_instr;
             let c = self.z80.step(&mut ZBus(&mut self.hw));
             // Both events are rare: one test, and a store only when set.
             let events = self.hw.z80_events;
             if events == 0 {
-                self.z80_mclk += c * 15;
+                mclk += c * 15;
                 continue;
             }
             // Keeps the test the loop's branch back.
             std::hint::cold_path();
             self.hw.z80_events = 0;
             if events & Z80_BUS_WAIT != 0 {
-                self.z80_mclk = self.hw.z80_resume(instr, c);
+                mclk = self.hw.z80_resume(instr, c);
             } else {
-                self.z80_mclk += c * 15;
+                mclk += c * 15;
             }
             // A short jump back or a step spent halted may close a pass of
             // a wait loop. Trace builds log every instruction instead.
             if !cfg!(feature = "trace") && events & Z80_JUMPED_BACK != 0 {
-                self.z80_mclk +=
-                    self.zloop
-                        .arrive(&mut self.z80, &mut self.hw, self.z80_mclk, target);
+                mclk += self.zloop.arrive(&mut self.z80, &mut self.hw, mclk, target);
             }
         }
+        self.z80_mclk = mclk;
     }
 
     /// GPGX `gen_zbusreq_w`/`gen_zreset_w`: a stopping Z80 first catches up
