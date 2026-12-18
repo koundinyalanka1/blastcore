@@ -392,13 +392,11 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
-   - **M14k speed, next (2026-12-18):** see the Z80 polling and video entry below. All 327 games decreased instruction counts on ARM64, ARMv7 and x86-64 against `2ada3c2`. In a warmed ARM64 window Blastcore still executed a median 5.76% more instructions than GPGX. Recheck each new slice against the whole set with `scripts/check-exact.sh` and the instruction counters.
-     1. Measure paired frame times and tail latencies on low-tier Android and iOS hardware. Record temperature, power and signed-app frame pacing. Williams Arcade's Greatest Hits at frame 3000 now costs 25.35% fewer ARM64 instructions than `2ada3c2`. Retain it, RoboCop 3 and Sonic 2 in the later-window audit.
-     2. Profile SG-1000 games that spend most of the frame outside HALT and read-only waits. Recheck Master System and Game Gear with the same controls. Extend Pico and Sega CD coverage when real media and a retail BIOS are available.
-     3. Silent YM2612 channels and the layout of the operator phases are covered in that same entry. Further candidates include a table for envelope increments and avoiding the four increment lookups when the entire chip is idle. Key-on, CSM, LFO, phase advance, feedback and save states must still agree.
-     4. Each `run_z80` call that reaches a Z80 wait loop runs a pass of it on the check's bus before it skips, even when the call before verified the same loop. A prototype that carries a verified loop across calls (slice R, 2026-12-17, in a scratch tree) is parked.
-     5. The Mega Drive's `z80_time` and `z80_resume` still copy four bytes of the instruction before they look its time up; `base_cycles_of` reads only the bytes the time needs.
-     6. Reprofile the Mega Drive 68000 and remaining VDP work after row reuse. Check games with frequent pattern uploads, per-column scrolling and shadow/highlight.
+   - **M14k speed, next (2026-12-18):** see the Sega CPU dispatch entry below. All 327 games used fewer instructions than `671ecda` on ARM64, ARMv7 and x86-64. Recheck each slice against the whole set, including warmed states and RGB565.
+     1. Measure paired CPU and wall times, tail latency, power, temperature and signed-app pacing on real low-tier Android and iOS hardware. Retain Williams Arcade's Greatest Hits, RoboCop 3 and Sonic 2 in the later-window audit.
+     2. Reprofile the Mega Drive 68000 dispatch and interrupt checks, the YM2612 clock and the VDP during pattern uploads and per-column scrolling. Preserve SR writes, E-clock timing, key-on, CSM, LFO, feedback and state replay.
+     3. Inspect remaining 8-bit gaps with the same controls. Each `run_z80` call that reaches a wait loop still verifies a pass on the check bus. The prototype carrying a verified loop between calls (slice R, 2026-12-17) remains parked.
+     4. Extend Pico and Sega CD coverage when real media and a retail BIOS are available. Use architecture-native GPGX states when checking ARMv7.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -414,6 +412,171 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-18 · Sega CPU dispatch, TMS sprites and FM audio (M14k)
+
+Core `4deeffa` compared with `671ecda`. Performance changes target the
+interpreters and their audio and video paths. The core needs no JIT, executable memory allocation
+or downloaded code. There are no dependency, ABI, option, save format or
+app pin changes. No commercial ROMs, retail BIOS files or GPGX code are included.
+
+- The Z80 dispatches each ordinary opcode to a constant case of the same
+  decoder. Prefixes use the shared path. The LDIR case still fetches the
+  instruction and transfers one byte per step. Interrupts and writes to
+  the instruction itself can intervene. The Mega Drive scheduler uses
+  `base_cycles_of` to read only the bytes needed to determine Z80 timing.
+- Mega Drive, Pico and Sega CD share separate byte, word and long MOVE
+  paths in the 68000. The VDP reads the Y coordinate, size and link of a
+  sprite together. Lines with no objects can skip the sprite priority
+  comparison. Shadow/highlight blending indexes colour and redraw tags
+  directly, including changes to the R7 backdrop between CRAM writes.
+- TMS Graphics I and II expand a pattern byte into eight colours at once.
+  Sprite row masks track opaque pixels and collision bits separately,
+  including colour zero, early clock, magnification and clipping. Parity
+  builds retain their separate collision rule.
+- The FM chips use a YM2612 envelope increment table and YM2413 voice
+  parameters derived on register writes and state loads. Two nine-step
+  table lookups advance the YM2413 noise register. The PSG caches volume
+  levels and advances counters through an edge in a single pass. Without
+  FM, the 8-bit mixer emits multiple samples between PSG edges. Once the
+  impulse and treble histories have settled it rotates the cursors and
+  still runs the DC blocker on every sample.
+- On little-endian ARM64 with NEON, the libretro RGB565 conversion packs
+  16 pixels at once. Short row tails keep the scalar path. The normal
+  XRGB8888 path still uses the existing frame directly.
+
+#### Correctness and packaging
+
+`bash scripts/check.sh` passed formatting, Clippy, 278 default and
+347 all-feature library tests (2 and 3 ignored respectively), a binary
+test in each configuration, 29 libretro tests, the release build, CLI
+signatures, C ABI smoke, five offline rcheevos maps and the threaded
+client award. `cargo +stable clippy --locked --offline --lib --release --target aarch64-linux-android --features libretro -- -D warnings` also passed.
+
+The tests cover 65,536 TMS pattern/colour combinations, sprite masks
+against a pixel loop, Mega Drive palette redraws, all 262,144 envelope
+rate/counter pairs, 65,536 YM2413 samples with register changes and
+restores against a signature from the base, PSG edge transitions and
+long stereo intervals split into 47-cycle steps.
+
+`BASE=671ecda HASH_STATE=1 STATE_EVERY=37 JOBS=1 bash scripts/check-exact.sh target/tier/all.list 600`
+matched video, audio, exposed memory and serialized state on **327/327**
+games for 196,200 frames. The list contains 50 private games per system
+in `local-media/yage/test-media/Blastcore/{md,sms,gg,sg}` and 62 Mega Drive
+and 65 Master System homebrews in `local-media/roms/{md,sms}`.
+
+The [ARM harness](docs/DIAGNOSTICS.md#counting-arm-instructions-scriptsarm-countsh)
+now has a separate `-DHASH_AV` build. The first version of these callbacks
+matched every frame's visible pixels, dimensions, audio samples and counts
+between the previous host build and both new ARM builds at frames 1200–1211
+for all 327 games (3,924 frames per ARM target). The checked-in version,
+built with `-Wall -Wextra -Werror`, matched on both ARM targets in XRGB8888
+and RGB565 at frames 1212–1223 for RoboCop 3, Williams Arcade's Greatest
+Hits, Sonic 2, Sonic on Master System, Sonic Chaos and Championship Lode
+Runner. On these games `tests/core_hash.c` with
+`HASH_STATE=1 STATE_EVERY=47 SKIP=3 REWIND=600,1050` also matched for 1,800
+frames each. All six used fewer ARM64 and ARMv7 instructions at 3000–3011.
+
+The Pico and Sega CD fixtures from `tests/roms/pico_smoke.bin` and
+`bash scripts/make-scd-disc.sh` matched for 600 frames each with `HASH_STATE=1 STATE_EVERY=37 REWIND=150,330`
+and in both 12-frame ARM audio/video checks. Instruction counts fell 4.64%
+on ARM64 and 0.36% on ARMv7 for Pico, 0.70% and 0.09% for Sega CD. Real
+Pico and Sega CD gameplay was **not run**. No retail media or CD BIOS for
+these systems was available.
+
+#### Instruction counts and timing
+
+The QEMU 7.2 block counter used the markers in `tests/arm_count.c` on
+ARM64 (Android NDK r30, Cortex-A53), ARMv7 (Linux hard-float, Cortex-A7)
+and x86-64. Android's 32-bit static runtime did not start under QEMU.
+Restore the frame-1200 state on both Blastcore builds with identical
+inputs. Count 12 frames immediately, then in a separate ARM64 run use
+`SETTLE=12` and count 36 frames from 1212 to 1247. The equivalent commands
+are `BASE=671ecda bash scripts/arm-count.sh "$rom" 1200 12` and
+`SETTLE=12 BASE=671ecda bash scripts/arm-count.sh "$rom" 1200 36`.
+The earlier cached Blastcore results did not reproduce the latter window.
+With explicit settling, the previous build used 4.51% more instructions
+than GPGX at the median and won 146/327. These measurements supersede
+the previous entry's 5.76% and 141/327 for that comparison.
+
+GPGX `51348f6` used its own states and the same script. The two cores may
+reach different scenes. In the default frontend test Blastcore supplies
+XRGB8888 and GPGX renders in 16 bits. A second pass requests RGB565 from
+both cores. On 26 private games GPGX's ARM64 audio/video hashes matched
+its own host after loading a state. ARMv7 matched on only 10 and a further
+homebrew failed to run, so the ARMv7 comparison with GPGX is excluded.
+
+Values below are median per-game changes in instructions per frame.
+Negative numbers mean less work. The final column counts games using fewer
+instructions than GPGX in the warmed window.
+
+| System | Games | ARM64 vs base | ARMv7 vs base | x86-64 vs base | Warm ARM64 vs base | Warm ARM64 vs GPGX | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mega Drive / Genesis | 112 | −8.33% | −4.87% | −6.83% | −8.45% | +0.03% | 56 |
+| Master System | 115 | −15.84% | −12.87% | −14.80% | −15.75% | −12.99% | 81 |
+| Game Gear | 50 | −7.03% | −5.01% | −6.93% | −7.94% | −14.88% | 32 |
+| SG-1000 | 50 | −19.41% | −16.81% | −19.79% | −19.05% | −11.19% | 29 |
+| All | 327 | −10.23% | −6.31% | −8.95% | −10.78% | −8.88% | 198 |
+
+Every game used fewer instructions than the base in all four measurements.
+In the immediate ARM64 window the median change against GPGX was −5.60%
+and 188/327 games used fewer instructions.
+
+The private set alone (50 games per system) gave these warmed ARM64
+comparisons. The RGB565 column uses the same requested pixel format for
+both cores. Both columns count the same 36 frames.
+
+| System | Default vs GPGX | Wins | RGB565 vs GPGX | Wins |
+|---|---:|---:|---:|---:|
+| Mega Drive / Genesis | +4.20% | 23 | +6.10% | 21 |
+| Master System | −7.44% | 32 | −4.17% | 29 |
+| Game Gear | −14.88% | 32 | −12.71% | 32 |
+| SG-1000 | −11.19% | 29 | −6.62% | 27 |
+| All | −7.04% | 116 | −4.17% | 109 |
+
+The NEON conversion reduced instructions in all 200 RGB565 runs relative
+to the otherwise optimized build with scalar Rust packing (median −5.77%).
+The first attempt at a four-way load let LLVM split the red channel into
+individual byte moves. Two interleaved loads and three unzips kept it in
+vector registers. A standalone Android static test of the same conversion
+under `qemu-aarch64 -cpu cortex-a53` passed all 16,777,216 RGB inputs and
+the padded and partial row test. The final ARM64 callback comparison also
+matched the host base on all 327 games for 12 frames in **both** formats.
+The ARMv7 and x86-64 code sections were byte-identical before and after
+the ARM64 conversion change.
+
+`CPU_TIME=1 DETAIL=1 PAIR="$second" taskset -c 2 target/bench "$first" "$rom" 900`
+with `tests/core_bench.c` used 900 warm-up and 900 measured frames on
+Linux x86-64, with other checks running. Alternate order each frame,
+repeat with libraries reversed and average each core's two means per game.
+Across eight private Mega Drive titles and six per 8-bit system, mean CPU
+time fell a median 9.54% against the base (25/26 wins). The per-game p95
+fell in all 26 by a median 6.72%. Williams Arcade's Greatest Hits took
+2.16% more mean CPU time in the initial pair. In six alternating-order
+runs at each length its pooled change was +0.47% over 900 measured frames
+and +0.49% over 2,400. The corresponding median changes were −2.16% and
+−0.37%. A consistent timing improvement for this game remains unproven.
+
+Against GPGX the median change in mean CPU time was −13.07% (17/26 wins).
+By system it was +11.79% for Mega Drive, −16.99% for Master System,
+−1.83% for Game Gear and −30.45% for SG-1000. The median change in p95
+was −0.63% (14/26 wins).
+
+A breakdown by symbol of the 50 private Mega Drive games before changing
+RGB565 packing reproduced their warmed ARM64 totals. Among the 27 games
+above GPGX the median share in `Genesis::run_until` was 18.11%, including
+inlined 68000 dispatch. The YM2612 clock accounted for 15.46%. Comix Zone
+spent 25.7% in the former and 15.5% in the latter. Prioritize these paths
+and retain games with heavy sprite and pattern updates in the sample.
+
+`python3 -I tests/test_mobile_checks.py` passed four tests and
+`bash scripts/check-mobile.sh` passed Android arm64-v8a, armeabi-v7a and
+x86_64 ELF, dependency, symbol and 16 KiB alignment checks, plus the
+25-symbol host smoke test. iOS builds were **not run** because this Linux
+host has no Xcode. Signed APK/AAB and IPA tests, device timing, thermal and
+power checks, and App Store and Play Store review were **not run**.
+Instruction counts and Linux CPU times cannot establish a device lead
+or certify a store submission.
 
 ### 2026-12-18 · Z80 polling, Sega video and audio across all six systems (M14k)
 
