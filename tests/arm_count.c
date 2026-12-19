@@ -4,7 +4,9 @@
  * program needs no dynamic linker and runs as it is under qemu-aarch64 or
  * qemu-arm.
  * Usage: arm_count rom warm state [frames] [settle]
- * Without the state file, runs `warm` frames from power-on under core_bench's
+ * Use - as the state argument to run continuously from boot, with no
+ * serialization or restore before the measured window.
+ * For a missing state file, runs `warm` frames from power-on under core_bench's
  * controller script and saves the state there. With it, loads it and runs
  * `frames` frames (default 30) more of the script in arm_count_window,
  * between two calls of arm_count_mark, the markers tests/tb_count.c counts
@@ -200,20 +202,28 @@ int main(int argc, char **argv) {
     retro_init();
     struct game_info game = {argv[1], rom, len, NULL};
     if (!retro_load_game(&game)) { fprintf(stderr, "load failed: %s\n", argv[1]); return 2; }
-    size_t size = retro_serialize_size(), got;
-    void *state = slurp(argv[3], &got);
-    if (!state) {
-        state = malloc(size);
+    if (!strcmp(argv[3], "-")) {
         for (long i = 0; i < warm; i++) run_frame(i);
-        FILE *f = fopen(argv[3], "wb");
-        if (!state || !retro_serialize(state, size) || !f || fwrite(state, 1, size, f) != size ||
-            fclose(f)) {
-            fprintf(stderr, "cannot save %s\n", argv[3]);
+    } else {
+        size_t size = retro_serialize_size(), got;
+        void *state = slurp(argv[3], &got);
+        if (!state) {
+            state = malloc(size);
+            for (long i = 0; i < warm; i++) run_frame(i);
+            FILE *f = fopen(argv[3], "wb");
+            if (!state || !retro_serialize(state, size) || !f || fwrite(state, 1, size, f) != size ||
+                fclose(f)) {
+                fprintf(stderr, "cannot save %s\n", argv[3]);
+                return 2;
+            }
+            return 0;
+        }
+        if (got != size || !retro_unserialize(state, got)) {
+            fprintf(stderr, "cannot load %s\n", argv[3]);
             return 2;
         }
-        return 0;
+        free(state);
     }
-    if (got != size || !retro_unserialize(state, got)) { fprintf(stderr, "cannot load %s\n", argv[3]); return 2; }
     long settle = argc > 5 ? strtol(argv[5], NULL, 10) : 0;
     for (long i = 0; i < settle; i++) run_frame(warm + i);
     arm_count_window(warm + settle, frames);

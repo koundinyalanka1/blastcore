@@ -12,7 +12,9 @@
 # that state with qemu's in_asm and exec logs (tests/tb_count.c). SETTLE
 # advances both builds by this many uncounted frames after loading the
 # state (default 0), using the same ongoing input script. Counting
-# runs at about a second per frame. ARCH=host counts this host's
+# runs at about a second per frame. FROM_BOOT=1 skips the save and restore,
+# which also sends all the warmup frames through the tracer (slow).
+# ARCH=host counts this host's
 # instructions instead, with a native build under callgrind (a few frames a
 # second).
 # Environment: ARCH=a64|a32|host (default a64); BASE=<revision> also measures
@@ -30,6 +32,8 @@ rom=${1:?usage: scripts/arm-count.sh <rom> [warm] [frames]}
 warm=${2:-3000}
 frames=${3:-30}
 settle=${SETTLE:-0}
+from_boot=${FROM_BOOT:-0}
+[[ $from_boot == 0 || $from_boot == 1 ]] || { echo "arm-count: FROM_BOOT must be 0 or 1" >&2; exit 2; }
 for value in "$warm" "$frames" "$settle"; do
   [[ $value =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "arm-count: invalid frame count: $value" >&2; exit 2; }
 done
@@ -78,24 +82,27 @@ build() {
 
 # count <program> <state file>: instructions per frame of the window
 count() {
-  if [ ! -f "$2" ]; then
+  local state=$2
+  if [ "$from_boot" = 1 ]; then
+    state=-
+  elif [ ! -f "$state" ]; then
     # Bash clears errexit in command substitutions. Stop here on startup
     # failure instead of trying to count from a missing state.
     if [ "$arch" = host ]; then
-      "$1" "$rom" "$warm" "$2.$$" || return 1
+      "$1" "$rom" "$warm" "$state.$$" || return 1
     else
-      "$qemu" "$1" "$rom" "$warm" "$2.$$" || return 1
+      "$qemu" "$1" "$rom" "$warm" "$state.$$" || return 1
     fi
-    mv -f "$2.$$" "$2" || return 1
+    mv -f "$state.$$" "$state" || return 1
   fi
   local out
   if [ "$arch" = host ]; then
     valgrind --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file="$tmp/cg" \
-      "$1" "$rom" "$warm" "$2" "$frames" "$settle" >/dev/null 2>"$tmp/cg.err" ||
+      "$1" "$rom" "$warm" "$state" "$frames" "$settle" >/dev/null 2>"$tmp/cg.err" ||
       { echo "arm-count: callgrind failed: $(tail -3 "$tmp/cg.err")" >&2; exit 1; }
     out="total $(grep -E '^(summary|totals):' "$tmp/cg" | head -1 | awk '{print $2}')"
   else
-    out=$("$qemu" -d in_asm,exec,nochain -D /dev/fd/3 "$1" "$rom" "$warm" "$2" "$frames" "$settle" \
+    out=$("$qemu" -d in_asm,exec,nochain -D /dev/fd/3 "$1" "$rom" "$warm" "$state" "$frames" "$settle" \
       3>&1 1>/dev/null | "$tmp/tb_count" arm_count_mark "$arch") ||
       { echo "arm-count: counting failed: $out" >&2; exit 1; }
   fi
@@ -108,6 +115,7 @@ build "$PWD" "$PWD/$dir/target" "$dir/arm_count-new-$arch"
 # own directory.
 new=$(count "$dir/arm_count-new-$arch" "$tmp/new-$key.state")
 name=$(basename "$rom")
+if [ "$from_boot" = 1 ]; then name="$name (from boot)"; fi
 if [ -n "${BASE:-}" ]; then
   base=$(git rev-parse --verify "$BASE^{commit}")
   # A cached executable must support the same arguments as the current harness.

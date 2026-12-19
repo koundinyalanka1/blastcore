@@ -412,6 +412,41 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Continuous boot timing and Start probes (M14k)
+
+- `tests/arm_count.c` accepts `-` instead of a state to run the input
+  script from power-on without serializing or restoring. The same
+  callback checks run throughout warmup, settling and measurement.
+  `FROM_BOOT=1` selects this path in `scripts/arm-count.sh`. The Start
+  replay also accepts `-` and skips creating a state for either build.
+- On Master System Sonic Blast (Brazil), at frame 1200 on emulated
+  Cortex-A7, the reference core's own native ARMv7 save and reload
+  changed audio hashes on 31 of the next 36 measured frames after
+  settling for 12. Sample counts differed on 21, pictures on none.
+  Blastcore at `3e44ccf` matched its uninterrupted run on all three
+  measures. Use uninterrupted boot for ARMv7 comparisons.
+- Built the Linux hard-float ARMv7 harness and both cores with the same
+  VFPv3-D16 baseline, measured under QEMU 7.2 with
+  `FMT=rgb565 qemu-arm -cpu cortex-a7 -plugin "$meter" "$probe" "$rom" 1200 - 36 12`
+  and a local counter between the two harness markers. Against GPGX
+  `51348f6` the 39 targeted games at `3e44ccf` took a median 45.72%
+  more instructions. Blastcore led 2/12 Genesis, 0/10 Master System,
+  0/8 Game Gear and 3/9 SG-1000. This difficult subset and ABI are
+  separate from the 327-game ARM64 sweep.
+- `FROM_BOOT=1 SETTLE=2 FMT=rgb565 ARCH=a64 bash scripts/arm-count.sh "$rom" 10 3`
+  returned 1,050,235 instructions per frame on Sonic Blast. The same
+  command without `FROM_BOOT` matched. `FROM_BOOT=3` failed as intended.
+  `bash -n scripts/arm-count.sh` and both C builds with `-O2 -Wall -Wextra -Werror`
+  passed. `python3 -I tests/test_response.py` passed five tests.
+- The host hash harness gave identical output with `1200 - 36 12` and
+  with the corresponding state in all six games. The two branches of
+  `FMT=rgb565 python3 scripts/check-response.py "$probe" "$rom" - --compare "$second"`
+  passed 90 frames each, and response timings matched the state-based
+  check. Tested Sonic Blast, Wonder Boy III, After Burner, Bank Panic
+  and Sonic 2 on both Genesis and Game Gear.
+- **Not run** on physical devices, iOS or with real Pico and Sega CD
+  games. The diagnostic changes do not enter the shipping core.
+
 ### 2026-12-19 · Paired FPS and late frames at `3e44ccf` (M14k)
 
 Built `tests/core_bench.c` with `cc -std=gnu11 -O2 -Wall -Wextra -Werror`

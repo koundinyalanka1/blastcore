@@ -562,6 +562,13 @@ SETTLE=12 BASE=HEAD~1 bash scripts/arm-count.sh rom.gg 1200 36
 caches, then measures frames 1212–1247. Measure both immediate and warmed
 windows when changing how save states rebuild the renderer.
 
+Use `FROM_BOOT=1 SETTLE=2 bash scripts/arm-count.sh rom.gg 10 3` to
+measure frames 12–14 after an uninterrupted boot. This skips both
+serialization and restore for each build. Only the measured window
+contributes to the total, although tracing also processes the warmup,
+so start with a short run. This is useful when a save state changes
+audio timing or omits a hardware register.
+
 To verify that an ARM build reproduces a host build after loading the same
 state, compile `tests/arm_count.c` separately with `-DHASH_AV`. This replaces
 the counters with one line per frame containing the number of video frames,
@@ -595,6 +602,15 @@ the three runs to check the 16-bit path. For comparisons between cores,
 record the format each core actually supplies. GPGX's libretro build uses
 a 16-bit renderer even when the frontend requests XRGB8888.
 
+Pass `-` in place of a state path to run the hash harness from boot.
+For example, compare continuous output with restored output for the
+same executable and video format before using a snapshot for timing.
+
+```sh
+"$dir/hash-host" "$rom" 1200 - 12 12 > "$run/boot"
+cmp "$run/host" "$run/boot"
+```
+
 ### Checking the response to Start
 
 Use the host executable above to measure a game's response to a button
@@ -608,7 +624,9 @@ FMT=rgb565 python3 scripts/check-response.py "$dir/hash-host" "$rom" "$run/state
   --compare "$dir/hash-previous" --warm 1200 --settle 12 --frames 90
 ```
 
-Both runs restore the same state and settle with the normal controls.
+Both runs normally restore the same state and settle with the normal
+controls. Pass `-` for the state to replay both branches from boot
+instead. Rebuild all probe executables with the current harness first.
 One replay releases Start throughout the measured window. The other
 holds it for the first five frames. Other inputs stay identical. Frame
 zero is the first measured frame. The script reports the first different

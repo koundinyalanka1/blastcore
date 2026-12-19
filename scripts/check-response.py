@@ -2,7 +2,7 @@
 """Report the first visual and audible differences after pressing Start.
 
 Build tests/arm_count.c with -DHASH_AV and link it to each core to test.
-Use the same ROM and a compatible state for all replays. See DIAGNOSTICS.md.
+Use compatible states or pass - to run each replay from boot. See DIAGNOSTICS.md.
 """
 
 import argparse
@@ -59,7 +59,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path, help="executable built with -DHASH_AV")
     parser.add_argument("rom", type=Path)
-    parser.add_argument("state", type=Path, help="state for this ROM, created if missing")
+    parser.add_argument("state", type=Path,
+                        help="state for this ROM, created if missing, or - for a continuous run")
     parser.add_argument("--compare", type=Path, help="second probe with compatible save states")
     parser.add_argument("--warm", type=int, default=1200)
     parser.add_argument("--settle", type=int, default=12)
@@ -67,10 +68,11 @@ def main():
     args = parser.parse_args()
     if min(args.warm, args.settle) < 0 or args.frames <= 0:
         parser.error("warmup and settling must be nonnegative and frames must be positive")
-    if not args.state.exists():
-        subprocess.run([args.probe.resolve(), args.rom, str(args.warm), args.state], check=True)
-    if not args.state.is_file() or not os.access(args.state, os.R_OK):
-        parser.error("expected a regular save-state file")
+    if args.state != Path("-"):
+        if not args.state.exists():
+            subprocess.run([args.probe.resolve(), args.rom, str(args.warm), args.state], check=True)
+        if not args.state.is_file() or not os.access(args.state, os.R_OK):
+            parser.error("expected a regular save-state file")
     results = []
     for pressed in (False, True):
         run = replay(args, args.probe.resolve(), pressed)

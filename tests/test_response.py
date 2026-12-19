@@ -1,8 +1,10 @@
 """Synthetic Start-probe checks. Run with python3 -I tests/test_response.py."""
 
+import io
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 
 script = Path(__file__).resolve().parents[1] / "scripts/check-response.py"
@@ -10,6 +12,21 @@ response = runpy.run_path(str(script))["response"]
 
 
 class ResponseTest(unittest.TestCase):
+    def test_from_boot_skips_state_creation_in_both_probes(self):
+        argv = [str(script), "probe", "test.sms", "-", "--compare", "other",
+                "--warm", "3", "--frames", "1", "--settle", "2"]
+        with (patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO),
+              patch("subprocess.run") as save, patch("subprocess.check_output") as replay):
+            replay.return_value = b"1 1 a b\n" + bytes(4)
+            runpy.run_path(str(script))["main"]()
+        save.assert_not_called()
+        self.assertEqual(replay.call_count, 4)
+        for call, probe, mode in zip(replay.call_args_list, ["probe", "other"] * 2,
+                                     ["off", "off", "on", "on"]):
+            self.assertEqual(call.args[0], [Path(probe).resolve(), Path("test.sms"),
+                                            "3", Path("-"), "1", "2"])
+            self.assertEqual(call.kwargs["env"]["START_PROBE"], mode)
+
     def test_moving_a_sample_to_another_callback_is_silent(self):
         audio = bytes(range(24))
         off = ([b"a", b"b"], [3, 6], audio)
