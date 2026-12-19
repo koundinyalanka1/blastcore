@@ -16,6 +16,43 @@ fn pixel(m: &Sms, x: usize, y: usize) -> u32 {
 }
 
 #[test]
+fn port_timing_includes_prefixes_and_the_interrupt_delay_after_ei() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    for code in [
+        [0xd3, 0x7f, 0, 0],    // OUT (n),A
+        [0xdd, 0xdb, 0x7e, 0], // DD IN A,(n)
+        [0xfd, 0xd3, 0x7f, 0], // FD OUT (n),A
+        [0xed, 0x78, 0, 0],    // IN A,(C)
+        [0xdd, 0xed, 0x79, 0], // DD OUT (C),A
+        [0xfd, 0xed, 0xb3, 0], // FD OTIR
+    ] {
+        for pending in [false, true] {
+            m.hw.ram[0] = 0xfb; // EI
+            m.hw.ram[1..5].copy_from_slice(&code);
+            m.hw.audio_write = None;
+            m.hw.instr = (0, !pending);
+            m.hw.line_cycle = 37;
+            let cpu = &mut m.z80;
+            cpu.reset();
+            cpu.pc = 0xc000;
+            cpu.irq = false;
+            cpu.step(&mut m.hw);
+            cpu.irq = pending;
+            cpu.b = 2;
+            cpu.c = 0x7f;
+            cpu.step(&mut m.hw);
+            assert_eq!(m.hw.instr, (0xc001, pending), "{code:x?}");
+            let offset = if pending {
+                0
+            } else {
+                crate::cpu::z80::base_cycles(code)
+            };
+            assert_eq!(m.hw.access(), 37 + offset, "{code:x?}");
+        }
+    }
+}
+
+#[test]
 fn stack_writes_match_ordered_bus_writes_across_pages_and_mapper_registers() {
     for (model, rom) in [
         (Model::MasterSystem, SMS),

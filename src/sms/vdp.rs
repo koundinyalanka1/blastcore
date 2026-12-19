@@ -517,10 +517,20 @@ impl Vdp {
         if self.skip_render {
             return;
         }
-        let key = (self.cram, self.regs[7], self.mode4(), self.kind);
-        if self.remap_key != Some(key) {
+        let mode4 = self.mode4();
+        let fixed = !mode4 && matches!(self.kind, Kind::Tms | Kind::Sms);
+        if !self
+            .remap_key
+            .as_ref()
+            .is_some_and(|(cram, bg, mode, kind)| {
+                *bg == self.regs[7]
+                    && *mode == mode4
+                    && *kind == self.kind
+                    && (fixed || *cram == self.cram)
+            })
+        {
             self.remap_lut = self.colours();
-            self.remap_key = Some(key);
+            self.remap_key = Some((self.cram, self.regs[7], mode4, self.kind));
         }
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
         crate::palette::expand_sms(line, &self.last_idx, &self.remap_lut);

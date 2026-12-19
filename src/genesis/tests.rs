@@ -994,6 +994,36 @@ fn check_fast_reads(g: &mut Genesis) -> u64 {
 }
 
 #[test]
+fn long_reads_match_both_word_transfers_through_mapping_boundaries() {
+    let mut rom = rom_with_header(0x20000, b"GM 00000000-00", b"PLAIN");
+    for (i, b) in rom.iter_mut().enumerate().skip(0x400) {
+        *b = (i >> 13) as u8 ^ i as u8;
+    }
+    let mut g = Genesis::new(&rom, None).unwrap();
+    let mut bus = main_bus(&mut g);
+    bus.write16(0xff0000, 0x1122);
+    bus.write16(0xff0002, 0x3344);
+    bus.write16(0xfffffe, 0x5566);
+    assert_eq!(bus.read32(0xff0000), 0x1122_3344);
+    assert_eq!(bus.read32(0xe0fffe), 0x5566_1122);
+    for enable in [1, 0] {
+        bus.write8(0xa130f1, enable);
+        for a in [
+            0x400, 0xfffe, 0x1fffc, 0x1fffe, 0x20000, 0x1ffffe, 0x200000, 0x3ffffe, 0xff0002,
+            0xfffffc, 0xfffffe,
+        ] {
+            let hi = bus.read16(a);
+            let lo = bus.read16((a + 2) & 0xff_ffff);
+            assert_eq!(
+                bus.read32(a),
+                u32::from(hi) << 16 | u32::from(lo),
+                "address {a:x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_fast_read_table_follows_every_mapper() {
     let all = u64::MAX;
     // ROMs of up to 2 MiB get SRAM at $200000 unless their header says

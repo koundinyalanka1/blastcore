@@ -133,7 +133,7 @@ impl SpriteRows {
 #[derive(Clone)]
 pub struct Vdp {
     pub vram: Box<[u8; 0x10000]>,
-    pub(super) background: crate::background::Background<[u16; 6], 328, 1024>,
+    pub(super) background: crate::background::Background<[u16; 4], 328, 1024>,
     /// Internal copy of the sprite table: Y, size and link come from here,
     /// updated only by VRAM writes inside the table (GPGX `sat`).
     sat: Box<[u8; 0x400]>,
@@ -1411,9 +1411,9 @@ impl Vdp {
             let tx = (px & 7) as usize;
             let key = [
                 names as u16,
-                (py % rows) as u16,
-                im2 as u16,
-                cells as u16,
+                // Tile row in bits 0..3, interlace in bit 4 and
+                // plane width in cells (32, 64 or 128) above it.
+                (py % rows) as u16 | (im2 as u16) << 4 | cells as u16,
                 col as u16,
                 width as u16,
             ];
@@ -1435,6 +1435,14 @@ impl Vdp {
                 self.background.put(index, key, pages, row);
                 out[..w].copy_from_slice(&row[tx..tx + w]);
             }
+            return;
+        }
+
+        if per_col && !win_bug && width == self.width as u32 {
+            // Vertical scroll changes on aligned pairs in the source
+            // plane. Decode one pair per VSRAM entry, then crop both
+            // ends together. The leading pair has its own scroll rule.
+            self.column_pairs(which, base, hs, vline, im2, out);
             return;
         }
 
@@ -1491,6 +1499,46 @@ impl Vdp {
                 x += n;
             }
         }
+    }
+
+    #[inline(never)]
+    fn column_pairs(
+        &self,
+        which: usize,
+        base: usize,
+        hs: u32,
+        vline: u32,
+        im2: bool,
+        out: &mut [u8; MAX_W],
+    ) {
+        let (cells, shift, hmask) = self.plane_layout(im2);
+        let wmask = cells * 8 - 1;
+        let fine = hs & 15;
+        let rows = if im2 { 16 } else { 8 };
+        let left_vs = if self.h40() {
+            u32::from(self.vsram[38] & self.vsram[39])
+        } else {
+            0
+        };
+        let mut pairs = [[[0u8; 8]; 2]; 21];
+        let mut px = fine.wrapping_sub(hs) & wmask;
+        let draw = |pair: &mut [[u8; 8]; 2], vs: u32, px: u32| {
+            let py = (vline + vs) & hmask;
+            let names = base + (((py / rows) << shift) & 0x1fc0) as usize;
+            let a = names + (px / 4) as usize;
+            pair[0] = self.cell_pixels(self.word(a), py % rows, im2);
+            pair[1] = self.cell_pixels(self.word(a + 2), py % rows, im2);
+        };
+        if fine != 0 {
+            draw(&mut pairs[0], left_vs, px.wrapping_sub(16) & wmask);
+        }
+        for (i, pair) in pairs[1..=self.width / 16].iter_mut().enumerate() {
+            draw(pair, self.vsram[2 * i + which] as u32, px);
+            px = (px + 16) & wmask;
+        }
+        let start = 16 - fine as usize;
+        out[..self.width]
+            .copy_from_slice(&pairs.as_flattened().as_flattened()[start..start + self.width]);
     }
 
     fn window(&self, line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
@@ -2362,6 +2410,64 @@ mod cell_tests {
             *c = xorshift(seed) as u16 & 0xeee;
         }
         v
+    }
+
+    #[test]
+    fn column_pairs_match_individual_scrolled_pixels() {
+        let mut seed = 0x7e19_7a11;
+        let mut v = noisy_vdp(&mut seed);
+        v.regs[2] = 0x38;
+        v.regs[4] = 6;
+        v.regs[11] = 4;
+        v.regs[13] = 0x28;
+        for width in [256, 320] {
+            v.width = width;
+            v.regs[12] = u8::from(width == 320);
+            for im2 in [false, true] {
+                let rows = if im2 { 16 } else { 8 };
+                for mode in 0..16 {
+                    v.regs[16] = mode & 3 | (mode >> 2) << 4;
+                    let (cells, shift, hmask) = v.plane_layout(im2);
+                    for fine in 0..16 {
+                        let hs = xorshift(&mut seed) & 0x3f0 | fine;
+                        let y = xorshift(&mut seed) % 224;
+                        let line = if im2 { 2 * y + 1 } else { y };
+                        for vs in &mut v.vsram {
+                            *vs = xorshift(&mut seed) as u16;
+                        }
+                        for (which, base) in [(0, 0xe000), (1, 0xc000)] {
+                            let a = 0xa000 + which * 2;
+                            v.vram[a..a + 2].copy_from_slice(&(hs as u16).to_be_bytes());
+                            let mut out = [0; MAX_W];
+                            v.plane(which, y, line, im2, &mut out);
+                            for (x, &pixel) in out[..width].iter().enumerate() {
+                                let x = x as u32;
+                                let vs = if x < fine {
+                                    if width == 320 {
+                                        v.vsram[38] & v.vsram[39]
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    v.vsram[2 * ((x - fine) / 16) as usize + which]
+                                };
+                                let px = x.wrapping_sub(hs) % (cells * 8);
+                                let py = (line + u32::from(vs)) & hmask;
+                                let name = base + (((py / rows) << shift) & 0x1fc0) + 2 * (px / 8);
+                                let entry = v.word(name as usize);
+                                let (row, attr) = v.cell_row(entry, py % rows, im2);
+                                let colour = (row >> (28 - 4 * (px % 8))) as u8 & 15;
+                                assert_eq!(
+                                    pixel,
+                                    attr | colour,
+                                    "{width} {im2} {mode} {fine} {which} {x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

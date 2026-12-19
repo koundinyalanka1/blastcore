@@ -9,6 +9,13 @@ use crate::state::{StateReader, StateWriter};
 pub trait M68kBus {
     fn read8(&mut self, addr: u32) -> u8;
     fn read16(&mut self, addr: u32) -> u16;
+    /// A long read at an even, 24-bit address. Only combine the two
+    /// words when both come from the same plain memory mapping.
+    fn read32(&mut self, addr: u32) -> u32 {
+        let hi = u32::from(self.read16(addr));
+        let lo = u32::from(self.read16((addr + 2) & 0xff_ffff));
+        hi << 16 | lo
+    }
     fn write8(&mut self, addr: u32, value: u8);
     fn write16(&mut self, addr: u32, value: u16);
     /// Interrupt acknowledge; return a vector number or `None` for autovector.
@@ -236,11 +243,7 @@ impl M68000 {
         match sz {
             1 => Ok(u32::from(bus.read8(addr))),
             2 => Ok(u32::from(bus.read16(addr))),
-            _ => {
-                let hi = u32::from(bus.read16(addr));
-                let lo = u32::from(bus.read16((addr + 2) & 0xff_ffff));
-                Ok(hi << 16 | lo)
-            }
+            _ => Ok(bus.read32(addr)),
         }
     }
 
@@ -291,8 +294,12 @@ impl M68000 {
     }
 
     fn fetch_l<B: M68kBus>(&mut self, bus: &mut B) -> R<u32> {
-        let hi = self.fetch(bus)?;
-        Ok(hi << 16 | self.fetch(bus)?)
+        if self.pc & 1 != 0 {
+            return self.raise(self.pc, false, true);
+        }
+        let value = bus.read32(self.pc & 0xff_ffff);
+        self.pc = self.pc.wrapping_add(4);
+        Ok(value)
     }
 
     fn push<B: M68kBus>(&mut self, bus: &mut B, sz: u32, v: u32) -> R<()> {

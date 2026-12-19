@@ -720,6 +720,10 @@ impl Z80Bus for Hw {
         }
     }
 
+    fn port_instruction(&mut self, pc: u16, irq_pending: bool) {
+        self.instr = (pc, irq_pending);
+    }
+
     fn input(&mut self, port: u16) -> u8 {
         self.read_port(port as u8)
     }
@@ -790,18 +794,14 @@ impl Hw {
     #[inline(always)]
     fn peek_mem(&self, addr: u16, fetching: bool) -> (u8, bool) {
         let page = self.read_map[addr as usize >> 10];
-        if page == SLOW_PAGE {
-            return self.peek_slow(addr, fetching);
+        let offset = addr as usize & 0x3ff;
+        if page < RAM_PAGE {
+            (self.rom[page as usize | offset], false)
+        } else if page != SLOW_PAGE {
+            (self.ram[(page & !RAM_PAGE) as usize | offset], false)
+        } else {
+            self.peek_slow(addr, fetching)
         }
-        let i = (page & !RAM_PAGE) as usize | (addr as usize & 0x3ff);
-        (
-            if page & RAM_PAGE != 0 {
-                self.ram[i]
-            } else {
-                self.rom[i]
-            },
-            false,
-        )
     }
 
     /// `peek_mem` decoding the address in full. Opcode and operand fetches
@@ -1734,10 +1734,6 @@ impl Sms {
                     crate::trace::z80(self.frames, z.pc, mclk, z.a, z.irq, z.iff1);
                 }
                 let start = self.hw.line_cycle;
-                let z = &self.z80;
-                // HALT never accesses a port. Until an SG-1000 PSG wait,
-                // line_cycle itself is still the start cycle.
-                self.hw.instr = (z.pc, z.irq && z.iff1);
                 let c = self.z80.step_deferred(&mut self.hw);
                 #[cfg(feature = "gpgx-parity")]
                 if std::mem::take(&mut sticky_next) {

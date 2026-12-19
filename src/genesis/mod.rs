@@ -819,6 +819,23 @@ impl M68kBus for MainBus<'_> {
     }
 
     #[inline]
+    fn read32(&mut self, a: u32) -> u32 {
+        if let Some(value) = self.hw.cart.linear_read32(a) {
+            return value;
+        }
+        if a >= 0xe0_0000 {
+            let i = (a & 0xffff) as usize;
+            if let Some(bytes) = self.hw.ram.get(i..i + 4) {
+                // Work RAM stores each word in little-endian byte order.
+                return u32::from_le_bytes(bytes.try_into().unwrap()).rotate_left(16);
+            }
+        }
+        let hi = u32::from(self.read16(a));
+        let lo = u32::from(self.read16((a + 2) & 0xff_ffff));
+        hi << 16 | lo
+    }
+
+    #[inline]
     fn read16_fast(&mut self, a: u32) -> Option<u16> {
         let hw = &*self.hw;
         let w = if a >= 0xe0_0000 {
@@ -1611,22 +1628,24 @@ impl Genesis {
         self.hw.irq_delaying = false;
         let mut ipl = self.hw.vdp.ipl();
         self.cpu.ipl = ipl;
+        if !self.cpu.can_execute(ipl) {
+            return None;
+        }
+        // The bus sees the current time in line_cycle. Only leaving
+        // this loop needs the scheduler time and previous E-clock phase.
+        let mut mclk = self.cpu_mclk;
         loop {
             debug_assert_eq!(ipl, self.hw.vdp.ipl());
-            if !self.cpu.can_execute(ipl) {
-                return None;
-            }
             #[cfg(feature = "trace")]
             {
-                let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, self.cpu_mclk);
+                let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, mclk);
                 crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
             }
-            if self.cpu_mclk >= self.hw.refresh {
-                self.hw.refresh = self.cpu_mclk + REFRESH_MCLK;
-                self.cpu_mclk += 2 * 7;
+            if mclk >= self.hw.refresh {
+                self.hw.refresh = mclk + REFRESH_MCLK;
+                mclk += 2 * 7;
             }
-            let start = self.cpu_mclk;
-            (self.prev_start, self.prev_ipl) = (start, ipl);
+            let start = mclk;
             self.hw.line_cycle = start;
             let mut bus = MainBus {
                 hw: &mut self.hw,
@@ -1641,6 +1660,7 @@ impl Genesis {
                 || self.hw.stall != 0
                 || end >= target && writes_sr(self.cpu.opcode())
             {
+                (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, start);
                 return Some(self.finish_step(start, c, true, None, z80_ctl, target));
             }
             // As `finish_step` does.
@@ -1650,20 +1670,22 @@ impl Genesis {
             {
                 self.hw.refresh += REFRESH_MCLK;
             }
-            self.cpu_mclk = end;
-            if end >= target {
-                return Some(false);
+            if end >= target || self.hw.irq_hold.is_some() {
+                (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
+                return (end >= target).then_some(false);
             }
-            if self.hw.irq_hold.is_some() {
+            // VDP control writes that raise the interrupt level leave
+            // via irq_mid or irq_hold above. A write may lower it.
+            let next = if ipl == 0 { 0 } else { self.hw.vdp.ipl() };
+            if ipl != 0 {
+                self.cpu.ipl = next;
+            }
+            if !self.cpu.can_execute(next) {
+                (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
                 return None;
             }
-            // Only VDP control writes can raise the level within this
-            // loop. Both paths out (irq_mid, irq_hold) were checked above.
-            // A write can also silence an already asserted interrupt.
-            if ipl != 0 {
-                ipl = self.hw.vdp.ipl();
-                self.cpu.ipl = ipl;
-            }
+            ipl = next;
+            mclk = end;
         }
     }
 

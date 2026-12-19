@@ -13,6 +13,8 @@
  * XRGB8888 video, as RetroPal asks for; FMT=rgb565 asks for 16-bit video.
  * Compile separately with -DHASH_AV to compare per-frame output across
  * architectures. That build hashes the callbacks instead of counting.
+ * Both modes reject a missing frame or audio batch, including during
+ * warmup and settling. Compare counts with the same harness revision.
  * Optional, outside the baseline.
  */
 #include <stdbool.h>
@@ -36,19 +38,15 @@ size_t retro_serialize_size(void);
 bool retro_serialize(void *, size_t);
 bool retro_unserialize(const void *, size_t);
 
-static unsigned pad;
+static unsigned pad, drawn, samples;
 static int want_format = 1; /* 1=XRGB8888, 2=RGB565 */
-#ifdef HASH_AV
 static bool format_accepted;
-#endif
 
 static bool env(unsigned cmd, void *data) {
     switch (cmd) {
     case 10: /* SET_PIXEL_FORMAT */
         if (*(int *)data != want_format) return false;
-#ifdef HASH_AV
         format_accepted = true;
-#endif
         return true;
     case 51 | 0x10000: return true; /* GET_INPUT_BITMASKS */
     case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
@@ -58,18 +56,19 @@ static bool env(unsigned cmd, void *data) {
 }
 #ifdef HASH_AV
 static uint64_t video_hash, audio_hash;
-static unsigned drawn, samples;
 
 static uint64_t mix(uint64_t hash, uint32_t value) {
     return (hash ^ value) * UINT64_C(1099511628211);
 }
+#endif
 static void video(const void *d, unsigned w, unsigned h, size_t pitch) {
-    if (!format_accepted || !d || pitch < (size_t)w * (want_format == 1 ? 4 : 2)) {
+    if (!format_accepted || !d || !w || !h || pitch < (size_t)w * (want_format == 1 ? 4 : 2)) {
         fprintf(stderr, "missing video or unexpected pixel format\n");
         exit(3);
     }
-    video_hash ^= ((uint64_t)w << 32) | h;
     drawn++;
+#ifdef HASH_AV
+    video_hash ^= ((uint64_t)w << 32) | h;
     for (unsigned y = 0; y < h; y++) {
         const void *row = (const uint8_t *)d + y * pitch;
         for (unsigned x = 0; x < w; x++) {
@@ -77,20 +76,25 @@ static void video(const void *d, unsigned w, unsigned h, size_t pitch) {
             video_hash = mix(video_hash, pixel);
         }
     }
+#endif
 }
 static void sample(int16_t l, int16_t r) {
     samples++;
+#ifdef HASH_AV
     audio_hash = mix(audio_hash, ((uint32_t)(uint16_t)l << 16) | (uint16_t)r);
+#else
+    (void)l; (void)r;
+#endif
 }
 static size_t batch(const int16_t *d, size_t n) {
+    if (!d && n) { fprintf(stderr, "null audio batch\n"); exit(3); }
+#ifdef HASH_AV
     for (size_t i = 0; i < n; i++) sample(d[2 * i], d[2 * i + 1]);
+#else
+    samples += n;
+#endif
     return n;
 }
-#else
-static void video(const void *d, unsigned w, unsigned h, size_t p) { (void)d; (void)w; (void)h; (void)p; }
-static void sample(int16_t l, int16_t r) { (void)l; (void)r; }
-static size_t batch(const int16_t *d, size_t n) { (void)d; return n; }
-#endif
 static void poll(void) {}
 static int16_t input(unsigned port, unsigned dev, unsigned idx, unsigned id) {
     (void)idx;
@@ -104,17 +108,24 @@ static void controls(unsigned i) {
     if (i > 600) pad = 1u << 7 | (i / 30 % 2 ? 1u << 8 : 1u << 0);
 }
 
+/* An error caught inside a core can leave retro_run returning early.
+ * Never report that as a fast frame, even if the next frame recovers. */
+static inline void run_frame(long frame) {
+    controls((unsigned)frame);
+    drawn = samples = 0;
+    retro_run();
+    if (drawn != 1 || !samples) {
+        fprintf(stderr, "frame %ld delivered %u pictures and %u audio samples\n",
+                frame, drawn, samples);
+        exit(3);
+    }
+}
+
 #ifdef HASH_AV
 static void arm_count_window(long warm, long frames) {
     for (long i = 0; i < frames; i++) {
-        controls((unsigned)(warm + i));
-        drawn = samples = 0;
         video_hash = audio_hash = UINT64_C(1469598103934665603);
-        retro_run();
-        if (!drawn || !samples) {
-            fprintf(stderr, "missing output at frame %ld\n", warm + i);
-            exit(3);
-        }
+        run_frame(warm + i);
         printf("%u %u %016llx %016llx\n", drawn, samples,
                (unsigned long long)video_hash, (unsigned long long)audio_hash);
     }
@@ -126,7 +137,7 @@ __attribute__((noinline)) void arm_count_mark(void) { __asm__ volatile(""); }
 /* The counted frames, `warm` to `warm + frames - 1` of the script. */
 __attribute__((noinline)) void arm_count_window(long warm, long frames) {
     arm_count_mark();
-    for (long i = 0; i < frames; i++) { controls((unsigned)(warm + i)); retro_run(); }
+    for (long i = 0; i < frames; i++) run_frame(warm + i);
     arm_count_mark();
 }
 #endif
@@ -164,7 +175,7 @@ int main(int argc, char **argv) {
     void *state = slurp(argv[3], &got);
     if (!state) {
         state = malloc(size);
-        for (long i = 0; i < warm; i++) { controls((unsigned)i); retro_run(); }
+        for (long i = 0; i < warm; i++) run_frame(i);
         FILE *f = fopen(argv[3], "wb");
         if (!state || !retro_serialize(state, size) || !f || fwrite(state, 1, size, f) != size ||
             fclose(f)) {
@@ -175,7 +186,7 @@ int main(int argc, char **argv) {
     }
     if (got != size || !retro_unserialize(state, got)) { fprintf(stderr, "cannot load %s\n", argv[3]); return 2; }
     long settle = argc > 5 ? strtol(argv[5], NULL, 10) : 0;
-    for (long i = 0; i < settle; i++) { controls((unsigned)(warm + i)); retro_run(); }
+    for (long i = 0; i < settle; i++) run_frame(warm + i);
     arm_count_window(warm + settle, frames);
     return 0;
 }

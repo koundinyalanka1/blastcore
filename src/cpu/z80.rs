@@ -29,6 +29,9 @@ pub trait Z80Bus {
         self.write(addr, lo);
     }
     fn write(&mut self, addr: u16, value: u8);
+    /// Timing context for a possible port access. The address includes
+    /// any index prefix. An interrupt held off by EI can still be pending.
+    fn port_instruction(&mut self, _pc: u16, _irq_pending: bool) {}
     fn input(&mut self, port: u16) -> u8;
     fn output(&mut self, port: u16, value: u8);
     /// Data bus value during an interrupt acknowledge.
@@ -841,7 +844,13 @@ impl Z80 {
         }
         match op {
             0xcb => t + self.exec_cb(bus, x),
-            0xed => t + self.exec_ed(bus),
+            0xed => {
+                bus.port_instruction(
+                    self.pc.wrapping_sub(1 + u16::from(x != Idx::Hl)),
+                    self.irq && self.iff1,
+                );
+                t + self.exec_ed(bus)
+            }
             _ => t + self.exec_main(bus, op, x) + (x != Idx::Hl && uses_index_half(op)) as u32,
         }
     }
@@ -1112,12 +1121,20 @@ impl Z80 {
                         10
                     }
                     2 => {
+                        bus.port_instruction(
+                            self.pc.wrapping_sub(1 + u16::from(ix)),
+                            self.irq && self.iff1,
+                        );
                         let n = self.fetch(bus);
                         bus.output((self.a as u16) << 8 | n as u16, self.a);
                         self.wz = (self.a as u16) << 8 | (n.wrapping_add(1) as u16);
                         11
                     }
                     3 => {
+                        bus.port_instruction(
+                            self.pc.wrapping_sub(1 + u16::from(ix)),
+                            self.irq && self.iff1,
+                        );
                         let n = self.fetch(bus);
                         let port = (self.a as u16) << 8 | n as u16;
                         self.a = bus.input(port);

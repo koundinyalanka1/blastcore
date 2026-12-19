@@ -1039,6 +1039,19 @@ impl Cart {
         Some(u16::from_be_bytes([w[0], w[1]]))
     }
 
+    /// A long read fully inside the linear ROM prefix. Other reads
+    /// go through both word decoders, including bank and device edges.
+    #[inline(always)]
+    pub(super) fn linear_read32(&self, a: u32) -> Option<u32> {
+        if a + 2 >= self.linear_end {
+            return None;
+        }
+        let i = a as usize;
+        Some(u32::from_be_bytes(
+            self.rom.get(i..i + 4)?.try_into().unwrap(),
+        ))
+    }
+
     /// A byte read through the fast path, as [`Cart::fast_read16`].
     #[inline(always)]
     pub fn fast_read8(&self, a: u32) -> Option<u8> {

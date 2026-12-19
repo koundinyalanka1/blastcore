@@ -558,7 +558,11 @@ To verify that an ARM build reproduces a host build after loading the same
 state, compile `tests/arm_count.c` separately with `-DHASH_AV`. This replaces
 the counters with one line per frame containing the number of video frames,
 stereo sample pairs, a hash of dimensions and visible pixels, and a hash of
-both audio channels. The normal counter build still has empty callbacks.
+both audio channels. Both builds require one valid picture in the requested
+format and at least one stereo sample pair per frame, including warmup and
+settling. They exit with status 3 on missing or malformed output. The normal
+build counts callbacks without hashing their contents. Use the same harness
+revision for both measurements because the checks run inside the window.
 For example, with the host and Android static libraries built as in
 `scripts/arm-count.sh` and `cc_arm` set to the NDK's ARM64 clang driver,
 run the following from the repository root.
