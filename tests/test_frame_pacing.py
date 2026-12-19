@@ -53,10 +53,70 @@ class FramePacing(unittest.TestCase):
             status = CHECK["main"]()
             return status, json.loads(stream.getvalue())
 
+    def add_samples(self, paths, reverse, candidate=(959, 961, 960, 960, 960, 960)):
+        with paths[0].open() as f:
+            summary = list(csv.DictReader(f, delimiter="\t"))
+        for i, core in enumerate(summary):
+            core["peak_ms"] = "0.0208333" if i == reverse else "0"
+        with paths[0].open("w", newline="") as f:
+            out = csv.DictWriter(f, fieldnames=summary[0], delimiter="\t")
+            out.writeheader()
+            out.writerows(summary)
+        with paths[1].open() as f:
+            trace = list(csv.reader(f, delimiter="\t"))
+        with paths[1].open("w", newline="") as f:
+            out = csv.writer(f, delimiter="\t")
+            out.writerow(trace[0] + ["warmup_samples", "frame_samples"])
+            for row in trace[1:]:
+                n, core = map(int, row[:2])
+                counts = candidate if core - 1 == reverse else (882,) * 6
+                out.writerow(row + [counts[n - 3], counts[n]])
+
+    def test_each_frame_checked_at_each_cores_own_rate(self):
+        self.add_samples(self.paths[:2], False)
+        self.add_samples(self.paths[2:], True)
+        status, report = self.run_check()
+        self.assertEqual(status, 0)
+        for key in ("candidate", "reference"):
+            self.assertEqual(report[key]["sample_frames_checked"], 6)
+            self.assertIsNone(report[key]["first_sample_mismatch"])
+
+    def test_shifting_audio_between_frames_with_equal_peaks_and_totals_fails(self):
+        for first in (0, 3):
+            with self.subTest(first=first):
+                a = [960] * 6
+                b = a.copy()
+                a[first:first + 2] = [959, 961]
+                b[first:first + 2] = [961, 959]
+                self.add_samples(self.paths[:2], False, a)
+                self.add_samples(self.paths[2:], True, b)
+                status, report = self.run_check()
+                self.assertEqual(status, 1)
+                self.assertEqual(report["candidate"]["first_sample_mismatch"], first)
+                self.assertTrue(report["reference"]["av_ok"])
+                self.write(self.paths[:2], False)
+                self.write(self.paths[2:], True)
+
+    def test_inconsistent_or_incomplete_sample_traces_fail(self):
+        self.add_samples(self.paths[:2], False)
+        with self.assertRaisesRegex(ValueError, "only one order"):
+            CHECK["audit"](*self.paths)
+        self.add_samples(self.paths[2:], True)
+        path = self.paths[1]
+        original = path.read_text()
+        for bad in (original.replace("frame_samples", "unknown"),
+                    original.replace("959", "958"),
+                    original.replace("959", "960").replace("961", "960"),
+                    original.replace("959", "-1")):
+            path.write_text(bad)
+            with self.assertRaises(ValueError):
+                CHECK["audit"](*self.paths)
+
     def test_swapped_order_keeps_each_core_and_clock_separate(self):
         status, result = self.run_check("--require-ahead")
         self.assertEqual(status, 0)
         self.assertTrue(result["ahead"])
+        self.assertEqual(result["candidate"]["sample_frames_checked"], 0)
         self.assertEqual(result["candidate"]["wall"]["repeated"], [3])
         self.assertEqual(result["candidate"]["cpu"]["repeated"], [])
         self.assertEqual(result["reference"]["cpu"]["repeated"], [3])

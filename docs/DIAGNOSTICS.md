@@ -518,7 +518,21 @@ deadlines in capture order, and the frame numbers that ran late
 twice. It checks candidate audio delivery, input polls, video callbacks,
 matching sample totals and the two-sample drift limit across both
 orders. A reference may have a different audio clock. Its checks appear
-separately. Exit status 1 means a failed candidate check. With
+separately.
+
+Each frame log row includes stereo sample counts for the timed frame
+(`frame_samples`) and the corresponding warmup frame
+(`warmup_samples`, at `frame - timed`). The checker reconstructs the
+audio clock from power-on, verifies totals, missing callbacks, peak and
+final offsets against the summary and compares each core's delivery
+across the two orders. `first_sample_mismatch` gives the first differing
+zero-based frame, including warmup. Two legacy logs without those columns
+still work and report `sample_frames_checked` as zero. Use the same log
+format for both runs. These checks measure sample delivery to the frontend.
+Speaker latency, display latency and the alignment of sound effects with
+visible events need separate playback checks.
+
+Exit status 1 means a failed candidate check. With
 `--require-ahead`, ties and losses in either elapsed FPS comparison
 also return 1. Malformed or inconsistent inputs return 2. Repeating
 a deadline miss identifies a frame to investigate. It does not

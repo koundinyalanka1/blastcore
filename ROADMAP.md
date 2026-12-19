@@ -412,6 +412,103 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Audio delivery on each emulated frame (M14k)
+
+The optional `AV_ROWS` log in `tests/core_bench.c` now records stereo
+sample counts at each frame, including the warmup. Measurements still
+time only `retro_run`. The writes and clock checks run after timing.
+`scripts/check-frame-pacing.py` reconstructs the sample clock from
+those counts and checks the totals, missing audio, peak and final
+offsets against the summary at the core's own rates. It detects a
+sample moving between frames even when the totals and peaks match.
+Two older logs can still be compared. They report zero frames checked
+for per-frame sample agreement.
+
+- `bash scripts/check.sh` passed 309 default, 382 all-feature and 30
+  libretro tests, the CLI signatures, C ABI, five offline rcheevos
+  maps and the threaded RetroAchievements client.
+- `python3 tests/test_frame_pacing.py` passed seven tests, including
+  changed warmup and timed delivery, mixed formats and invalid counts.
+- Built with `cc -std=gnu11 -O3 -Wall -Wextra -Werror tests/core_bench.c -ldl`
+  and ran both orders against GPGX as in the results below. For the
+  next eight cartridges per system, prioritizing remaining speed
+  gaps, all 76,800 corresponding frames matched sample counts across
+  orders (2,400 per title, including warmup). Ran the remaining 295
+  cartridges for 600 frames per order. All 253,800 corresponding
+  frames across the 327 games matched. The largest Blastcore
+  clock error was 0.0214272 ms. Rechecking the earlier 327 pairs with
+  the updated checker reproduced the elapsed and CPU win counts.
+- Compared the additional 52 RetroPal audio scripts below against
+  GPGX on Linux, 301,200 frames per core. In the walking script,
+  Wonder Boy III first produced nonzero PCM on frame 2,834 in both.
+  The resulting tails differed (28 frames with nonzero PCM against
+  20). The 17 other games produced zero-valued samples on all three
+  scripts in both cores. Audibility in other scenes is unverified.
+- Cross-built the benchmark using Android NDK r30 API 24 Clang for
+  arm64-v8a, armeabi-v7a and x86_64. `scripts/check-android-segments.py`
+  passed all three executables. No core binaries, ABIs or store
+  packaging changed. Phone playback and iOS builds were **not run**.
+
+### 2026-12-19 · Paired performance across the cartridge set (M14k)
+
+On Linux x86-64, ran `tests/core_bench.c` with
+`FMT=rgb565 AV_SYNC=1 AV_ROWS="$log" PAIR="$peer"` on core
+`3cb1cbb` and GPGX `51348f6`. Used both library orders, alternating
+the first core each frame and replaying the same controls. Pinned
+both runs to the same CPU, with 1,200 warmup and 1,200 timed frames
+per order. Checked each pair with `scripts/check-frame-pacing.py`.
+Combining the two timed intervals for each game gives its uncapped
+FPS (total frames divided by total elapsed seconds). The two FPS
+columns below are the medians of those per-game rates. The win
+counts compare each order separately.
+
+| System | Blastcore FPS | GPGX FPS | Both faster | Split | Both slower |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 1,083.4 | 1,024.3 | 76 | 15 | 21 |
+| Master System | 4,762.1 | 3,440.0 | 104 | 4 | 7 |
+| Game Gear | 4,069.3 | 3,225.9 | 39 | 6 | 5 |
+| SG-1000 | 5,280.1 | 3,375.7 | 50 | 0 | 0 |
+| Total | 3,735.4 | 2,707.3 | 269 | 25 | 33 |
+
+The separate process CPU clock put Blastcore ahead in both orders
+on 270 games, split on 20 and behind twice on 37. Of 784,800 timed
+Blastcore frames, 472 exceeded the game-specific elapsed deadline
+and 316 exceeded it in process CPU time. Neither clock recorded
+a late frame at the same index in both orders for any game. The
+largest core audio clock error across warmup and timing was
+0.0214272 ms. All 327 had matching total sample counts across
+orders, with input polls, video and audio every frame.
+The measurements describe host throughput. Physical phone timing,
+display and speaker latency were **not run**.
+
+### 2026-12-19 · Device builds and timing follow-up for 3cb1cbb (M14k)
+
+- `bash scripts/check-mobile.sh android host ios` passed Android API 24
+  builds for arm64-v8a, armeabi-v7a and x86_64 with NDK r30. The
+  three shared libraries measured 1,561,568, 1,185,236 and 1,579,776
+  bytes. Segment checks included 16 KiB alignment and disallowed
+  writable executable segments. The ARMv7 scan reported zero flagged
+  store-multiple loops. The host passed the 25-symbol ABI smoke test.
+  iOS was **not run** because Xcode and the iOS SDK were unavailable.
+- `bash scripts/check-tones.sh "$core"` passed the PSG, YM2612 and
+  YM2413 sweeps against GPGX with a maximum 0.17 dB difference
+  in the measured fundamentals (limit 0.30 dB).
+- `bash scripts/check-retroarch.sh` passed the six authored system
+  fixtures in headless RetroArch. All seven single-content runs
+  saved and reloaded states, including both ISO and CUE. Loading
+  the M3U state restored disc two after selecting disc one.
+- With `FMT=rgb565`, the local ARMv7 Linux builds of the
+  `tests/arm_count.c` harness ran 1,200 frames from power-on,
+  then 12 settling and 36 measured frames under
+  `qemu-arm -cpu cortex-a7`. The same 114 cartridges used fewer
+  instructions than `58a53e2` in every case (median −5.568%).
+  The count ahead of GPGX rose from 41 to 63 with all earlier leads
+  intact. Genesis reached 27/47, Master System 15/25, Game Gear
+  14/24 and SG-1000 7/18. Sonic Blast was 32.554% below GPGX,
+  Virtua Racing 2.484% below and Sonic 3 still 7.210% above.
+  The selection emphasizes difficult games. CPU work and frontend
+  checks leave physical phone timing and store qualification open.
+
 ### 2026-12-19 · Cartridge CPU waits, scanlines and sound (M14k)
 
 Advance plain 68000 DBF delays through verified NOPs, charging bus

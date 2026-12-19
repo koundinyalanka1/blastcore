@@ -15,7 +15,8 @@
  * TSV of script frame and both durations in ms in place of the summary.
  * AV_SYNC=1 emits TSV clock, throughput and callback checks over both
  * passes with an optional PAIR. Run on a fixed-region game without skips.
- * AV_ROWS=path records both clocks per timed frame in a new TSV with AV_SYNC.
+ * AV_ROWS=path records both clocks per timed frame and sample counts for
+ * the warmup and timed frames in a new TSV with AV_SYNC.
  * Optional, outside the baseline.
  */
 #include <dlfcn.h>
@@ -141,6 +142,7 @@ struct audit {
     uint64_t samples;
     unsigned frames, missing, skipped, no_poll, late, cpu_late, wall_only;
     double *cost, *cpu_cost;
+    unsigned *per_frame;
 };
 
 static int audit_runs(struct core *cores, unsigned count, int frames, const char *path) {
@@ -157,6 +159,10 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
         stats[k].cost = calloc((size_t)frames, sizeof(double));
         stats[k].cpu_cost = calloc((size_t)frames, sizeof(double));
         if (!stats[k].cost || !stats[k].cpu_cost) { perror("frame times"); return 2; }
+        if (path && *path) {
+            stats[k].per_frame = calloc((size_t)frames, 2 * sizeof(unsigned));
+            if (!stats[k].per_frame) { perror("sample counts"); return 2; }
+        }
     }
 
     for (unsigned f = 0; f < 2u * (unsigned)frames; f++) {
@@ -180,6 +186,7 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
                 s->cost[f - (unsigned)frames] = elapsed * 1000;
                 s->late += elapsed > 1.0 / s->fps;
             }
+            if (s->per_frame) s->per_frame[f] = delivered;
             s->frames++;
             s->missing += delivered == 0;
             s->skipped += pictures != 1 || null_frames != 0;
@@ -196,11 +203,12 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
     if (path && *path) {
         FILE *rows = fopen(path, "wx");
         if (!rows) { perror(path); return 2; }
-        fprintf(rows, "frame\tcore\twall_ms\tcpu_ms\n");
+        fprintf(rows, "frame\tcore\twall_ms\tcpu_ms\twarmup_samples\tframe_samples\n");
         for (int i = 0; i < frames; i++)
             for (unsigned k = 0; k < count; k++)
-                fprintf(rows, "%u\t%u\t%.7f\t%.7f\n", (unsigned)frames + (unsigned)i, k + 1,
-                        stats[k].cost[i], stats[k].cpu_cost[i]);
+                fprintf(rows, "%u\t%u\t%.7f\t%.7f\t%u\t%u\n", (unsigned)frames + (unsigned)i, k + 1,
+                        stats[k].cost[i], stats[k].cpu_cost[i],
+                        stats[k].per_frame[i], stats[k].per_frame[(size_t)frames + i]);
         bool failed = ferror(rows);
         if (fclose(rows) || failed) {
             fprintf(stderr, "could not write frame costs to %s\n", path);
@@ -229,6 +237,7 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
             failed = 1;
         free(s->cost);
         free(s->cpu_cost);
+        free(s->per_frame);
     }
     return failed;
 }

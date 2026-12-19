@@ -2,7 +2,9 @@
 """Compare two core_bench AV_SYNC captures made in opposite library orders."""
 
 import argparse
+from array import array
 import csv
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -23,6 +25,29 @@ def count(row, key):
     return value
 
 
+def check_samples(core, trace):
+    fps = number(core, "target_fps", positive=True)
+    hz = number(core, "sample_hz", positive=True)
+    if not (1e-8 <= fps < 1000 and 1e-8 <= hz < 1000000):
+        raise ValueError(f"invalid clock rates for {trace}")
+    total = missing = 0
+    frame = 0
+    peak = offset = 0.0
+    for frame, delivered in enumerate(chain(*core["delivery"]), 1):
+        total += delivered
+        missing += delivered == 0
+        offset = (total - frame * hz / fps) * 1000 / hz
+        peak = max(peak, abs(offset))
+    if total != count(core, "samples") or missing != count(core, "missing_audio"):
+        raise ValueError(f"sample counts disagree with {trace}")
+    # Clock rates have eight decimal places. Propagate that uncertainty
+    # to the last frame, then allow half a unit of printed time precision.
+    error = 5.01e-6 * (total / hz**2 + frame / fps**2) + 5.01e-8
+    if (abs(peak - number(core, "peak_ms")) > error
+            or abs(offset - float(core["end_ms"])) > error):
+        raise ValueError(f"audio clock disagrees with {trace}")
+
+
 def capture(summary, trace):
     with summary.open(encoding="utf-8-sig", newline="") as stream:
         cores = list(csv.DictReader(stream, delimiter="\t"))
@@ -33,7 +58,13 @@ def capture(summary, trace):
         raise ValueError(f"inconsistent frame counts in {summary}")
     with trace.open(encoding="utf-8-sig", newline="") as stream:
         rows = csv.DictReader(stream, delimiter="\t")
+        sample_keys = ("warmup_samples", "frame_samples")
+        present = set(sample_keys).intersection(rows.fieldnames or ())
+        if present and len(present) != len(sample_keys):
+            raise ValueError(f"incomplete sample columns in {trace}")
         for core in cores:
+            if present:
+                core["delivery"] = (array("I"), array("I"))
             core["late"] = {"wall": set(), "cpu": set()}
             core["budget"] = 1000 / number(core, "target_fps", positive=True)
             core["totals"] = {"wall": 0.0, "cpu": 0.0}
@@ -42,6 +73,12 @@ def capture(summary, trace):
                 row = next(rows, None)
                 if not row or row["core"] != core["core"] or count(row, "frame") != frame:
                     raise ValueError(f"incomplete or unordered pair at frame {frame} in {trace}")
+                if present:
+                    for counts, key in zip(core["delivery"], sample_keys):
+                        value = count(row, key)
+                        if value > 0xffffffff:
+                            raise ValueError(f"invalid {key}")
+                        counts.append(value)
                 for clock in ("wall", "cpu"):
                     cost = number(row, clock + "_ms")
                     core["totals"][clock] += cost
@@ -51,6 +88,8 @@ def capture(summary, trace):
             raise ValueError(f"extra frames in {trace}")
 
     for core in cores:
+        if present:
+            check_samples(core, trace)
         for clock in ("wall", "cpu"):
             fps = number(core, clock + "_fps", positive=True)
             if fps < 0.001:
@@ -83,6 +122,15 @@ def compare(first, second):
              and max(peaks) <= 2000 / hz + 5e-8 and not any(map(any, missed.values())))
     result = dict(target_fps=float(first["target_fps"]), sample_hz=hz, samples=samples,
                   peak_ms=peaks, end_ms=ends, av_ok=valid, **missed)
+    if ("delivery" in first) != ("delivery" in second):
+        raise ValueError("sample trace present in only one order")
+    result["sample_frames_checked"] = 0
+    if "delivery" in first:
+        result["sample_frames_checked"] = count(first, "frames")
+        pairs = zip(chain(*first["delivery"]), chain(*second["delivery"]))
+        mismatch = next((i for i, (a, b) in enumerate(pairs) if a != b), None)
+        result["first_sample_mismatch"] = mismatch
+        result["av_ok"] &= mismatch is None
     for clock in ("wall", "cpu"):
         a, b = first["late"][clock], second["late"][clock]
         result[clock] = dict(fps=[float(r[clock + "_fps"]) for r in (first, second)],
