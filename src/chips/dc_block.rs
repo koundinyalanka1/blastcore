@@ -63,6 +63,9 @@ impl DcBlock {
             for _ in 1..count {
                 audio.extend_from_slice(&[a, b]);
             }
+        } else if self.level == [0; 2] {
+            // With no new input delta the exact zero state stays put.
+            audio.resize(audio.len() + 2 * (count as usize - 1), 0);
         } else if self.level[0] == self.level[1] {
             let mut level = self.level[0];
             for _ in 1..count {

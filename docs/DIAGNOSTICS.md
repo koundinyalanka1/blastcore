@@ -461,6 +461,38 @@ FRAME_TIMES=1 CPU_TIME=1 PAIR=target/release/libblastcore.so \
   target/core_bench target/before.so rom.bin 900 >target/frames.tsv
 ```
 
+### Check playback timing and input
+
+For a game with fixed region and frameskip disabled, use the same harness
+to measure the audio clock and uncapped throughput. The second library is
+optional. Compare like pixel formats and check both cores' reported rates.
+
+```sh
+FMT=rgb565 AV_SYNC=1 PAIR=local-media/gpgx_ref.so \
+  target/core_bench target/release/libblastcore.so rom.bin 900 >target/sync.tsv
+cargo +stable test --locked --offline --features libretro input_changes_picture_and_sound
+```
+
+The TSV reports one row per library in command order. Each core gets the
+same scripted buttons. The first core to run alternates every frame.
+With 900 warmup and 900 timed frames, the clock check covers all 1,800
+frames, including startup. After each call, the signed offset in seconds
+is the cumulative number of stereo sample pairs divided by `sample_hz`
+minus the frame count divided by `target_fps`. The last offset is
+`end_ms` and the largest absolute offset is `peak_ms`. Exit code 1
+indicates that the first core exceeded two sample periods, missed audio
+or an input poll, or produced anything other than one non-null picture
+in a frame. The peer's counters are informational.
+
+Only the timed calls contribute to `wall_fps`, `cpu_fps`, wall-time
+percentiles and `over_budget` (calls longer than one target frame).
+Both FPS columns measure uncapped throughput, using elapsed and process
+CPU time respectively. A busy host can inflate wall times. The Rust test
+replays a save with and without a controller press and compares the first
+changed frame of the test image and PSG sound. Clock checks alone cannot
+detect an already delayed soundtrack. Measure the signed app on hardware
+to check display queues, audio buffering, underruns and input latency.
+
 ### Paired timing on an Android test device
 
 Build the optional harness for the phone's ABI. This example uses Linux,

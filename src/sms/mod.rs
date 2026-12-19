@@ -705,6 +705,21 @@ impl Z80Bus for Hw {
         self.mapped_word::<false>(addr)
     }
 
+    fn push_word(&mut self, addr: u16, value: u16) {
+        // Both bytes must hit the same directly mapped work RAM page.
+        if (0xc000..0xffdf).contains(&addr)
+            && addr & 0x3ff != 0x3ff
+            && self.read_map[addr as usize >> 10] != SLOW_PAGE
+        {
+            let i = addr as usize & self.ram_mask;
+            self.ram[i..i + 2].copy_from_slice(&value.to_le_bytes());
+        } else {
+            let [lo, hi] = value.to_le_bytes();
+            self.write(addr.wrapping_add(1), hi);
+            self.write(addr, lo);
+        }
+    }
+
     fn input(&mut self, port: u16) -> u8 {
         self.read_port(port as u8)
     }
@@ -1689,9 +1704,16 @@ impl Sms {
                 };
                 self.hw.line_cycle += advanced;
                 audio += advanced;
+                if advanced >= ticks {
+                    self.debt = advanced - ticks;
+                    continue;
+                }
             } else {
                 idle.clear();
             }
+            // Between sound writes the CPU and audio advance by the
+            // same number of cycles. Account for a whole span at once.
+            let mut span = self.hw.line_cycle;
             while self.hw.line_cycle < LINE_CYCLES {
                 debug_assert_eq!(self.hw.vdp_irq, self.hw.vdp.irq());
                 self.z80.irq = if hold {
@@ -1716,25 +1738,29 @@ impl Sms {
                 // HALT never accesses a port. Until an SG-1000 PSG wait,
                 // line_cycle itself is still the start cycle.
                 self.hw.instr = (z.pc, z.irq && z.iff1);
-                let c = self.z80.step(&mut self.hw);
+                let c = self.z80.step_deferred(&mut self.hw);
                 #[cfg(feature = "gpgx-parity")]
                 if std::mem::take(&mut sticky_next) {
                     self.hw.sticky = true;
                 }
-                // The SG-1000 PSG's wait states follow the write.
-                let wait = self.hw.line_cycle - start;
-                self.hw.line_cycle += c;
-                // A test with no store on the usual path.
                 if self.hw.audio_write.is_some() {
-                    // Rare, which keeps what the write needs across its
-                    // calls out of the loop's registers: left to guess, LLVM
-                    // added a register move to every instruction.
                     std::hint::cold_path();
-                    audio = self.sound_write(audio, start, c, wait);
+                    // Only an SG-1000 PSG write can insert waits. They
+                    // advance the audio clock but not the CPU step count.
+                    let wait = self.hw.line_cycle - start;
+                    self.hw.line_cycle += c;
+                    let elapsed = start - span;
+                    self.z80.cycles += u64::from(elapsed + c);
+                    audio = self.sound_write(audio + elapsed, start, c, wait);
+                    span = self.hw.line_cycle;
                 } else {
-                    audio += c + wait;
+                    debug_assert_eq!(self.hw.line_cycle, start);
+                    self.hw.line_cycle = start + c;
                 }
             }
+            let elapsed = self.hw.line_cycle - span;
+            self.z80.cycles += u64::from(elapsed);
+            audio += elapsed;
             self.debt = self.hw.line_cycle - LINE_CYCLES;
         }
         if audio > 0 {

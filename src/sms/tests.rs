@@ -16,6 +16,28 @@ fn pixel(m: &Sms, x: usize, y: usize) -> u32 {
 }
 
 #[test]
+fn stack_writes_match_ordered_bus_writes_across_pages_and_mapper_registers() {
+    for (model, rom) in [
+        (Model::MasterSystem, SMS),
+        (Model::GameGear, GG),
+        (Model::Sg1000, SG),
+    ] {
+        let mut fast = Sms::new(model, rom, false).unwrap();
+        let mut slow = fast.clone();
+        for addr in [
+            0xbfff_u16, 0xc000, 0xc3fe, 0xc3ff, 0xdfff, 0xffde, 0xffdf, 0xfffb, 0xfffc, 0xfffe,
+            0xffff,
+        ] {
+            fast.hw.push_word(addr, 0x0318);
+            slow.hw.write(addr.wrapping_add(1), 3);
+            slow.hw.write(addr, 0x18);
+            assert_eq!(fast.hw.read_map, slow.hw.read_map, "{model:?} {addr:x}");
+            assert!(fast.save_state() == slow.save_state(), "{model:?} {addr:x}");
+        }
+    }
+}
+
+#[test]
 fn pending_frame_irq_follows_register_writes_and_status_reads() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     let hw = &mut m.hw;

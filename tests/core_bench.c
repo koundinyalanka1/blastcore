@@ -13,6 +13,8 @@
  * video-on passes in alternating order. DETAIL=1 also reports each core's
  * median, p95 and p99 in paired mode. FRAME_TIMES=1 with PAIR produces a
  * TSV of script frame and both durations in ms in place of the summary.
+ * AV_SYNC=1 emits TSV clock, throughput and callback checks over both
+ * passes with an optional PAIR. Run on a fixed-region game without skips.
  * Optional, outside the baseline.
  */
 #include <dlfcn.h>
@@ -26,6 +28,13 @@
 
 struct game_info { const char *path; const void *data; size_t size; const char *meta; };
 
+struct av_info {
+    unsigned base_width, base_height, max_width, max_height;
+    float aspect;
+    double fps, rate;
+};
+
+static unsigned delivered, pictures, polls;
 static bool video_enabled = true;
 static unsigned null_frames;
 static unsigned pad;
@@ -63,21 +72,23 @@ static bool env(unsigned cmd, void *data) {
     default: return false;
     }
 }
-static void video(const void *d, unsigned w, unsigned h, size_t p) { (void)w; (void)h; (void)p; null_frames += !d; }
-static void sample(int16_t l, int16_t r) { (void)l; (void)r; }
-static size_t batch(const int16_t *d, size_t n) { (void)d; return n; }
-static void poll(void) {}
+static void video(const void *d, unsigned w, unsigned h, size_t p) { (void)w; (void)h; (void)p; pictures++; null_frames += !d; }
+static void sample(int16_t l, int16_t r) { (void)l; (void)r; delivered++; }
+static size_t batch(const int16_t *d, size_t n) { if (d) delivered += n; return n; }
+static void poll(void) { polls++; }
 static int16_t input(unsigned port, unsigned dev, unsigned idx, unsigned id) {
     (void)idx;
     if (port || dev != 1) return 0;
     if (id == 256) return (int16_t)pad;
     return id < 16 && (pad >> id & 1);
 }
-static double now(void) {
+static double seconds(clockid_t clock_id) {
     struct timespec t;
-    if (clock_gettime(bench_clock, &t)) { perror("clock_gettime"); exit(2); }
+    if (clock_gettime(clock_id, &t)) { perror("clock_gettime"); exit(2); }
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
+
+static double now(void) { return seconds(bench_clock); }
 
 static int compare_times(const void *ap, const void *bp) {
     double a = *(const double *)ap, b = *(const double *)bp;
@@ -86,6 +97,7 @@ static int compare_times(const void *ap, const void *bp) {
 
 struct core {
     void (*run)(void);
+    void (*get_av)(struct av_info *);
     size_t (*state_size)(void);
     bool (*save)(void *, size_t);
     bool (*restore)(const void *, size_t);
@@ -103,6 +115,7 @@ static struct core open_core(const char *path, const struct game_info *game, voi
     S(set_audio, "retro_set_audio_sample"); S(set_batch, "retro_set_audio_sample_batch");
     S(set_poll, "retro_set_input_poll"); S(set_input, "retro_set_input_state");
     S(init, "retro_init"); S(load, "retro_load_game"); S(c.run, "retro_run");
+    S(c.get_av, "retro_get_system_av_info");
     S(c.state_size, "retro_serialize_size"); S(c.save, "retro_serialize"); S(c.restore, "retro_unserialize");
 #undef S
     if (c.run == other) { fprintf(stderr, "PAIR requires distinct libraries\n"); exit(2); }
@@ -117,6 +130,80 @@ static struct core open_core(const char *path, const struct game_info *game, voi
 static void controls(unsigned i) {
     pad = i > 200 && i % 120 < 5 ? 1u << 3 : 0;
     if (i > 600) pad = 1u << 7 | (i / 30 % 2 ? 1u << 8 : 1u << 0);
+}
+
+/* Count samples against the core's own video clock from the very first
+ * frame. Timing is steady-state retro_run throughput. It excludes the
+ * peer's calls and file I/O, and includes normal callback delivery. */
+struct audit {
+    double fps, hz, peak, offset, wall, cpu;
+    uint64_t samples;
+    unsigned frames, missing, skipped, no_poll, late;
+    double *cost;
+};
+
+static int audit_runs(struct core *cores, unsigned count, int frames) {
+    struct audit stats[2] = {0};
+    for (unsigned k = 0; k < count; k++) {
+        struct av_info av = {0};
+        cores[k].get_av(&av);
+        if (!(av.fps > 0 && av.fps < 1000 && av.rate > 0 && av.rate < 1000000)) {
+            fprintf(stderr, "invalid core timing\n");
+            return 2;
+        }
+        stats[k].fps = av.fps;
+        stats[k].hz = av.rate;
+        stats[k].cost = calloc((size_t)frames, sizeof(double));
+        if (!stats[k].cost) { perror("frame times"); return 2; }
+    }
+
+    for (unsigned f = 0; f < 2u * (unsigned)frames; f++) {
+        controls(f);
+        bool timed = f >= (unsigned)frames;
+        for (unsigned j = 0; j < count; j++) {
+            unsigned k = count == 1 ? 0 : (f & 1) ^ j;
+            struct audit *s = &stats[k];
+            delivered = pictures = polls = null_frames = 0;
+            double start_cpu = timed ? seconds(CLOCK_PROCESS_CPUTIME_ID) : 0;
+            double start = timed ? seconds(CLOCK_MONOTONIC) : 0;
+            cores[k].run();
+            if (timed) {
+                double elapsed = seconds(CLOCK_MONOTONIC) - start;
+                s->cpu += seconds(CLOCK_PROCESS_CPUTIME_ID) - start_cpu;
+                s->wall += elapsed;
+                s->cost[f - (unsigned)frames] = elapsed * 1000;
+                s->late += elapsed > 1.0 / s->fps;
+            }
+            s->frames++;
+            s->missing += delivered == 0;
+            s->skipped += pictures != 1 || null_frames != 0;
+            s->no_poll += polls == 0;
+            s->samples += delivered;
+            s->offset = ((double)s->samples - s->frames * s->hz / s->fps) * 1000 / s->hz;
+            double absolute = s->offset < 0 ? -s->offset : s->offset;
+            if (absolute > s->peak) s->peak = absolute;
+        }
+    }
+
+    int failed = 0;
+    puts("core\tframes\ttimed\ttarget_fps\twall_fps\tcpu_fps\tp95_ms\tp99_ms\tover_budget"
+         "\tsample_hz\tsamples\tend_ms\tpeak_ms\tmissing_audio\tbad_video\tno_poll");
+    for (unsigned k = 0; k < count; k++) {
+        struct audit *s = &stats[k];
+        if (s->cpu <= 0 || s->wall <= 0) { fprintf(stderr, "missing timing\n"); return 2; }
+        qsort(s->cost, (size_t)frames, sizeof(double), compare_times);
+        printf("%u\t%u\t%d\t%.8f\t%.3f\t%.3f\t%.6f\t%.6f\t%u\t%.8f\t%llu\t%.7f\t%.7f\t%u\t%u\t%u\n",
+               k + 1, s->frames, frames, s->fps, frames / s->wall, frames / s->cpu,
+               s->cost[frames - 1 - frames / 20], s->cost[frames - 1 - frames / 100],
+               s->late, s->hz, (unsigned long long)s->samples, s->offset, s->peak,
+               s->missing, s->skipped, s->no_poll);
+        /* A peer can use another resampler. Enforce the contract on the
+         * primary core, but always report both cores' observations. */
+        if (k == 0 && (s->missing || s->skipped || s->no_poll || s->peak > 2000.0 / s->hz))
+            failed = 1;
+        free(s->cost);
+    }
+    return failed;
 }
 
 /* Alternate which core runs first for each frame, including the warmup.
@@ -188,6 +275,8 @@ int main(int argc, char **argv) {
     bool detail = getenv("DETAIL") && !strcmp(getenv("DETAIL"), "1");
     const char *pair = getenv("PAIR");
     bool trace = getenv("FRAME_TIMES") && !strcmp(getenv("FRAME_TIMES"), "1");
+    bool audit = getenv("AV_SYNC") && !strcmp(getenv("AV_SYNC"), "1");
+    if (audit && trace) { fprintf(stderr, "choose AV_SYNC or FRAME_TIMES\n"); return 2; }
     if (trace && (!pair || !*pair)) {
         fprintf(stderr, "FRAME_TIMES requires PAIR\n");
         return 2;
@@ -202,6 +291,11 @@ int main(int argc, char **argv) {
     fclose(f);
     struct game_info game = {argv[2], rom, (size_t)len, NULL};
     struct core c = open_core(argv[1], &game, NULL);
+    if (audit) {
+        struct core cores[2] = {c};
+        if (pair && *pair) cores[1] = open_core(pair, &game, c.run);
+        return audit_runs(cores, pair && *pair ? 2 : 1, frames);
+    }
     if (pair && *pair) {
         struct core other = open_core(pair, &game, c.run);
         return compare_runs(c, other, frames, detail || trace, trace);

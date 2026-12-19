@@ -1773,6 +1773,7 @@ impl Genesis {
         // In a local, the clock stays in a register: nothing the loop calls
         // reads `z80_mclk`.
         let mut mclk = self.z80_mclk;
+        let mut ticks = 0;
         while mclk < target {
             #[cfg(feature = "trace")]
             {
@@ -1790,7 +1791,8 @@ impl Genesis {
                 self.hw.z80_instr = Some((mclk, pc));
             }
             let instr = self.hw.z80_instr;
-            let c = self.z80.step(&mut ZBus(&mut self.hw));
+            let c = self.z80.step_deferred(&mut ZBus(&mut self.hw));
+            ticks += c;
             // Both events are rare: one test, and a store only when set.
             let events = self.hw.z80_events;
             if events == 0 {
@@ -1799,6 +1801,10 @@ impl Genesis {
             }
             // Keeps the test the loop's branch back.
             std::hint::cold_path();
+            // A loop check compares cycle counts. Commit the pending
+            // instruction times before crossing its boundary.
+            self.z80.cycles += u64::from(ticks);
+            ticks = 0;
             self.hw.z80_events = 0;
             if events & Z80_BUS_WAIT != 0 {
                 mclk = self.hw.z80_resume(instr, c);
@@ -1811,6 +1817,7 @@ impl Genesis {
                 mclk += self.zloop.arrive(&mut self.z80, &mut self.hw, mclk, target);
             }
         }
+        self.z80.cycles += u64::from(ticks);
         self.z80_mclk = mclk;
     }
 

@@ -328,6 +328,7 @@ pub struct Ym2612 {
     active_incs: [[u32; 4]; 6],
     pm_step: u8,
     am_wave: u8,
+    sampled_step: u8,
 }
 
 impl Default for Ym2612 {
@@ -370,6 +371,7 @@ impl Ym2612 {
             active_incs: [[0; 4]; 6],
             pm_step: 0,
             am_wave: 126,
+            sampled_step: 0,
         };
         y.reset();
         y
@@ -390,6 +392,7 @@ impl Ym2612 {
         self.lfo_cnt = 0;
         self.lfo_step = 0;
         self.am_wave = 126;
+        self.sampled_step = 0;
         self.pm_step = 0;
         self.ta = 0;
         self.tb = 0;
@@ -849,19 +852,11 @@ impl Ym2612 {
         i32::from(t.pow[x.min(0x1a00) as usize])
     }
 
-    /// Generate one output sample (rate = clock / 144). Returns the sum of the
-    /// channels' 9-bit DAC levels, including the discrete YM2612's crossover
-    /// ("ladder") offsets.
-    pub fn clock(&mut self) -> (i32, i32) {
-        if self.freq_stale != 0 {
-            self.refresh_freq();
-        }
-
-        // 1. Update SSG-EG transitions before generating the sample.
-        if self.ssg_on {
-            self.update_ssg_eg();
-        }
-
+    /// The LFO holds each step for several samples. Register writes
+    /// already refresh the affected channels at the held AM and PM.
+    #[inline(never)]
+    fn refresh_modulation(&mut self) {
+        self.sampled_step = self.lfo_step;
         // Hardware AM waveform: 126 -> 0 -> 126 (held at 126 when LFO is off).
         let s = self.lfo_step;
         let am_wave = if s < 64 { (s ^ 63) << 1 } else { (s & 63) << 1 };
@@ -881,6 +876,24 @@ impl Ym2612 {
                     self.refresh_pm(c);
                 }
             }
+        }
+    }
+
+    /// Generate one output sample (rate = clock / 144). Returns the sum of the
+    /// channels' 9-bit DAC levels, including the discrete YM2612's crossover
+    /// ("ladder") offsets.
+    pub fn clock(&mut self) -> (i32, i32) {
+        if self.freq_stale != 0 {
+            self.refresh_freq();
+        }
+
+        // 1. Update SSG-EG transitions before generating the sample.
+        if self.ssg_on {
+            self.update_ssg_eg();
+        }
+
+        if self.sampled_step != self.lfo_step {
+            self.refresh_modulation();
         }
 
         // 2. Compute channel outputs (and advance operator phases).

@@ -463,61 +463,72 @@ impl Ym2413 {
 
         for ch in 0..9 {
             let voice = &self.voices[ch];
-            let patch = &voice.patch;
-            let drums = rhythm && ch >= 6;
-            let split = drums && ch >= 7;
-            // 1-sample modulator delay: carrier sees previous sample's modulator output.
-            let prev_mod = self.feedback[ch][1];
-            for slot in 0..2 {
-                let op = &self.ops[ch][slot];
-                let flags = patch[slot];
-                let pg = (op.phase >> 16) as i32;
-                let level = voice.level[slot] + if flags & 128 != 0 { am } else { 0 };
-                let fb = patch[3] & 7;
-                let phase = match (ch, slot) {
-                    (7, 0) if split => {
-                        (metal as i32 * 512)
-                            + if metal ^ (self.noise & 1) != 0 {
-                                0xd0
-                            } else {
-                                0x34
-                            }
-                    }
-                    // Snare drum phase derives from hi-hat (ch 7 slot 0), not slot 1.
-                    (7, 1) if split => {
-                        let bit8 = ((hat >> 8) & 1) as i32;
-                        let base = if bit8 != 0 { 0x200 } else { 0x100 };
-                        base ^ ((self.noise as i32 & 1) << 8)
-                    }
-                    (8, 1) if split => 256 + metal as i32 * 512,
-                    (_, 0) if fb != 0 && !split => {
-                        pg + (self.feedback[ch].iter().sum::<i32>() >> (9 - fb))
-                    }
-                    (_, 1) if !split => pg + 2 * (prev_mod >> 1),
-                    _ => pg,
-                };
-                let out = op.wave(phase, level, patch[3] & (8 << slot) != 0);
-                if slot == 0 {
-                    self.feedback[ch] = [self.feedback[ch][1], out];
+            // A pair of off envelopes outputs zero and cannot reset
+            // phase. Still flush one feedback sample, normalize attenuation
+            // and advance both phases, including the percussion sources.
+            if self.ops[ch].iter().all(|op| op.envelope == Envelope::Off) {
+                self.feedback[ch] = [self.feedback[ch][1], 0];
+                for op in &mut self.ops[ch] {
+                    op.attenuation = 127;
                 }
-                if slot == 1 || split {
-                    mix += if drums { 2 * out } else { out };
+            } else {
+                let patch = &voice.patch;
+                let drums = rhythm && ch >= 6;
+                let split = drums && ch >= 7;
+                // 1-sample modulator delay: carrier sees previous sample's modulator output.
+                let prev_mod = self.feedback[ch][1];
+                for slot in 0..2 {
+                    let op = &self.ops[ch][slot];
+                    let flags = patch[slot];
+                    let pg = (op.phase >> 16) as i32;
+                    let level = voice.level[slot] + if flags & 128 != 0 { am } else { 0 };
+                    let fb = patch[3] & 7;
+                    let phase = match (ch, slot) {
+                        (7, 0) if split => {
+                            (metal as i32 * 512)
+                                + if metal ^ (self.noise & 1) != 0 {
+                                    0xd0
+                                } else {
+                                    0x34
+                                }
+                        }
+                        // Snare drum phase derives from hi-hat (ch 7 slot 0), not slot 1.
+                        (7, 1) if split => {
+                            let bit8 = ((hat >> 8) & 1) as i32;
+                            let base = if bit8 != 0 { 0x200 } else { 0x100 };
+                            base ^ ((self.noise as i32 & 1) << 8)
+                        }
+                        (8, 1) if split => 256 + metal as i32 * 512,
+                        (_, 0) if fb != 0 && !split => {
+                            pg + (self.feedback[ch].iter().sum::<i32>() >> (9 - fb))
+                        }
+                        (_, 1) if !split => pg + 2 * (prev_mod >> 1),
+                        _ => pg,
+                    };
+                    let out = op.wave(phase, level, patch[3] & (8 << slot) != 0);
+                    if slot == 0 {
+                        self.feedback[ch] = [self.feedback[ch][1], out];
+                    }
+                    if slot == 1 || split {
+                        mix += if drums { 2 * out } else { out };
+                    }
                 }
-            }
 
-            // Hat and cymbal were sampled before this loop. Remaining
-            // envelope and phase changes affect only the next sample.
-            let mut reset_phase = false;
-            for (slot, op) in self.ops[ch].iter_mut().enumerate() {
-                let releases = slot == 1 || drums;
-                let done = op.envelope(patch, slot, voice.pitch, voice.sustain, releases, lfo_t);
-                if done && slot == 1 {
-                    reset_phase = true;
+                // Hat and cymbal were sampled before this loop. Remaining
+                // envelope and phase changes affect only the next sample.
+                let mut reset_phase = false;
+                for (slot, op) in self.ops[ch].iter_mut().enumerate() {
+                    let releases = slot == 1 || drums;
+                    let done =
+                        op.envelope(patch, slot, voice.pitch, voice.sustain, releases, lfo_t);
+                    if done && slot == 1 {
+                        reset_phase = true;
+                    }
                 }
-            }
-            if reset_phase {
-                self.ops[ch][0].phase = 0;
-                self.ops[ch][1].phase = 0;
+                if reset_phase {
+                    self.ops[ch][0].phase = 0;
+                    self.ops[ch][1].phase = 0;
+                }
             }
             for (op, delta) in self.ops[ch].iter_mut().zip(voice.delta[pm_step]) {
                 op.phase = op.phase.wrapping_add(delta) & 0x03ff_ffff;

@@ -413,6 +413,64 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Audio timing and the next 32 games (M14k)
+
+Compared the core with `5c61bef` (core `a45d021`) and the local GPGX
+reference `51348f6`. The set includes 50 private titles per cartridge
+system and 127 additional homebrew games. For longer timing checks,
+selected the eight largest ARM64 RGB565 gaps per system outside the
+previous 26-game sample. These 32 include Road Rash II, Streets of Rage 2,
+Virtua Racing, Woody Pop, Golden Axe Warrior, Defenders of Oasis,
+Sonic the Hedgehog (Game Gear), Bank Panic and Wonder Boy (SG-1000).
+
+- The Genesis cartridge tracks how far its first contiguous identity
+  mapping extends. Bank changes still rebuild it. The YM2612 recomputes
+  modulation on a change of LFO step, while frequency and level writes
+  retain their original timing. The YM2413 skips waveform calculations
+  for pairs of off envelopes, advancing both phases and feedback.
+- The schedulers total Z80 cycles across instructions, committing them
+  at loop checks, sound events and scheduling boundaries. SG-1000 PSG
+  waits still advance sound separately. A stack push to one work RAM
+  page can share a lookup. The new bus test compares edge cases against
+  high-byte-first writes, including mapper registers and address wrap.
+  The DC blocker fills runs of silence only at exact zero.
+- `AV_SYNC=1` in [the timing harness](docs/DIAGNOSTICS.md#check-playback-timing-and-input)
+  reports native frame rate, wall and process CPU throughput, p95, p99,
+  over-budget calls, input and output counters and audio offset. A local
+  negative control detected a three-sample lead even when corrected on
+  the next frame, plus missing polls or audio and null, missing or
+  duplicate images. The libretro test replays the same state with and
+  without Right. The first changed video and sound callbacks agreed on
+  the first frame for all four cartridge systems in both PAL and NTSC.
+
+The first 12-frame window from the frame-1200 states in
+`tests/arm_count.c` used fewer instructions for all 327 games on all
+three architectures against the previous core. The median reductions
+were 2.93% on ARM64, 2.37% on ARMv7 and 2.93% on x86-64.
+
+#### Checks
+
+- `BASE=5c61bef HASH_STATE=1 STATE_EVERY=37 JOBS=1 bash scripts/check-exact.sh target/tier/all.list 600`
+  matched all 196,200 frames of video, audio, exposed memory and serialized
+  state across 327 games, with a save and restore every 37 frames.
+- `bash scripts/check.sh` passed formatting, Clippy, 288 default and
+  358 all-feature library tests (two and three ignored), the binary tests,
+  30 libretro tests, CLI signatures, C ABI smoke, five offline achievement
+  maps and the threaded client award. The controller test also passed
+  with both branches explicitly restored, including a targeted
+  `cargo +stable test --locked --offline --all-features --lib input_changes_picture_and_sound`.
+  `python3 -I tests/test_mobile_checks.py` passed all four checks.
+  Release Clippy passed with `--lib --target aarch64-linux-android --features libretro -- -D warnings`.
+- The synthetic Pico and Sega CD fixtures matched 600 frames each with
+  `HASH_STATE=1 STATE_EVERY=37 REWIND=150,330` and passed 1,800 frames
+  each with `AV_SYNC=1`. ARM64 instruction counts fell 0.99% and 0.15%
+  respectively, ARMv7 counts fell 0.20% and 0.05%. The disc still uses
+  slightly more ARM64 instructions than two revisions ago.
+- Real Pico and Sega CD games with a retail BIOS, signed apps, Xcode,
+  physical low-tier devices, thermals, display and audio output latency
+  and store review were **not run**. No JIT, executable downloads, new
+  core options, ABI, store packaging or app pin changes.
+
 ### 2026-12-19 · Genesis frame times and Sonic Blast on main (M14k)
 
 Compared `a45d021` with `94e7b65` (core `90f50b3`). The reference was

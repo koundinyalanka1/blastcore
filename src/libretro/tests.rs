@@ -401,6 +401,101 @@ fn plays_smoke_rom_with_video_audio_and_achievement_support() {
     assert!((58..=60).contains(&vblanks), "{vblanks}");
 }
 
+/// Extend the local smoke cartridges' controller loops. Pressing Right
+/// blanks the screen and mutes PSG tone 0 in the same VBlank. Replay the
+/// same state with and without input to measure both callback onsets.
+#[test]
+fn input_changes_picture_and_sound_on_the_same_frame() {
+    let _t = Test::new();
+    callbacks();
+    observed().capture_frame = true;
+    retro_init();
+    for (bytes, path) in [
+        (SMOKE, c"cue.md"),
+        (
+            include_bytes!("../../tests/roms/sms_smoke.bin").as_slice(),
+            c"cue.sms",
+        ),
+        (
+            include_bytes!("../../tests/roms/gg_smoke.bin").as_slice(),
+            c"cue.gg",
+        ),
+        (
+            include_bytes!("../../tests/roms/sg_smoke.bin").as_slice(),
+            c"cue.sg",
+        ),
+    ] {
+        let mut rom = bytes.to_vec();
+        if bytes == SMOKE {
+            // Replace STOP / BRA.S with JMP $1000. D0 holds TH-high pad 1.
+            assert_eq!(&rom[0x358..0x35e], &[0x4e, 0x72, 0x20, 0, 0x60, 0xca]);
+            rom[0x358..0x35e].copy_from_slice(&[0x4e, 0xf9, 0, 0, 0x10, 0]);
+            let code = [
+                0x08, 0x00, 0, 3, 0x66, 12, // btst #3,d0 / bne.s stop
+                0x13, 0xfc, 0, 0x9f, 0, 0xc0, 0, 0x11, // PSG
+                0x32, 0xbc, 0x81, 0x34, // move.w #$8134,(a1)
+                0x4e, 0x72, 0x20, 0, 0x4e, 0xf9, 0, 0, 3, 0x28, // stop / jmp main
+            ];
+            rom[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        } else {
+            let at = rom
+                .windows(9)
+                .position(|v| v == [0xdb, 0xdc, 0x2f, 0x32, 1, 0xc0, 0x76, 0x18, 0xf7])
+                .unwrap();
+            let [lo, hi] = (at as u16).to_le_bytes();
+            // Replace HALT / JR with JP $400. A holds active-high pad 1.
+            rom[at + 6..at + 9].copy_from_slice(&[0xc3, 0, 4]);
+            let code = [
+                0xe6, 8, 0x28, 12, // and 8 / jr z,halt
+                0x3e, 0x9f, 0xd3, 0x7f, // PSG
+                0x3e, 0xa0, 0xd3, 0xbf, 0x3e, 0x81, 0xd3, 0xbf, // R1
+                0x76, 0xc3, lo, hi, // halt / jp loop
+            ];
+            rom[0x400..0x400 + code.len()].copy_from_slice(&code);
+        }
+        for region in ["ntsc-u", "pal"] {
+            set_option("blastcore_region_detect", region);
+            observed().pressed = None;
+            assert!(load_path(&rom, Some(path)));
+            let t = av_info().timing;
+            assert_eq!(t.fps < 55.0, region == "pal", "{path:?} {region}");
+            let before = observed().audio_frames;
+            for f in 1..=12 {
+                retro_run();
+                let frames = observed().audio_frames - before;
+                assert!((frames as f64 - f as f64 * t.sample_rate / t.fps).abs() <= 2.0);
+                observed().audio_samples.clear();
+            }
+            let mut state = vec![0; retro_serialize_size()];
+            assert!(retro_serialize(state.as_mut_ptr().cast(), state.len()));
+            let capture = || {
+                observed().audio_samples.clear();
+                retro_run();
+                let o = observed();
+                (o.frame.clone(), o.audio_samples.clone())
+            };
+            // Take both branches from a restored state so a load
+            // transient cannot be mistaken for a response to input.
+            assert!(retro_unserialize(state.as_ptr().cast(), state.len()));
+            let reference = [capture(), capture(), capture()];
+            assert!(reference[0].1.iter().any(|&x| x != 0));
+            assert!(retro_unserialize(state.as_ptr().cast(), state.len()));
+            observed().pressed = Some(7);
+            let pressed = [capture(), capture(), capture()];
+            for (idle, active) in reference.iter().zip(&pressed) {
+                assert!(!active.0.is_empty() && !active.1.is_empty());
+                assert_eq!(idle.0.len(), active.0.len());
+                assert_eq!(idle.1.len(), active.1.len());
+            }
+            let first_video = (0..3).find(|&i| reference[i].0 != pressed[i].0);
+            let first_audio = (0..3).find(|&i| reference[i].1 != pressed[i].1);
+            assert_eq!(first_video, Some(0), "{path:?} {region} picture");
+            assert_eq!(first_audio, first_video, "{path:?} {region} sound");
+            retro_unload_game();
+        }
+    }
+}
+
 #[test]
 fn rgb565_fallback_input_and_serialization() {
     let _t = Test::new();

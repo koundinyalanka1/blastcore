@@ -764,6 +764,9 @@ pub struct Cart {
     /// full decode). Rebuilt by [`Cart::refresh_fast`] after anything that
     /// can change the mapping.
     fast: [u32; 64],
+    /// Addresses below this exclusive page boundary map into the ROM
+    /// unchanged. Reads still check the length, including short last pages.
+    linear_end: u32,
     /// Pages a device decodes before the cartridge (the SVP's DRAM, a
     /// Mega-CD's boot ROM): never fast.
     no_fast: u64,
@@ -962,6 +965,7 @@ impl Cart {
             spi,
             regions,
             fast: [SLOW; 64],
+            linear_end: 0,
             no_fast: 0,
         };
         cart.refresh_fast();
@@ -1017,15 +1021,20 @@ impl Cart {
         self.sram_active() && a >= self.sram_start & 0xff_0000 && a <= self.sram_map_end
     }
 
+    #[inline(always)]
+    fn fast_offset(&self, a: u32) -> Option<usize> {
+        if a < self.linear_end {
+            return Some(a as usize);
+        }
+        let base = *self.fast.get((a >> 16) as usize)?;
+        (base != SLOW).then(|| base as usize + (a & 0xffff) as usize)
+    }
+
     /// A word read at even `a` through the fast path: `None` above
     /// $3FFFFF and in pages that need the full decode.
     #[inline(always)]
     pub fn fast_read16(&self, a: u32) -> Option<u16> {
-        let base = *self.fast.get((a >> 16) as usize)?;
-        if base == SLOW {
-            return None;
-        }
-        let i = base as usize + (a & 0xffff) as usize;
+        let i = self.fast_offset(a)?;
         let w = self.rom.get(i..i + 2)?;
         Some(u16::from_be_bytes([w[0], w[1]]))
     }
@@ -1033,11 +1042,7 @@ impl Cart {
     /// A byte read through the fast path, as [`Cart::fast_read16`].
     #[inline(always)]
     pub fn fast_read8(&self, a: u32) -> Option<u8> {
-        let base = *self.fast.get((a >> 16) as usize)?;
-        if base == SLOW {
-            return None;
-        }
-        self.rom.get(base as usize + (a & 0xffff) as usize).copied()
+        self.rom.get(self.fast_offset(a)?).copied()
     }
 
     /// Checks the fast-path table: every entry against a rebuild, and
@@ -1110,6 +1115,13 @@ impl Cart {
         for p in 0..64 {
             self.fast[p as usize] = self.fast_page(p);
         }
+        self.linear_end = (self
+            .fast
+            .iter()
+            .enumerate()
+            .take_while(|&(p, &base)| base == (p as u32) << 16)
+            .count() as u32)
+            << 16;
     }
 
     /// The ROM offset of page `p`'s first byte if all its word and byte

@@ -21,6 +21,13 @@ pub trait Z80Bus {
     fn read_data16(&mut self, addr: u16) -> u16 {
         u16::from_le_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
     }
+    /// PUSH writes the high byte first. Only ordinary RAM may combine
+    /// these two writes. The address is the final stack pointer.
+    fn push_word(&mut self, addr: u16, value: u16) {
+        let [lo, hi] = value.to_le_bytes();
+        self.write(addr.wrapping_add(1), hi);
+        self.write(addr, lo);
+    }
     fn write(&mut self, addr: u16, value: u8);
     fn input(&mut self, port: u16) -> u8;
     fn output(&mut self, port: u16, value: u8);
@@ -358,11 +365,8 @@ impl Z80 {
     }
 
     fn push<B: Z80Bus>(&mut self, bus: &mut B, v: u16) {
-        let [lo, hi] = v.to_le_bytes();
-        self.sp = self.sp.wrapping_sub(1);
-        bus.write(self.sp, hi);
-        self.sp = self.sp.wrapping_sub(1);
-        bus.write(self.sp, lo);
+        self.sp = self.sp.wrapping_sub(2);
+        bus.push_word(self.sp, v);
     }
 
     fn pop<B: Z80Bus>(&mut self, bus: &mut B) -> u16 {
@@ -630,10 +634,18 @@ impl Z80 {
     /// Execute one instruction or interrupt response; returns T-states.
     #[inline(always)]
     pub fn step<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
+        let t = self.step_deferred(bus);
+        self.cycles += t as u64;
+        t
+    }
+
+    /// The scheduler can add several steps' T-states to `cycles` at
+    /// once, before the next observer (idle-loop checks or frame end).
+    #[inline(always)]
+    pub(crate) fn step_deferred<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
         let t = self.step_inner(bus);
         #[cfg(feature = "gpgx-parity")]
         let t = t + std::mem::take(&mut self.gpgx_extra);
-        self.cycles += t as u64;
         t
     }
 
