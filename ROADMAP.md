@@ -413,6 +413,49 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Timings and the next twelve cartridge titles (M14k)
+
+At `7cbcea2`, the 327 pairs used `tests/core_bench.c` with
+`AV_SYNC=1 FMT=rgb565 PAIR=local-media/gpgx_ref.so`. Each previous
+priority title ran 900 warmup and 900 timed frames. The remaining
+295 ran 600 plus 600. The two cores alternated first place in the
+execution order. The table shows median uncapped wall FPS on one
+pinned Linux x86-64 CPU. Other tests and builds were active on the
+host. Both wins require a higher wall FPS and a lower instruction
+count on the separate Android ARM64 RGB565 test described below.
+
+| System | Games | Blastcore FPS | GPGX FPS | FPS wins | Both wins | Calls over budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 112 | 871 | 880 | 69 | 60 | 447 |
+| Master System | 115 | 3,331 | 2,525 | 104 | 97 | 75 |
+| Game Gear | 50 | 4,233 | 3,883 | 39 | 34 | 34 |
+| SG-1000 | 50 | 3,994 | 2,866 | 48 | 44 | 15 |
+| All | 327 | 2,781 | 2,091 | 260 | 235 | 571 |
+
+- All games averaged at least 3.49 times their native rate. In 22 games
+  p99 exceeded the frame budget. Of 205,800 timed calls, 571 exceeded
+  it. Sonic Blast ran at 3,890 vs 3,224 FPS without a late call. Virtua
+  Racing ran at 231 vs 241 and had 26 late calls. The shared host can
+  delay either core, especially during concurrent builds. Repeat close comparisons on device.
+- All 411,600 Blastcore frames included one picture, audio and input
+  polling. Sample counts and clock offsets matched the prior build.
+  Eight more runs with 9,000 warmup and 9,000 timed frames each passed
+  the same checks. The largest cumulative error was 0.0214272 ms.
+  Each long run ended within 0.0054 ms. Of the 324 late calls during
+  long runs, Virtua Racing accounted for 226 and Sonic 2 for 70.
+  The callback clock does not measure display or speaker latency.
+- For the next pass, the three largest remaining ARM64 gaps per system
+  outside the current twelve are Comix Zone, Break an Egg, ASCII War,
+  After Burner, Xenon 2, Golden Axe Warrior, The Ottifants, Ren & Stimpy,
+  Sonic the Hedgehog (Game Gear), Bank Panic (SG-1000), Champion Soccer
+  and Orguss. The 48 profiles include inlined work. Repeat counts varied
+  by up to four instructions in the 36-frame windows.
+- `bash scripts/check-mobile.sh` passed on host and Android with NDK r30,
+  API 24, arm64-v8a, armeabi-v7a and x86_64. The device kit pairs this
+  revision with `05c2cbb` and includes the same harness. ELF alignment,
+  symbols and checksums passed. Physical phones and TVs, Xcode, app
+  submissions and real CD and Pico games were **not run**.
+
 ### 2026-12-19 · Genesis scrolling, 68000 reads and Z80 port timing (M14k)
 
 Starting from `75bfc72`, the Genesis renderer decodes two-cell vertical
