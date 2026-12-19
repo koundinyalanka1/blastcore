@@ -45,10 +45,10 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-fn kernel() -> &'static [[i32; WIDTH]; PHASES + 1] {
-    static K: OnceLock<[[i32; WIDTH]; PHASES + 1]> = OnceLock::new();
+fn kernel() -> &'static [[i32; 2 * WIDTH]; PHASES + 1] {
+    static K: OnceLock<[[i32; 2 * WIDTH]; PHASES + 1]> = OnceLock::new();
     K.get_or_init(|| {
-        let mut table = [[0i32; WIDTH]; PHASES + 1];
+        let mut table = [[0i32; 2 * WIDTH]; PHASES + 1];
         let inv_i0 = 1.0 / bessel_i0(BETA);
         let half = (WIDTH as f64) * 0.5;
         for (p, row) in table.iter_mut().enumerate() {
@@ -80,6 +80,8 @@ fn kernel() -> &'static [[i32; WIDTH]; PHASES + 1] {
             // Absorb rounding residual into the centre tap so every phase has
             // exact unit DC gain (zero long-term integrator drift).
             row[WIDTH / 2] += SCALE - total;
+            // Two copies make every rotation one contiguous row.
+            row.copy_within(..WIDTH, WIDTH);
         }
         table
     })
@@ -128,8 +130,12 @@ impl Blip {
         let p = fine >> SUB_SHIFT;
         let mu = (fine & (SUB_SCALE as usize - 1)) as i32;
         let table = kernel();
-        let h0 = &table[p];
-        let h1 = &table[p + 1];
+        // Move the taps instead of splitting the destination into two
+        // variable runs. Tap zero still lands at pos. Both loops below
+        // now cover the same fixed number of samples at every position.
+        let start = WIDTH - self.pos;
+        let h0 = &table[p][start..start + WIDTH];
+        let h1 = &table[p + 1][start..start + WIDTH];
         // Split each delta so d0 + d1 == d exactly, keeping exact unit DC gain.
         let split = |d: i32| {
             let d1 = d.wrapping_mul(mu) >> SUB_SHIFT;
@@ -137,31 +143,32 @@ impl Blip {
         };
         let (dl0, dl1) = split(dl);
         let (dr0, dr1) = split(dr);
-        // Tap k goes to slot (pos + k) mod WIDTH: two contiguous runs, which
-        // the compiler can vectorize (NEON on ARM), unlike the wrapped index.
-        let split_at = WIDTH - self.pos;
-        let (wrapped, ahead) = self.buf.split_at_mut(self.pos);
-        let runs = [
-            (ahead, &h0[..split_at], &h1[..split_at]),
-            (wrapped, &h0[split_at..], &h1[split_at..]),
-        ];
         let tap =
             |d0: i32, d1: i32, a: i32, b: i32| d0.wrapping_mul(a).wrapping_add(d1.wrapping_mul(b));
+        // Unroll four taps at a time on 32-bit ARM for scalar multiplies.
+        // Elsewhere leave the entire row available to the vectorizer.
+        const GROUP: usize = if cfg!(target_arch = "arm") { 4 } else { WIDTH };
+        let groups = self
+            .buf
+            .as_chunks_mut::<GROUP>()
+            .0
+            .iter_mut()
+            .zip(h0.as_chunks::<GROUP>().0)
+            .zip(h1.as_chunks::<GROUP>().0);
         if dl == dr {
-            // Equal deltas (a mono PSG, or a Game Gear step heard on both
-            // sides): one tap for both sides.
-            for (slots, h0, h1) in runs {
-                for ((slot, &a), &b) in slots.iter_mut().zip(h0).zip(h1) {
-                    let v = tap(dl0, dl1, a, b);
-                    slot[0] = slot[0].wrapping_add(v);
-                    slot[1] = slot[1].wrapping_add(v);
+            // A mono step needs only one tap for both sides.
+            for ((slots, a), b) in groups {
+                for i in 0..GROUP {
+                    let v = tap(dl0, dl1, a[i], b[i]);
+                    slots[i][0] = slots[i][0].wrapping_add(v);
+                    slots[i][1] = slots[i][1].wrapping_add(v);
                 }
             }
         } else {
-            for (slots, h0, h1) in runs {
-                for ((slot, &a), &b) in slots.iter_mut().zip(h0).zip(h1) {
-                    slot[0] = slot[0].wrapping_add(tap(dl0, dl1, a, b));
-                    slot[1] = slot[1].wrapping_add(tap(dr0, dr1, a, b));
+            for ((slots, a), b) in groups {
+                for i in 0..GROUP {
+                    slots[i][0] = slots[i][0].wrapping_add(tap(dl0, dl1, a[i], b[i]));
+                    slots[i][1] = slots[i][1].wrapping_add(tap(dr0, dr1, a[i], b[i]));
                 }
             }
         }
@@ -268,6 +275,41 @@ impl<const N: usize> Delay<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_kernels_match_each_wrapped_tap_for_mono_and_stereo() {
+        let mut b = Blip::new();
+        let mut expected = [[0i32; 2]; WIDTH];
+        let mut last = [0i32; 2];
+        for phase in 0..PHASES {
+            for pos in 0..WIDTH {
+                let mu = [0, 1, 127, 255][(phase + pos) & 3];
+                let delta = match (phase + pos) % 5 {
+                    0 => [4200, 4200],
+                    1 => [-4200, 0],
+                    2 => [0, 8191],
+                    3 => [-379, 443],
+                    _ => [i32::MAX, i32::MIN],
+                };
+                let fine = (phase << SUB_SHIFT) + mu;
+                for (ch, d) in delta.into_iter().enumerate() {
+                    last[ch] = last[ch].wrapping_add(d);
+                    let hi = d.wrapping_mul(mu as i32) >> SUB_SHIFT;
+                    let lo = d.wrapping_sub(hi);
+                    for k in 0..WIDTH {
+                        let slot = &mut expected[(pos + k) % WIDTH][ch];
+                        *slot = slot
+                            .wrapping_add(lo.wrapping_mul(kernel()[phase][k]))
+                            .wrapping_add(hi.wrapping_mul(kernel()[phase + 1][k]));
+                    }
+                }
+                b.set(last[0], last[1], fine as u32, FINE as u32);
+                assert_eq!(b.buf, expected, "phase {phase}, position {pos}");
+                b.step();
+                expected[pos] = [0, 0];
+            }
+        }
+    }
 
     #[test]
     fn dc_step_has_exact_gain_and_zero_drift() {

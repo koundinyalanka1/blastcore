@@ -18,6 +18,12 @@ pub trait M68kBus {
     }
     fn write8(&mut self, addr: u32, value: u8);
     fn write16(&mut self, addr: u32, value: u16);
+    /// A long write at an even, 24-bit address. Preserve both word
+    /// transfers, including their order, on device or mapping edges.
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.write16(addr, (value >> 16) as u16);
+        self.write16((addr + 2) & 0xff_ffff, value as u16);
+    }
     /// Interrupt acknowledge; return a vector number or `None` for autovector.
     fn irq_ack(&mut self, _level: u8) -> Option<u8> {
         None
@@ -255,10 +261,7 @@ impl M68000 {
         match sz {
             1 => bus.write8(addr, v as u8),
             2 => bus.write16(addr, v as u16),
-            _ => {
-                bus.write16(addr, (v >> 16) as u16);
-                bus.write16((addr + 2) & 0xff_ffff, v as u16);
-            }
+            _ => bus.write32(addr, v),
         }
         Ok(())
     }
@@ -794,7 +797,6 @@ impl M68000 {
     #[inline]
     pub fn step_instruction<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
         debug_assert!(self.next_is_instruction());
-        self.cycles = 0;
         // `step` keeps the level it compared, for the next edge test.
         self.ipl_prev = self.ipl & 7;
         self.instruction(bus);
@@ -816,13 +818,17 @@ impl M68000 {
         // `trace_pending` via `exception()` / `address_error()`.
         self.trace_pending = self.sr & 0x8000 != 0;
         self.inst_pc = self.pc;
-        let result = self.fetch(bus).and_then(|op| {
-            self.ir = op as u16;
-            bus.opcode(op as u16);
-            self.cycles += 4;
-            self.execute(bus, op as u16)
-        });
-        if result.is_err() {
+        // A successful opcode fetch starts the instruction at four
+        // cycles. A fault before that fetch has consumed none.
+        let Ok(op) = self.fetch(bus) else {
+            self.cycles = 0;
+            self.address_error(bus);
+            return;
+        };
+        self.ir = op as u16;
+        bus.opcode(op as u16);
+        self.cycles = 4;
+        if self.execute(bus, op as u16).is_err() {
             self.address_error(bus);
         } else if self.halted {
             self.trace_pending = false;

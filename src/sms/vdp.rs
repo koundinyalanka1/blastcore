@@ -133,6 +133,9 @@ pub struct Vdp {
     spr_col: u16,
     /// Palette indices of the most recently rendered line (for HBlank `remap_line`).
     last_idx: [u8; 256],
+    /// Only valid inside run_lines. Direct callers can edit CRAM or
+    /// registers between frames and must recheck the full key.
+    palette_ready: bool,
     /// `remap_line`'s colour for each palette index, and the CRAM, register
     /// 7, mode and kind it was built from: rebuilt when one of them changes.
     remap_key: Option<([u16; 32], u8, bool, Kind)>,
@@ -198,6 +201,7 @@ impl Vdp {
             spr_ovr: false,
             spr_col: 0,
             last_idx: [0x40; 256],
+            palette_ready: false,
             remap_key: None,
             remap_lut: [0; 256],
             height: 192,
@@ -244,6 +248,7 @@ impl Vdp {
 
     /// Latch the active height; mode changes take effect next frame.
     pub fn begin_frame(&mut self) -> u16 {
+        self.palette_ready = false;
         #[cfg(feature = "gpgx-parity")]
         let resize = std::mem::take(&mut self.resize);
         #[cfg(not(feature = "gpgx-parity"))]
@@ -376,6 +381,9 @@ impl Vdp {
                 let old = self.regs[r];
                 let d = self.first;
                 self.regs[r] = d;
+                if matches!(r, 0 | 7) {
+                    self.palette_ready = false;
+                }
                 // TMS9918A 4K/16K VRAM address swizzle on R1 bit 7 toggle (GPGX `vdp_reg_w`).
                 if r == 1 && (old ^ d) & 0x80 != 0 {
                     self.background.end();
@@ -399,6 +407,9 @@ impl Vdp {
                 let mode = (self.regs[0] & 0x06) | (self.regs[1] & 0x18);
                 let d = self.first;
                 self.regs[r] = d;
+                if matches!(r, 0 | 7) {
+                    self.palette_ready = false;
+                }
                 #[cfg(feature = "gpgx-parity")]
                 if (self.regs[0] & 0x06) | (self.regs[1] & 0x18) != mode
                     && self.active_lines() != self.height
@@ -422,6 +433,7 @@ impl Vdp {
         }
         let mut buf = v;
         if self.code == 3 {
+            self.palette_ready = false;
             if self.kind == Kind::Gg {
                 if a & 1 == 0 {
                     self.gg_latch = v;
@@ -504,20 +516,36 @@ impl Vdp {
     }
 
     pub fn render_line(&mut self, y: usize) {
-        if self.mode4() {
+        self.palette_ready = false;
+        self.render_scheduled_line(y);
+    }
+
+    /// While the scheduler owns the VDP, only port writes can
+    /// change the palette, display mode or backdrop.
+    pub(super) fn render_scheduled_line(&mut self, y: usize) {
+        let mode4 = self.mode4();
+        if mode4 {
             self.mode4_line(y);
         } else {
             self.tms_line(y);
         }
-        self.remap_line(y);
+        if !self.skip_render {
+            if !self.palette_ready {
+                self.refresh_palette(mode4);
+            }
+            self.expand_line(y);
+        }
     }
 
     /// Re-translate the cached palette indices of line `y` into RGB (GPGX `remap_line`).
     pub fn remap_line(&mut self, y: usize) {
-        if self.skip_render {
-            return;
+        if !self.skip_render {
+            self.refresh_palette(self.mode4());
+            self.expand_line(y);
         }
-        let mode4 = self.mode4();
+    }
+
+    fn refresh_palette(&mut self, mode4: bool) {
         let fixed = !mode4 && matches!(self.kind, Kind::Tms | Kind::Sms);
         if !self
             .remap_key
@@ -532,6 +560,10 @@ impl Vdp {
             self.remap_lut = self.colours();
             self.remap_key = Some((self.cram, self.regs[7], mode4, self.kind));
         }
+        self.palette_ready = true;
+    }
+
+    fn expand_line(&mut self, y: usize) {
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
         crate::palette::expand_sms(line, &self.last_idx, &self.remap_lut);
     }
@@ -882,6 +914,19 @@ impl Vdp {
             if !self.skip_render {
                 let key = self.background_key();
                 if let Some(bg) = self.background.get(y, key) {
+                    // A plain background needs no sprite masks or temporary
+                    // row. Still scan the next line and honour left blanking.
+                    let slot = y & 1;
+                    if self.obj_count[slot] == 0 && self.extra[slot].is_empty() {
+                        self.last_idx = *bg;
+                        if self.kind != Kind::Tms && r[0] & 0x20 != 0 {
+                            self.last_idx[..8].fill(0x40);
+                        }
+                        if (y as u16) + 1 < self.height {
+                            self.parse_sprites(y as i32);
+                        }
+                        return;
+                    }
                     idx = *bg;
                 } else {
                     let mut pages = 0u64;
@@ -1505,6 +1550,33 @@ mod render_tests {
     }
 
     #[test]
+    fn cached_tms_line_without_sprites_still_scans_the_next_line() {
+        for kind in [Kind::Tms, Kind::Sms] {
+            let mut v = Vdp::new(kind, false);
+            v.regs[0] = 0x20;
+            v.regs[1] = 0x40;
+            v.regs[5] = 0x20;
+            // The sprite starts at y = 1. The next entry terminates the list.
+            v.vram[0x1000..0x1005].copy_from_slice(&[0, 12, 2, 9, 0xd0]);
+            v.background.begin(&v.vram, 256);
+            v.render_line(0);
+            assert_eq!(v.obj_count, [0, 1]);
+            let expected = v.last_idx;
+            let status = v.status;
+            v.last_idx.fill(0xff);
+            v.obj_count[1] = 0;
+            v.status = 0;
+            v.render_line(0);
+            assert_eq!(v.last_idx, expected);
+            assert_eq!(v.status, status);
+            assert_eq!(v.obj_count, [0, 1]);
+            if kind == Kind::Sms {
+                assert_eq!(&v.last_idx[..8], &[0x40; 8]);
+            }
+        }
+    }
+
+    #[test]
     fn background_cache_keeps_scroll_locks_and_tracks_active_writes() {
         for kind in [Kind::Tms, Kind::Sms, Kind::Gg, Kind::GgSms] {
             let mut v = Vdp::new(kind, false);
@@ -1603,6 +1675,49 @@ mod render_tests {
             hidden += h;
         }
         assert!(hidden > 0, "some sprite pixels are behind tiles");
+    }
+
+    #[test]
+    fn scheduled_lines_follow_colour_writes_and_direct_frame_edits() {
+        for kind in [Kind::Tms, Kind::Sms, Kind::Gg, Kind::GgSms] {
+            let mut v = Vdp::new(kind, false);
+            v.regs[0] = 0x24;
+            v.regs[1] = 0x40;
+            v.vram[0] = 0xff;
+            v.begin_frame();
+            let check = |v: &mut Vdp| {
+                let mut cold = v.clone();
+                cold.remap_key = None;
+                cold.render_line(0);
+                v.render_scheduled_line(0);
+                assert_eq!(v.remap_lut, cold.remap_lut);
+                assert_eq!(v.frame[..256], cold.frame[..256]);
+            };
+            check(&mut v);
+            check(&mut v);
+            if kind != Kind::Tms {
+                v.write_ctrl(if kind == Kind::Gg { 2 } else { 1 });
+                v.write_ctrl(0xc0);
+                v.write_data(0x0c);
+                check(&mut v);
+                if kind == Kind::Gg {
+                    v.write_data(0x07);
+                    check(&mut v);
+                }
+            }
+            v.write_ctrl(5);
+            v.write_ctrl(0x87);
+            check(&mut v);
+            v.write_ctrl(0x20);
+            v.write_ctrl(0x80);
+            check(&mut v);
+            v.regs[0] = 0x24;
+            v.begin_frame();
+            check(&mut v);
+            v.cram[1] = 0x30;
+            v.begin_frame();
+            check(&mut v);
+        }
     }
 
     /// `remap_line` keeps its colour table while CRAM, register 7, the mode

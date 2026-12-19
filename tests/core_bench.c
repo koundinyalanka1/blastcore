@@ -138,8 +138,8 @@ static void controls(unsigned i) {
 struct audit {
     double fps, hz, peak, offset, wall, cpu;
     uint64_t samples;
-    unsigned frames, missing, skipped, no_poll, late;
-    double *cost;
+    unsigned frames, missing, skipped, no_poll, late, cpu_late, wall_only;
+    double *cost, *cpu_cost;
 };
 
 static int audit_runs(struct core *cores, unsigned count, int frames) {
@@ -154,7 +154,8 @@ static int audit_runs(struct core *cores, unsigned count, int frames) {
         stats[k].fps = av.fps;
         stats[k].hz = av.rate;
         stats[k].cost = calloc((size_t)frames, sizeof(double));
-        if (!stats[k].cost) { perror("frame times"); return 2; }
+        stats[k].cpu_cost = calloc((size_t)frames, sizeof(double));
+        if (!stats[k].cost || !stats[k].cpu_cost) { perror("frame times"); return 2; }
     }
 
     for (unsigned f = 0; f < 2u * (unsigned)frames; f++) {
@@ -169,7 +170,11 @@ static int audit_runs(struct core *cores, unsigned count, int frames) {
             cores[k].run();
             if (timed) {
                 double elapsed = seconds(CLOCK_MONOTONIC) - start;
-                s->cpu += seconds(CLOCK_PROCESS_CPUTIME_ID) - start_cpu;
+                double cpu = seconds(CLOCK_PROCESS_CPUTIME_ID) - start_cpu;
+                s->cpu += cpu;
+                s->cpu_cost[f - (unsigned)frames] = cpu * 1000;
+                s->cpu_late += cpu > 1.0 / s->fps;
+                s->wall_only += elapsed > 1.0 / s->fps && cpu <= 1.0 / s->fps;
                 s->wall += elapsed;
                 s->cost[f - (unsigned)frames] = elapsed * 1000;
                 s->late += elapsed > 1.0 / s->fps;
@@ -187,21 +192,26 @@ static int audit_runs(struct core *cores, unsigned count, int frames) {
 
     int failed = 0;
     puts("core\tframes\ttimed\ttarget_fps\twall_fps\tcpu_fps\tp95_ms\tp99_ms\tover_budget"
-         "\tsample_hz\tsamples\tend_ms\tpeak_ms\tmissing_audio\tbad_video\tno_poll");
+         "\tsample_hz\tsamples\tend_ms\tpeak_ms\tmissing_audio\tbad_video\tno_poll"
+         "\tcpu_p99_ms\tcpu_over_budget\twall_only_over_budget");
     for (unsigned k = 0; k < count; k++) {
         struct audit *s = &stats[k];
         if (s->cpu <= 0 || s->wall <= 0) { fprintf(stderr, "missing timing\n"); return 2; }
+        qsort(s->cpu_cost, (size_t)frames, sizeof(double), compare_times);
         qsort(s->cost, (size_t)frames, sizeof(double), compare_times);
-        printf("%u\t%u\t%d\t%.8f\t%.3f\t%.3f\t%.6f\t%.6f\t%u\t%.8f\t%llu\t%.7f\t%.7f\t%u\t%u\t%u\n",
+        printf("%u\t%u\t%d\t%.8f\t%.3f\t%.3f\t%.6f\t%.6f\t%u\t%.8f\t%llu\t%.7f\t%.7f\t%u\t%u\t%u"
+               "\t%.6f\t%u\t%u\n",
                k + 1, s->frames, frames, s->fps, frames / s->wall, frames / s->cpu,
                s->cost[frames - 1 - frames / 20], s->cost[frames - 1 - frames / 100],
                s->late, s->hz, (unsigned long long)s->samples, s->offset, s->peak,
-               s->missing, s->skipped, s->no_poll);
+               s->missing, s->skipped, s->no_poll,
+               s->cpu_cost[frames - 1 - frames / 100], s->cpu_late, s->wall_only);
         /* A peer can use another resampler. Enforce the contract on the
          * primary core, but always report both cores' observations. */
         if (k == 0 && (s->missing || s->skipped || s->no_poll || s->peak > 2000.0 / s->hz))
             failed = 1;
         free(s->cost);
+        free(s->cpu_cost);
     }
     return failed;
 }

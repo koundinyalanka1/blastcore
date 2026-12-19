@@ -484,10 +484,18 @@ indicates that the first core exceeded two sample periods, missed audio
 or an input poll, or produced anything other than one non-null picture
 in a frame. The peer's counters are informational.
 
-Only the timed calls contribute to `wall_fps`, `cpu_fps`, wall-time
-percentiles and `over_budget` (calls longer than one target frame).
-Both FPS columns measure uncapped throughput, using elapsed and process
-CPU time respectively. A busy host can inflate wall times. The Rust test
+Only timed calls contribute to the FPS and frame-cost columns.
+`wall_fps`, `p95_ms`, `p99_ms` and `over_budget` use elapsed time.
+`cpu_fps`, `cpu_p99_ms` and `cpu_over_budget` use process CPU time.
+Both FPS columns measure uncapped throughput. Each budget is the time
+for one frame at the core's native rate. `wall_only_over_budget` counts
+late calls whose CPU cost stayed within budget. Subtract this count
+from `over_budget` to count calls late on both clocks. Waiting or host
+scheduling can inflate elapsed time. The two clocks have different
+resolution and the CPU measurement includes the inner wall-clock reads,
+so an occasional call can exceed only the CPU budget.
+
+The Rust test
 replays a save with and without a controller press and compares the first
 changed frame of the test image and PSG sound. Clock checks alone cannot
 detect an already delayed soundtrack. Measure the signed app on hardware

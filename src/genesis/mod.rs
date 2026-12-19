@@ -228,9 +228,9 @@ pub struct Hw {
     /// Frame-relative master clock of the line start and the Z80's position.
     frame_mclk: u32,
     z80_cycle: u32,
-    /// The running Z80 instruction's start and PC while its access time
-    /// (`z80_cycle`) is still to be worked out (`z80_time`).
-    z80_instr: Option<(u32, u16)>,
+    /// In Z80 RAM, defer the access time until a device needs it.
+    /// A PC outside RAM means z80_cycle is already the access time.
+    z80_instr: u16,
     /// What the current Z80 instruction did that `run_z80` must see to:
     /// `Z80_BUS_WAIT` and `Z80_JUMPED_BACK` bits.
     z80_events: u32,
@@ -594,7 +594,7 @@ impl Hw {
             self.z80_dma_wait = true;
         }
         self.z80_cycle = t.max(dma_end) + 3 * 15;
-        self.z80_instr = None;
+        self.z80_instr = u16::MAX;
         self.z80_events |= Z80_BUS_WAIT;
     }
 
@@ -628,7 +628,10 @@ impl Hw {
             return s.hw.main_peek8(m);
         }
         match a {
-            a @ 0..=0x3f_ffff => self.cart.read8(a),
+            a @ 0..=0x3f_ffff => self
+                .cart
+                .fast_read8(a)
+                .unwrap_or_else(|| self.cart.read8(a)),
             a @ 0x40_0000..=0x7f_ffff if self.scd.is_none() => {
                 self.cart.linear_ext_read(a).unwrap_or(0)
             }
@@ -687,10 +690,12 @@ impl Hw {
     /// `z80_instr` had it) of `c` T-states that waited on the 68000 bus
     /// ends: after its last 68000-bus access, with the cycles GPGX counts
     /// after the accesses.
-    fn z80_resume(&self, instr: Option<(u32, u16)>, c: u32) -> u32 {
-        let table = instr.map_or(0, |(_, pc)| {
-            crate::cpu::z80::base_cycles_of(|i| self.zram[(pc as usize + i) & 0x1fff])
-        });
+    fn z80_resume(&self, instr: u16, c: u32) -> u32 {
+        let table = if instr < 0x4000 {
+            crate::cpu::z80::base_cycles_of(|i| self.zram[(instr as usize + i) & 0x1fff])
+        } else {
+            0
+        };
         self.z80_cycle + c.saturating_sub(table) * 15
     }
 
@@ -709,10 +714,12 @@ impl Hw {
     /// access, from the instruction's bytes, which no instruction changes
     /// before it.
     fn z80_time(&self) -> u32 {
-        let Some((start, pc)) = self.z80_instr else {
+        let pc = self.z80_instr;
+        if pc >= 0x4000 {
             return self.z80_cycle;
-        };
-        start + crate::cpu::z80::base_cycles_of(|i| self.zram[(pc as usize + i) & 0x1fff]) * 15
+        }
+        self.z80_cycle
+            + crate::cpu::z80::base_cycles_of(|i| self.zram[(pc as usize + i) & 0x1fff]) * 15
     }
 
     fn z80_area_write(&mut self, a: u32, v: u8, z80: bool) {
@@ -721,8 +728,8 @@ impl Hw {
                 #[cfg(feature = "trace")]
                 {
                     let (who, t) = match (z80, self.z80_instr) {
-                        (true, Some((t, pc))) => (pc as u32 | 0x0100_0000, t),
-                        (true, None) => (0x01ff_ffff, self.z80_cycle),
+                        (true, pc) if pc < 0x4000 => (pc as u32 | 0x0100_0000, self.z80_cycle),
+                        (true, _) => (0x01ff_ffff, self.z80_cycle),
                         (false, _) => (self.pc, self.frame_mclk + self.line_cycle),
                     };
                     crate::trace::zwatch(who, t, a & 0x1fff, v);
@@ -838,12 +845,15 @@ impl M68kBus for MainBus<'_> {
     #[inline]
     fn read16_fast(&mut self, a: u32) -> Option<u16> {
         let hw = &*self.hw;
-        let w = if a >= 0xe0_0000 {
+        // Most word reads fetch code from ROM. The cartridge table
+        // ends at $3FFFFF, below the first work RAM mirror.
+        let w = hw.cart.fast_read16(a).or_else(|| {
+            if a < 0xe0_0000 {
+                return None;
+            }
             let i = (a & 0xffff) as usize;
-            Some((hw.ram[i + 1] as u16) << 8 | hw.ram[i] as u16)
-        } else {
-            hw.cart.fast_read16(a)
-        };
+            Some(u16::from_le_bytes(hw.ram[i..i + 2].try_into().unwrap()))
+        });
         if let Some(w) = w {
             debug_assert_eq!(w, self.read16_full(a), "fast read16 at {a:06X}");
         }
@@ -874,11 +884,23 @@ impl M68kBus for MainBus<'_> {
                 crate::trace::watch(hw.pc, t, a | 1, v as u8);
             }
             let i = (a & 0xffff) as usize;
-            hw.ram[i] = v as u8;
-            hw.ram[i + 1] = (v >> 8) as u8;
+            hw.ram[i..i + 2].copy_from_slice(&v.to_le_bytes());
             return;
         }
         self.write16_full(a, v)
+    }
+
+    #[inline]
+    fn write32(&mut self, a: u32, value: u32) {
+        if !cfg!(feature = "trace") && a >= 0xe0_0000 {
+            let i = (a & 0xffff) as usize;
+            if let Some(bytes) = self.hw.ram.get_mut(i..i + 4) {
+                bytes.copy_from_slice(&value.rotate_left(16).to_le_bytes());
+                return;
+            }
+        }
+        self.write16(a, (value >> 16) as u16);
+        self.write16((a + 2) & 0xff_ffff, value as u16);
     }
 
     fn opcode(&mut self, op: u16) {
@@ -1362,7 +1384,7 @@ impl Genesis {
             pc: 0,
             frame_mclk: 0,
             z80_cycle: 0,
-            z80_instr: None,
+            z80_instr: u16::MAX,
             z80_events: 0,
             dma_end: 0,
             z80_dma_wait: false,
@@ -1634,49 +1656,51 @@ impl Genesis {
         // The bus sees the current time in line_cycle. Only leaving
         // this loop needs the scheduler time and previous E-clock phase.
         let mut mclk = self.cpu_mclk;
+        // The first Z80 control write leaves this loop. Until then
+        // the same main bus is valid for every instruction in the run.
+        let mut bus = MainBus {
+            hw: &mut self.hw,
+            z80_ctl: 0,
+            z80: false,
+        };
         loop {
-            debug_assert_eq!(ipl, self.hw.vdp.ipl());
+            debug_assert_eq!(ipl, bus.hw.vdp.ipl());
             #[cfg(feature = "trace")]
             {
-                let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, mclk);
+                let (pc, line, mclk) = (self.cpu.pc, bus.hw.vdp.line, mclk);
                 crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
             }
-            if mclk >= self.hw.refresh {
-                self.hw.refresh = mclk + REFRESH_MCLK;
+            if mclk >= bus.hw.refresh {
+                bus.hw.refresh = mclk + REFRESH_MCLK;
                 mclk += 2 * 7;
             }
             let start = mclk;
-            self.hw.line_cycle = start;
-            let mut bus = MainBus {
-                hw: &mut self.hw,
-                z80_ctl: 0,
-                z80: false,
-            };
+            bus.hw.line_cycle = start;
             let c = self.cpu.step_instruction(&mut bus);
             let z80_ctl = bus.z80_ctl;
             let end = start + c.max(4) * 7;
             if z80_ctl != 0
-                || self.hw.irq_mid
-                || self.hw.stall != 0
+                || bus.hw.irq_mid
+                || bus.hw.stall != 0
                 || end >= target && writes_sr(self.cpu.opcode())
             {
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, start);
                 return Some(self.finish_step(start, c, true, None, z80_ctl, target));
             }
             // As `finish_step` does.
-            if end >= self.hw.refresh
+            if end >= bus.hw.refresh
                 && refresh_skip(self.cpu.opcode(), c.max(4))
-                    .is_some_and(|v| start + v * 7 >= self.hw.refresh)
+                    .is_some_and(|v| start + v * 7 >= bus.hw.refresh)
             {
-                self.hw.refresh += REFRESH_MCLK;
+                bus.hw.refresh += REFRESH_MCLK;
             }
-            if end >= target || self.hw.irq_hold.is_some() {
+            if end >= target || bus.hw.irq_hold.is_some() {
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
                 return (end >= target).then_some(false);
             }
             // VDP control writes that raise the interrupt level leave
             // via irq_mid or irq_hold above. A write may lower it.
-            let next = if ipl == 0 { 0 } else { self.hw.vdp.ipl() };
+            let next = if ipl == 0 { 0 } else { bus.hw.vdp.ipl() };
             if ipl != 0 {
                 self.cpu.ipl = next;
             }
@@ -1806,13 +1830,13 @@ impl Genesis {
             // A HALT, an interrupt being taken and code outside Z80 RAM
             // access at the instruction's start.
             let z = &self.z80;
-            let pc = z.pc;
-            if z.halted || (z.irq && z.iff1) || pc >= 0x4000 {
-                (self.hw.z80_cycle, self.hw.z80_instr) = (mclk, None);
+            let instr = if z.halted | (z.irq & z.iff1) {
+                u16::MAX
             } else {
-                self.hw.z80_instr = Some((mclk, pc));
-            }
-            let instr = self.hw.z80_instr;
+                z.pc
+            };
+            self.hw.z80_cycle = mclk;
+            self.hw.z80_instr = instr;
             let c = self.z80.step_deferred(&mut ZBus(&mut self.hw));
             ticks += c;
             // Both events are rare: one test, and a store only when set.

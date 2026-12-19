@@ -89,12 +89,15 @@ impl<K: Eq + Copy + Default, const W: usize, const PAGE: usize> Background<K, W,
         (row.pages != 0 && row.pages & self.changed == 0 && row.key == key).then_some(&row.pixels)
     }
 
-    pub fn put(&mut self, index: usize, key: K, pages: u64, pixels: &[u8]) {
+    pub fn put(&mut self, index: usize, key: K, pages: u64, pixels: &[u8]) -> bool {
         if self.active && pages & self.changed == 0 {
             let row = &mut self.rows[index];
             row.key = key;
             row.pages = pages;
             row.pixels.copy_from_slice(&pixels[..W]);
+            true
+        } else {
+            false
         }
     }
 }

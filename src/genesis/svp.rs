@@ -46,9 +46,9 @@ const PM_4: usize = 4;
 #[derive(Clone)]
 pub struct Svp {
     /// DSP program memory: IRAM, then ROM words `$400-$FFFF`.
-    prog: Vec<u16>,
+    prog: Box<[u16; 0x10000]>,
     /// 64K words of DRAM.
-    dram: Vec<u16>,
+    dram: Box<[u16; 0x10000]>,
     /// The DSP's two internal RAM banks: RAM0 at 0-255, RAM1 at 256-511.
     ram: [u16; 512],
     /// Pointer registers r0-r7 (r0-r3 index RAM0, r4-r7 RAM1).
@@ -74,8 +74,6 @@ pub struct Svp {
     wait: u8,
     /// The last program word fetched, opcode or immediate.
     last: u16,
-    /// Instructions left in the current run; a jump takes one more.
-    budget: i32,
 }
 
 /// True if the cartridge carries the SVP (GPGX checks "SV" at `$1C8`).
@@ -118,8 +116,8 @@ fn overwrite(dst: u16, v: u16) -> u16 {
 impl Svp {
     pub fn new(rom: &[u8]) -> Self {
         let mut s = Self {
-            prog: vec![0; 0x10000],
-            dram: vec![0; 0x10000],
+            prog: vec![0; 0x10000].into_boxed_slice().try_into().unwrap(),
+            dram: vec![0; 0x10000].into_boxed_slice().try_into().unwrap(),
             ram: [0; 512],
             r: [0; 8],
             x: 0,
@@ -136,7 +134,6 @@ impl Svp {
             pmc_set: false,
             wait: 0,
             last: 0,
-            budget: 0,
         };
         s.reset(rom);
         s
@@ -159,11 +156,10 @@ impl Svp {
 
     /// Run the DSP for one video line.
     pub fn run(&mut self, rom: &[u8]) {
-        self.budget = LINE_CYCLES;
+        let mut budget = LINE_CYCLES;
         loop {
-            self.step(rom);
-            self.budget -= 1;
-            if self.budget <= 0 || self.wait != 0 {
+            budget -= self.step(rom);
+            if budget <= 0 || self.wait != 0 {
                 break;
             }
         }
@@ -230,9 +226,10 @@ impl Svp {
         }
     }
 
-    fn jump(&mut self, to: u16) {
+    /// A taken branch or a write to PC costs two cycles in total.
+    fn jump(&mut self, to: u16) -> i32 {
         self.pc = to;
-        self.budget -= 1;
+        2
     }
 
     fn push(&mut self, v: u16) {
@@ -272,19 +269,20 @@ impl Svp {
         }
     }
 
-    fn write_reg(&mut self, r: usize, v: u16) {
+    fn write_reg(&mut self, r: usize, v: u16) -> i32 {
         match r {
             1 => self.x = v,
             2 => self.y = v,
             3 => self.a = self.a & 0xffff | (v as u32) << 16,
             4 => self.st = v,
             5 => self.push(v),
-            6 => self.jump(v),
+            6 => return self.jump(v),
             8..=12 => self.pm_write(r - 8, v),
             14 => self.pmc_write(v),
             15 => self.a = self.a & 0xffff_0000 | v as u32,
             _ => {}
         }
+        1
     }
 
     fn pmc_read(&mut self) -> u16 {
@@ -473,7 +471,8 @@ impl Svp {
         (op as usize >> 6) & 4 | op as usize & 3
     }
 
-    fn step(&mut self, rom: &[u8]) {
+    /// Execute one instruction and return its cycle cost.
+    fn step(&mut self, rom: &[u8]) -> i32 {
         let op = self.fetch();
         let d = (op as usize >> 4) & 15;
         let s = op as usize & 15;
@@ -484,14 +483,14 @@ impl Svp {
                 0x0037 => self.a = self.p(), // ld A, P moves all 32 bits
                 _ => {
                     let v = self.read_reg(s, rom);
-                    self.write_reg(d, v);
+                    return self.write_reg(d, v);
                 }
             },
             // ld d, (ri)
             0x01 => {
                 let (ri, bank, m) = Self::ptr_fields(op);
                 let v = self.ptr_read(ri, bank, m);
-                self.write_reg(d, v);
+                return self.write_reg(d, v);
             }
             // ld (ri), s
             0x02 => {
@@ -504,13 +503,13 @@ impl Svp {
             // ldi d, imm
             0x04 => {
                 let v = self.fetch();
-                self.write_reg(d, v);
+                return self.write_reg(d, v);
             }
             // ld d, ((ri))
             0x05 => {
                 let (ri, bank, m) = Self::ptr_fields(op);
                 let v = self.ptr2_read(ri, bank, m);
-                self.write_reg(d, v);
+                return self.write_reg(d, v);
             }
             // ldi (ri), imm
             0x06 => {
@@ -523,7 +522,7 @@ impl Svp {
             // ld d, ri
             0x09 => {
                 let v = self.r[Self::ptr_reg(op)] as u16;
-                self.write_reg(d, v);
+                return self.write_reg(d, v);
             }
             // ld ri, s
             0x0a => {
@@ -596,19 +595,19 @@ impl Svp {
                 let to = self.fetch();
                 if self.cond(op) {
                     self.push(self.pc);
-                    self.jump(to);
+                    return self.jump(to);
                 }
             }
             // ld d, (A): program memory at A's upper word
             0x25 => {
                 let v = self.prog[(self.a >> 16) as usize];
-                self.write_reg(d, v);
+                return self.write_reg(d, v);
             }
             // bra cond, addr
             0x26 => {
                 let to = self.fetch();
                 if self.cond(op) {
-                    self.jump(to);
+                    return self.jump(to);
                 }
             }
             // mod cond, op
@@ -624,6 +623,7 @@ impl Svp {
             }
             _ => {}
         }
+        1
     }
 
     // ---- 68000 side ----
@@ -711,7 +711,7 @@ impl Svp {
 
     pub fn save(&self, w: &mut StateWriter) {
         w.u16s(&self.prog[..0x400]);
-        w.u16s(&self.dram);
+        w.u16s(&self.dram[..]);
         w.u16s(&self.ram);
         w.bytes(&self.r);
         for v in [self.x, self.y, self.st, self.sp, self.pc, self.last] {
@@ -731,7 +731,7 @@ impl Svp {
 
     pub fn load(&mut self, r: &mut StateReader) -> bool {
         r.u16s_into(&mut self.prog[..0x400]);
-        r.u16s_into(&mut self.dram);
+        r.u16s_into(&mut self.dram[..]);
         r.u16s_into(&mut self.ram);
         r.bytes_into(&mut self.r);
         for v in [
@@ -779,7 +779,6 @@ mod tests {
             if s.pc == end {
                 return;
             }
-            s.budget = LINE_CYCLES;
             s.step(rom);
         }
         panic!("program did not reach {end:04x}, pc {:04x}", s.pc);

@@ -130,6 +130,17 @@ impl SpriteRows {
     }
 }
 
+// One VSRAM snapshot per cached two-cell row. Allocate only for games that
+// use the mode, and start cold with Background when cloning a VDP.
+#[derive(Default)]
+struct ColumnScroll(Vec<[u16; 40]>);
+
+impl Clone for ColumnScroll {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone)]
 pub struct Vdp {
     pub vram: Box<[u8; 0x10000]>,
@@ -157,6 +168,7 @@ pub struct Vdp {
     /// Sprite pixel limit for a redraw after a late display enable (0: line width).
     sprite_pixels: u32,
     pub cram: [u16; 64],
+    column_scroll: ColumnScroll,
     pub vsram: [u16; 40],
     pub regs: [u8; 32],
     pending: bool,
@@ -264,6 +276,7 @@ impl Vdp {
             spr_mask: false,
             sprite_pixels: 0,
             cram: [0; 64],
+            column_scroll: ColumnScroll::default(),
             vsram: [0; 40],
             // GPGX `vdp_reset` powers on with the line counter register at $FF.
             regs: {
@@ -1157,10 +1170,21 @@ impl Vdp {
             {
                 // The 32-bit ARM build cannot assume NEON. Resolve both
                 // priorities and write the pixel and its redraw tag in one pass.
-                for x in 0..w {
-                    let tag = priority_tag(s[x], a[x], b[x]);
-                    tags[x] = tag;
-                    frame[x] = self.lut[tag as usize];
+                let slot = (line & 1) as usize;
+                if self.obj_count[slot] == 0 && (self.sprite_limit || self.extra_count[slot] == 0) {
+                    // Sprite evaluation still ran for masking and collisions.
+                    // Skip the second lookup when both lists are empty.
+                    for x in 0..w {
+                        let tag = priority_merge(a[x], b[x]) & 63;
+                        tags[x] = tag;
+                        frame[x] = self.lut[tag as usize];
+                    }
+                } else {
+                    for x in 0..w {
+                        let tag = priority_tag(s[x], a[x], b[x]);
+                        tags[x] = tag;
+                        frame[x] = self.lut[tag as usize];
+                    }
                 }
             }
             #[cfg(not(target_arch = "arm"))]
@@ -1503,7 +1527,7 @@ impl Vdp {
 
     #[inline(never)]
     fn column_pairs(
-        &self,
+        &mut self,
         which: usize,
         base: usize,
         hs: u32,
@@ -1520,14 +1544,39 @@ impl Vdp {
         } else {
             0
         };
-        let mut pairs = [[[0u8; 8]; 2]; 21];
+        // Full-plane keys use 64-byte aligned name rows. Tag two-cell
+        // entries in the low bits and check the entire scroll table,
+        // including the last pair used by both planes at the left edge.
+        let index = which * 256 + (vline as usize & 255);
+        let key = [
+            (base as u16) | 1 | (im2 as u16) << 1 | (self.h40() as u16) << 2,
+            vline as u16,
+            hs as u16,
+            self.width as u16 | u16::from(self.regs[16] & 0x33),
+        ];
+        let start = 16 - fine as usize;
+
+        if self.column_scroll.0.get(index) == Some(&self.vsram)
+            && let Some(row) = self.background.get(index, key)
+        {
+            out[..self.width].copy_from_slice(&row[..self.width]);
+            return;
+        }
+        let mut pages = 0;
+        // One leading pair plus 20 visible pairs. Pad the end so that
+        // even with no fine scrolling the cache can copy its 328 bytes.
+        let mut pairs = [[[0u8; 8]; 2]; 22];
         let mut px = fine.wrapping_sub(hs) & wmask;
-        let draw = |pair: &mut [[u8; 8]; 2], vs: u32, px: u32| {
+        let mut draw = |pair: &mut [[u8; 8]; 2], vs: u32, px: u32| {
             let py = (vline + vs) & hmask;
             let names = base + (((py / rows) << shift) & 0x1fc0) as usize;
             let a = names + (px / 4) as usize;
-            pair[0] = self.cell_pixels(self.word(a), py % rows, im2);
-            pair[1] = self.cell_pixels(self.word(a + 2), py % rows, im2);
+            // The pair is 4-byte aligned, so its names share a page.
+            let l = self.word(a);
+            let r = self.word(a + 2);
+            pages |= (1u64 << (a >> 10)) | Self::pattern_page(l, im2) | Self::pattern_page(r, im2);
+            pair[0] = self.cell_pixels(l, py % rows, im2);
+            pair[1] = self.cell_pixels(r, py % rows, im2);
         };
         if fine != 0 {
             draw(&mut pairs[0], left_vs, px.wrapping_sub(16) & wmask);
@@ -1536,9 +1585,14 @@ impl Vdp {
             draw(pair, self.vsram[2 * i + which] as u32, px);
             px = (px + 16) & wmask;
         }
-        let start = 16 - fine as usize;
-        out[..self.width]
-            .copy_from_slice(&pairs.as_flattened().as_flattened()[start..start + self.width]);
+        let row = &pairs.as_flattened().as_flattened()[start..];
+        if self.background.put(index, key, pages, row) {
+            if self.column_scroll.0.is_empty() {
+                self.column_scroll.0.resize(512, [0; 40]);
+            }
+            self.column_scroll.0[index] = self.vsram;
+        }
+        out[..self.width].copy_from_slice(&row[..self.width]);
     }
 
     fn window(&self, line: u32, vline: u32, im2: bool, out: &mut [u8; MAX_W]) {
@@ -1967,7 +2021,7 @@ const fn opaque_over(front: u8, back: u8) -> u8 {
 /// result uses the same encoding, so both merges share one 16 KiB table.
 #[cfg(any(target_arch = "arm", test))]
 #[inline(always)]
-fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
+fn priority_merge(a: u8, b: u8) -> u8 {
     static PRIORITY: [u8; 1 << 14] = {
         let mut table = [0; 1 << 14];
         let mut i = 0;
@@ -1977,9 +2031,13 @@ fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
         }
         table
     };
-    let planes = PRIORITY[(a as usize) << 7 | b as usize];
-    let top = PRIORITY[(sprite as usize) << 7 | planes as usize];
-    top & 63
+    PRIORITY[(a as usize) << 7 | b as usize]
+}
+
+#[cfg(any(target_arch = "arm", test))]
+#[inline(always)]
+fn priority_tag(sprite: u8, a: u8, b: u8) -> u8 {
+    priority_merge(sprite, priority_merge(a, b)) & 63
 }
 
 /// Shadow/highlight has additional priority and intensity rules. Index by
@@ -2221,6 +2279,7 @@ mod sh_tests {
                     assert_eq!(priority_tag(s, a, b), top & 63);
                     assert_eq!(top, chain(s, a, b), "s={s:02x} a={a:02x} b={b:02x}");
                 }
+                assert_eq!(super::priority_merge(s, a), over(s, a));
                 let bg = sh_bg(s, a);
                 let plain = super::sh_planes(a, s);
                 assert_eq!(plain, sh_merge(bg, 0));
@@ -2438,8 +2497,13 @@ mod cell_tests {
                         for (which, base) in [(0, 0xe000), (1, 0xc000)] {
                             let a = 0xa000 + which * 2;
                             v.vram[a..a + 2].copy_from_slice(&(hs as u16).to_be_bytes());
+                            v.background.begin(&v.vram[..], 512);
                             let mut out = [0; MAX_W];
                             v.plane(which, y, line, im2, &mut out);
+                            let mut cached = [0; MAX_W];
+                            v.plane(which, y, line, im2, &mut cached);
+                            assert_eq!(out, cached);
+                            v.background.end();
                             for (x, &pixel) in out[..width].iter().enumerate() {
                                 let x = x as u32;
                                 let vs = if x < fine {
@@ -2468,6 +2532,52 @@ mod cell_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn column_cache_rechecks_scroll_and_names_during_redraws() {
+        let mut v = noisy_vdp(&mut 0x2987_25fa);
+        v.regs[2] = 0x38;
+        v.regs[11] = 4;
+        v.regs[13] = 0x28;
+        v.vram[0xa000..0xa002].copy_from_slice(&13u16.to_be_bytes());
+        v.vram[0xe000..0xe800].fill(0);
+        v.vram[..32].fill(0x11);
+        v.vram[4..8].fill(0x22);
+        v.vram[32..64].fill(0x33);
+        let draw = |v: &mut Vdp| {
+            let mut out = [0; MAX_W];
+            v.plane(0, 0, 0, false, &mut out);
+            out
+        };
+        v.background.begin(&v.vram[..], 512);
+        assert_eq!(draw(&mut v)[45], 1);
+        v.vsram[4] = 1;
+        assert_eq!(draw(&mut v)[45], 2);
+        v.vsram[38] = 1;
+        v.vsram[39] = 1;
+        assert_eq!(draw(&mut v)[0], 2);
+        v.regs[11] = 0;
+        assert_eq!(draw(&mut v)[45], 1);
+        v.regs[11] = 4;
+        assert_eq!(draw(&mut v)[45], 2);
+        v.vram_write(0xe009, 1);
+        assert_eq!(draw(&mut v)[45], 3);
+        v.vram_write(36, 0x44);
+        assert_eq!(draw(&mut v)[45], 4);
+        // Restore the original name before the next snapshot. An
+        // uncacheable redraw must not replace the old scroll table.
+        v.vsram[4] = 0;
+        assert_eq!(draw(&mut v)[45], 3);
+        v.vram_write(0xe009, 0);
+        v.background.end();
+        v.background.begin(&v.vram[..], 512);
+        assert_eq!(draw(&mut v)[45], 1);
+        v.background.end();
+        v.vram[0] = 0x55;
+        v.background.begin(&v.vram[..], 512);
+        assert_eq!(draw(&mut v)[45], 5);
+        v.background.end();
     }
 
     #[test]

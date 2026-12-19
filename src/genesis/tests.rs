@@ -1024,6 +1024,31 @@ fn long_reads_match_both_word_transfers_through_mapping_boundaries() {
 }
 
 #[test]
+fn long_writes_match_word_order_at_ram_edges_and_devices() {
+    let rom = rom_with_header(0x20000, b"GM 00000000-00", b"PLAIN");
+    let mut fast = Genesis::new(&rom, None).unwrap();
+    let mut words = Genesis::new(&rom, None).unwrap();
+    for (a, value) in [
+        (0xe00000, 0x1133_5577u32),
+        (0xe0fffc, 0xaabb_1122),
+        (0xe0fffe, 0x2233_4455),
+        (0xff0002, 0x0112_abc0),
+        (0xfffffc, 0xffee_ddcc),
+        (0xfffffe, 0x1234_5678),
+        // The control and data ports accept two consecutive word writes.
+        (0xc00004, 0x4000_0000),
+        (0xc00000, 0x4321_8765),
+    ] {
+        main_bus(&mut fast).write32(a, value);
+        let mut bus = main_bus(&mut words);
+        bus.write16(a, (value >> 16) as u16);
+        bus.write16((a + 2) & 0xff_ffff, value as u16);
+        assert_eq!(fast.hw.ram, words.hw.ram);
+        assert_eq!(fast.hw.vdp.vram, words.hw.vdp.vram);
+    }
+}
+
+#[test]
 fn the_fast_read_table_follows_every_mapper() {
     let all = u64::MAX;
     // ROMs of up to 2 MiB get SRAM at $200000 unless their header says

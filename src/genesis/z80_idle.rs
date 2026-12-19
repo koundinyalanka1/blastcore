@@ -301,11 +301,8 @@ impl ZLoop {
             if t >= target || (z.irq && z.iff1) || z.pc >= 0x4000 {
                 return t - mclk;
             }
-            if z.halted {
-                (hw.z80_cycle, hw.z80_instr) = (t, None);
-            } else {
-                hw.z80_instr = Some((t, z.pc));
-            }
+            hw.z80_cycle = t;
+            hw.z80_instr = if z.halted { u16::MAX } else { z.pc };
             let instr = hw.z80_instr;
             let c = cpu.step(&mut PassBus {
                 hw: &mut *hw,

@@ -772,21 +772,23 @@ impl Hw {
     fn mapped_word<const FETCH: bool>(&mut self, addr: u16) -> u16 {
         let page = self.read_map[usize::from(addr) >> 10];
         let offset = usize::from(addr & 0x3ff);
-        if page != SLOW_PAGE && offset < 0x3ff {
-            let i = (page & !RAM_PAGE) as usize | offset;
-            let bytes = if page & RAM_PAGE != 0 {
-                &self.ram[..]
+        if offset == 0x3ff || page == SLOW_PAGE {
+            return if FETCH {
+                u16::from_le_bytes([self.read_arg(addr), self.read_arg(addr.wrapping_add(1))])
             } else {
-                &self.rom[..]
+                u16::from_le_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
             };
-            let word = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-            self.bus = (word >> 8) as u8;
-            word
-        } else if FETCH {
-            u16::from_le_bytes([self.read_arg(addr), self.read_arg(addr.wrapping_add(1))])
-        } else {
-            u16::from_le_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
         }
+        let bytes = if page < RAM_PAGE {
+            let i = page as usize | offset;
+            &self.rom[i..i + 2]
+        } else {
+            let i = (page & !RAM_PAGE) as usize | offset;
+            &self.ram[i..i + 2]
+        };
+        let word = u16::from_le_bytes(bytes.try_into().unwrap());
+        self.bus = (word >> 8) as u8;
+        word
     }
 
     /// What a read of `addr` returns, without the read's side effects, and
@@ -1675,7 +1677,7 @@ impl Sms {
             }
             // GPGX draws each line at its start.
             if line < active && !skip && !early {
-                self.hw.vdp.render_line(line as usize);
+                self.hw.vdp.render_scheduled_line(line as usize);
             }
             self.hw.line_cycle = self.debt;
             if self.debt >= LINE_CYCLES {
@@ -1687,7 +1689,7 @@ impl Sms {
             }
             // GPGX: a line interrupt raised exactly on the line boundary is
             // latched only after the next instruction.
-            let mut hold = hint && !was && self.debt == 0;
+            let hold = hint && !was && self.debt == 0;
             // GPGX asserts the IRQ line after that instruction whatever
             // it did.
             #[cfg(feature = "gpgx-parity")]
@@ -1714,18 +1716,21 @@ impl Sms {
             // Between sound writes the CPU and audio advance by the
             // same number of cycles. Account for a whole span at once.
             let mut span = self.hw.line_cycle;
+            // Only the first instruction can see a delayed H-INT.
+            // Re-sample after each instruction in case a VDP access
+            // acknowledged an interrupt or changed its enable bit.
+            let mut irq = if hold {
+                self.hw.vdp.frame_irq()
+            } else {
+                self.hw.vdp_irq
+            };
             while self.hw.line_cycle < LINE_CYCLES {
                 debug_assert_eq!(self.hw.vdp_irq, self.hw.vdp.irq());
-                self.z80.irq = if hold {
-                    self.hw.vdp.frame_irq()
-                } else {
-                    self.hw.vdp_irq
-                };
+                self.z80.irq = irq;
                 #[cfg(feature = "gpgx-parity")]
                 {
                     self.z80.irq |= self.hw.sticky;
                 }
-                hold = false;
                 #[cfg(feature = "trace")]
                 {
                     let index = (line + total - active) % total;
@@ -1753,6 +1758,7 @@ impl Sms {
                     debug_assert_eq!(self.hw.line_cycle, start);
                     self.hw.line_cycle = start + c;
                 }
+                irq = self.hw.vdp_irq;
             }
             let elapsed = self.hw.line_cycle - span;
             self.z80.cycles += u64::from(elapsed);
