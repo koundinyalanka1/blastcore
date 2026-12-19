@@ -673,6 +673,10 @@ impl Z80 {
         self.cycles += cycles * u64::from(passes);
     }
 
+    pub(crate) fn can_poll(&self) -> bool {
+        !self.halted && !self.nmi_pending && self.hold == 0 && !(self.irq && self.iff1)
+    }
+
     /// Run a halted CPU to the first M1 boundary at or beyond `ticks`.
     /// The caller guarantees a constant IRQ level and no bus side effects
     /// from HALT. Leave a possible wake-up to the ordinary interrupt path.
@@ -733,53 +737,59 @@ impl Z80 {
     // this out of `step` and made frames without video about 7% slower.
     #[inline(always)]
     fn step_inner<B: Z80Bus>(&mut self, bus: &mut B) -> u32 {
-        // `EI` holds back only the maskable interrupt (Zilog UM0080; GPGX
-        // and MAME take an NMI right after it).
-        if self.nmi_pending && self.hold != HOLD_ALL {
-            self.nmi_pending = false;
-            self.halted = false;
-            self.iff1 = false;
-            // GPGX's MAME core does not count the acknowledge's M1 cycle.
-            #[cfg(not(feature = "gpgx-parity"))]
-            self.inc_r();
-            self.push(bus, self.pc);
-            (self.pc, self.wz) = (0x66, 0x66);
-            return 11;
-        }
-        if self.irq && self.iff1 && self.hold == 0 {
-            self.halted = false;
-            self.iff1 = false;
-            self.iff2 = false;
-            #[cfg(not(feature = "gpgx-parity"))]
-            self.inc_r();
-            let vector = bus.irq_vector();
-            let t = match self.im {
-                2 => {
-                    self.push(bus, self.pc);
-                    self.pc = Self::read16(bus, (self.i as u16) << 8 | vector as u16);
-                    19
-                }
-                1 => {
-                    self.push(bus, self.pc);
-                    self.pc = 0x38;
-                    13
-                }
-                _ => {
-                    // Mode 0 executes the bus value; only RST opcodes are modelled.
-                    self.push(bus, self.pc);
-                    self.pc = (vector & 0x38) as u16;
-                    13
-                }
-            };
-            self.wz = self.pc;
-            return t;
+        // Most cycles start an opcode. Keep the interrupt and HALT
+        // tests on one branch, except on 32-bit ARM where combining
+        // them costs more instructions than the separate tests.
+        if cfg!(target_arch = "arm") || (self.irq & self.iff1) | self.nmi_pending | self.halted {
+            // `EI` holds back only the maskable interrupt (Zilog UM0080; GPGX
+            // and MAME take an NMI right after it).
+            if self.nmi_pending && self.hold != HOLD_ALL {
+                self.nmi_pending = false;
+                self.halted = false;
+                self.iff1 = false;
+                // GPGX's MAME core does not count the acknowledge's M1 cycle.
+                #[cfg(not(feature = "gpgx-parity"))]
+                self.inc_r();
+                self.push(bus, self.pc);
+                (self.pc, self.wz) = (0x66, 0x66);
+                return 11;
+            }
+            if self.irq && self.iff1 && self.hold == 0 {
+                self.halted = false;
+                self.iff1 = false;
+                self.iff2 = false;
+                #[cfg(not(feature = "gpgx-parity"))]
+                self.inc_r();
+                let vector = bus.irq_vector();
+                let t = match self.im {
+                    2 => {
+                        self.push(bus, self.pc);
+                        self.pc = Self::read16(bus, (self.i as u16) << 8 | vector as u16);
+                        19
+                    }
+                    1 => {
+                        self.push(bus, self.pc);
+                        self.pc = 0x38;
+                        13
+                    }
+                    _ => {
+                        // Mode 0 executes the bus value; only RST opcodes are modelled.
+                        self.push(bus, self.pc);
+                        self.pc = (vector & 0x38) as u16;
+                        13
+                    }
+                };
+                self.wz = self.pc;
+                return t;
+            }
+            if self.halted {
+                self.hold = 0;
+                self.inc_r();
+                bus.jumped_back(self.pc, self.pc);
+                return 4;
+            }
         }
         self.hold = 0;
-        if self.halted {
-            self.inc_r();
-            bus.jumped_back(self.pc, self.pc);
-            return 4;
-        }
         self.f_in = self.f;
         self.exec(bus)
     }

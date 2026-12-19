@@ -80,8 +80,8 @@ struct SoundClock {
 /// Samples a chip can be ahead of the other at a frame boundary.
 /// Also fixes the size of the sound queues in a save state.
 const SOUND_QUEUE: usize = 8;
-/// Without CD audio, amortize mixer setup over 16 lines (54–55 samples).
-const MIX_LINES: usize = 16;
+/// Without CD audio, amortize mixer setup over 64 lines (217–218 samples).
+const MIX_LINES: usize = 64;
 const MIX_CAPACITY: usize = MIX_LINES * 4;
 
 impl SoundClock {
@@ -350,6 +350,21 @@ impl Hw {
         // recompute the next edge after a counter has actually expired.
         let mut quiet = self.psg.next_edge() - 1;
         let mut edge = s.psg_next + quiet * PSG_DIV;
+        let dense = quiet == 0 && self.psg.every_tick();
+        // No audible transition before the requested clock. Consume
+        // a full impulse buffer first, including its last tap. The
+        // remaining samples are constant until a write or an edge.
+        // Check once per call to keep short tone periods inexpensive.
+        if edge >= t && t.saturating_sub(s.psg_end) >= (blip::WIDTH as u32 + 8) * YM_DIV {
+            let n = 1 + (t - s.psg_end) / YM_DIV;
+            for _ in 0..blip::WIDTH {
+                s.psg_out.push_back(s.psg_blip.step());
+            }
+            let flat = n as usize - blip::WIDTH;
+            let level = s.psg_blip.advance_flat(flat);
+            s.psg_out.resize(s.psg_out.len() + flat, level);
+            s.psg_end += n * YM_DIV;
+        }
         loop {
             if s.psg_end <= edge && s.psg_end <= t {
                 s.psg_out.push_back(s.psg_blip.step());
@@ -360,7 +375,7 @@ impl Hw {
                 let (l, r) = self.psg.output();
                 s.psg_blip.set(psg::to_mix(l), psg::to_mix(r), frac, YM_DIV);
                 s.psg_next = edge + PSG_DIV;
-                quiet = self.psg.next_edge() - 1;
+                quiet = if dense { 0 } else { self.psg.next_edge() - 1 };
                 edge = s.psg_next + quiet * PSG_DIV;
             } else {
                 break;
@@ -796,6 +811,86 @@ struct MainBus<'a> {
     z80: bool,
 }
 
+impl MainBus<'_> {
+    // Advance within a DBF loop over zero or more plain NOPs.
+    // Re-read the loop from side-effect-free memory. The branch
+    // that would underflow and the instruction that crosses the
+    // scheduler boundary always execute normally.
+    #[inline(never)]
+    fn delay(&mut self, cpu: &mut M68000) {
+        let head = cpu.pc;
+        let branch = cpu.inst_pc();
+        if head != branch && self.read16_fast(head & 0xff_ffff) != Some(0x4e71) {
+            self.hw.idle.reject_delay(head);
+            return;
+        }
+        let first = self.hw.line_cycle + 10 * 7;
+        let target = self.hw.idle_target;
+        if first + 4 * 7 >= target
+            || self.hw.stall != 0
+            || self.hw.irq_hold.is_some()
+            || self.hw.irq_stale.is_some()
+            || self.hw.irq_delaying
+            || self.hw.irq_mid
+            || !cpu.next_is_instruction()
+        {
+            return;
+        }
+        let op = cpu.opcode();
+        if self.read16_fast(branch & 0xff_ffff) != Some(op)
+            || self.read16_fast(branch.wrapping_add(2) & 0xff_ffff)
+                != Some(head.wrapping_sub(branch).wrapping_sub(2) as u16)
+        {
+            return;
+        }
+        let reg = (op & 7) as usize;
+        let mut remaining = cpu.d[reg] & 0xffff;
+        let mut cycles = 0;
+        let mut refresh = self.hw.refresh;
+        let mut t = first;
+        let mut pc = head;
+        loop {
+            let c = if pc == branch {
+                if remaining == 0 {
+                    break;
+                }
+                10
+            } else {
+                if self.read16_fast(pc & 0xff_ffff) != Some(0x4e71) {
+                    self.hw.idle.reject_delay(head);
+                    break;
+                }
+                4
+            };
+            let due = t >= refresh;
+            let end = t + (c + 2 * u32::from(due)) * 7;
+            if end >= target {
+                break;
+            }
+            if due {
+                refresh = t + REFRESH_MCLK;
+            }
+            if pc == branch {
+                remaining -= 1;
+                pc = head;
+            } else {
+                pc = pc.wrapping_add(2);
+            }
+            t = end;
+            cycles += c;
+            #[cfg(test)]
+            {
+                self.hw.idle.skipped += 1;
+            }
+        }
+        cpu.d[reg] = (cpu.d[reg] & 0xffff_0000) | remaining;
+        cpu.pc = pc;
+        cpu.total_cycles += u64::from(cycles);
+        self.hw.stall = t - first;
+        self.hw.refresh = refresh;
+    }
+}
+
 impl M68kBus for MainBus<'_> {
     // Work RAM and plain cartridge ROM take the fast path: no device
     // decodes those addresses before them, so the full decode would read
@@ -916,6 +1011,13 @@ impl M68kBus for MainBus<'_> {
         // Trace builds log every instruction instead.
         if !cfg!(feature = "trace") && self.hw.idle.candidate(cpu.pc) {
             self.hw.idle_loop(cpu);
+        }
+    }
+
+    #[inline]
+    fn delay_branch(&mut self, cpu: &mut M68000) {
+        if !cfg!(feature = "trace") && self.hw.idle.delay_candidate(cpu.pc) {
+            self.delay(cpu);
         }
     }
 

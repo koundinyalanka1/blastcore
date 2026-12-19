@@ -114,10 +114,9 @@ impl Psg {
     /// Advance one internal tick (input clock / 16).
     pub fn tick(&mut self) {
         for ch in 0..4 {
-            if self.counter[ch] > 0 {
+            if self.counter[ch] > 1 {
                 self.counter[ch] -= 1;
-            }
-            if self.counter[ch] == 0 {
+            } else {
                 // On the integrated chip, periods 0 and 1 toggle on every
                 // tick, ultrasonic, so the channel averages half its level:
                 // sample playback through the volume register sounds at that
@@ -171,6 +170,13 @@ impl Psg {
             .filter(|&ch| self.audible(ch))
             .map(|ch| self.counter[ch].max(1) as u32)
             .fold(MAX_SKIP, u32::min)
+    }
+
+    /// A heard counter that expires and reloads to one keeps the
+    /// next edge one tick away until a register write. Every tick is
+    /// still mixed at its original clock, including noise shifts.
+    pub(crate) fn every_tick(&self) -> bool {
+        (0..4).any(|ch| self.counter[ch] <= 1 && self.audible(ch) && self.reload(ch) == 1)
     }
 
     /// Run `n` ticks on which no heard channel's counter expires
@@ -398,6 +404,43 @@ mod tests {
         }
         p.write(0xe7); // white noise at tone 2's rate
         assert_eq!(p.counter[3], p.counter[2]);
+    }
+
+    #[test]
+    fn every_tick_requires_a_reloading_audible_counter() {
+        for discrete in [false, true] {
+            for period in [0, 1, 2, 17] {
+                for start in [0, 1, 2, 38] {
+                    for ch in 0..4 {
+                        let mut p = if discrete {
+                            Psg::new_discrete()
+                        } else {
+                            Psg::new()
+                        };
+                        p.tone = [period; 3];
+                        p.noise = 3;
+                        p.counter = [start; 4];
+                        p.write(0x90 | ((ch as u8) << 5));
+                        for stereo in [0, 0x0f, 0xf0, 0xff] {
+                            p.stereo = stereo;
+                            let expected = stereo != 0
+                                && start <= 1
+                                && (period == 1 || period == 0 && !discrete);
+                            assert_eq!(p.every_tick(), expected);
+                            if expected {
+                                let mut run = p.clone();
+                                for _ in 0..97 {
+                                    assert_eq!(run.next_edge(), 1);
+                                    run.tick();
+                                }
+                            }
+                        }
+                        p.write(0x9f | ((ch as u8) << 5));
+                        assert!(!p.every_tick());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

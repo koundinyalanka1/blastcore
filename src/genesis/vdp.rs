@@ -238,7 +238,6 @@ pub struct Vdp {
     /// is the current backdrop. The byte-indexed lut keeps the normal
     /// colours with backdrop at 0. Both caches are derived on demand.
     sh_colors: [u32; 256],
-    colors_cram: [u16; 64],
     colors_mask: u16,
     colors_blocks: u8,
     lut: [u32; 256],
@@ -328,7 +327,6 @@ impl Vdp {
             height: 192,
             palette,
             sh_colors: [0; 256],
-            colors_cram: [0; 64],
             colors_mask: 0,
             colors_blocks: 0,
             lut: [0; 256],
@@ -705,7 +703,13 @@ impl Vdp {
                 self.vram_write(a, x);
                 self.vram_write(a + 1, y);
             }
-            3 => self.cram[((self.addr >> 1) & 0x3f) as usize] = v & 0xeee,
+            3 => {
+                let color = &mut self.cram[((self.addr >> 1) & 0x3f) as usize];
+                if *color != v & 0xeee {
+                    *color = v & 0xeee;
+                    self.colors_blocks = 0;
+                }
+            }
             5 => {
                 let i = ((self.addr >> 1) & 0x3f) as usize;
                 if i < 40 {
@@ -941,6 +945,8 @@ impl Vdp {
         self.vint_raised = false;
         // GPGX latches frame height and interlace state at VBlank start.
         if start {
+            // CRAM may have been edited directly between frames.
+            self.colors_blocks = 0;
             self.vblank_flag = true;
             self.frame_active = line;
             let new_interlaced = self.regs[12] & 2 != 0;
@@ -1151,8 +1157,10 @@ impl Vdp {
         // The colours of the 64 CRAM entries by intensity, worked out again
         // only when CRAM, its mask or the blocks this line needs change.
         let blocks = if sh { 3 } else { 1 };
-        if self.colors_blocks < blocks || self.colors_mask != mask || self.colors_cram != self.cram
-        {
+        // The scheduler owns CRAM across the active lines. Every port or
+        // DMA write passes through store. Standalone lines can follow a
+        // direct edit of the public array, so always refresh them.
+        if self.colors_blocks < blocks || self.colors_mask != mask || !self.background.active() {
             // Shadow/highlight pixels encode shadow, normal and highlight
             // as 0, 1 and 2, while the palette stores normal first.
             for m in 0..blocks as usize {
@@ -1163,7 +1171,6 @@ impl Vdp {
                 }
             }
             self.lut[..64].copy_from_slice(&self.sh_colors[64..128]);
-            self.colors_cram = self.cram;
             self.colors_mask = mask;
             self.colors_blocks = blocks;
         }
@@ -2718,6 +2725,40 @@ mod cell_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn scheduled_colours_follow_port_writes_and_direct_frame_edits() {
+        let mut seed = 0x9e37_79b9;
+        let mut v = noisy_vdp(&mut seed);
+        for frame in 0..8 {
+            // The caller may set CRAM without going through the ports.
+            v.cram.fill(if frame & 1 == 0 { 0xeee } else { 0 });
+            v.begin_line(224, true);
+            v.background.begin(&v.vram[..], 512);
+            for line in 0..64 {
+                if line % 3 == 1 {
+                    v.code = 3;
+                    v.addr = (xorshift(&mut seed) & 126) as u16;
+                    v.store(xorshift(&mut seed) as u16);
+                }
+                if line % 7 == 2 {
+                    v.regs[0] ^= 4;
+                }
+                if line % 11 == 3 {
+                    v.regs[12] ^= 8;
+                }
+                v.render(line);
+                let mut fresh = v.clone();
+                fresh.colors_blocks = 0;
+                fresh.render(line);
+                let row = line as usize * MAX_W;
+                assert_eq!(v.frame[row..row + 320], fresh.frame[row..row + 320]);
+                assert_eq!(v.sh_colors, fresh.sh_colors);
+                assert_eq!(v.lut, fresh.lut);
+            }
+            v.background.end();
         }
     }
 

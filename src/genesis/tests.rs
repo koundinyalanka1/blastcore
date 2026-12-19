@@ -535,6 +535,51 @@ fn sega_cd_audio_keeps_time_with_the_filtered_fm() {
 }
 
 #[test]
+fn psg_sample_runs_match_individual_clock_steps() {
+    let mut fast = Genesis::new(SMOKE, None).unwrap();
+    let mut slow = Genesis::new(SMOKE, None).unwrap();
+    let mut at = 0;
+    let mut seed = 123456u32;
+    for step in 0..192 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut span = (seed >> 16) % 230 * YM_DIV;
+        span += match step % 4 {
+            0 => 0,
+            1 => 1,
+            2 => YM_DIV - 1,
+            _ => seed % YM_DIV,
+        };
+        let end = at + span;
+        for g in [&mut fast, &mut slow] {
+            if step % 4 < 2 {
+                let period = (seed >> 9) & 1023;
+                g.hw.psg.write(0x80 | (period & 15) as u8);
+                g.hw.psg.write((period >> 4) as u8);
+                g.hw.psg.write(if step % 4 == 0 { 0x90 } else { 0x9f });
+            }
+            if step % 11 == 0 {
+                g.hw.snd.psg_blip.set(700, -481, seed % YM_DIV, YM_DIV);
+            }
+        }
+        fast.hw.psg_to(end);
+        while at < end {
+            at = (at + YM_DIV).min(end);
+            slow.hw.psg_to(at);
+        }
+        let snapshot = |g: &Genesis| {
+            let mut w = StateWriter::new();
+            g.hw.psg.save(&mut w);
+            g.hw.snd.psg_blip.save(&mut w);
+            (g.hw.snd.psg_next, g.hw.snd.psg_end, w.buf)
+        };
+        assert_eq!(snapshot(&fast), snapshot(&slow), "clock {at}");
+        assert_eq!(fast.hw.snd.psg_out, slow.hw.snd.psg_out, "samples at {at}");
+        fast.hw.snd.psg_out.clear();
+        slow.hw.snd.psg_out.clear();
+    }
+}
+
+#[test]
 fn psg_tones_have_gpgx_treble() {
     use crate::chips::treble::{GPGX_PSG_TONES, tone_amplitude};
     for (period, want) in GPGX_PSG_TONES[0] {
@@ -1729,10 +1774,72 @@ fn wait_rom(code: &[u16], d1: u8) -> Vec<u8> {
 }
 
 #[test]
+fn delay_branches_preserve_each_clock_and_register() {
+    for &(reg, count, nops) in &[
+        (0, 0, 0),
+        (1, 1, 3),
+        (2, 2, 0),
+        (3, 35, 7),
+        (7, 65535, 1),
+        (7, 55, 41),
+        (6, 65535, 0),
+    ] {
+        let mut code = vec![0x4e71; nops];
+        code.extend_from_slice(&[0x51c8 | reg, 0xfffe - 2 * nops as u16, 0x4e72, 0x2700]);
+        let rom = wait_rom(&code, 0);
+        for refresh in [1, 44, 77, 92, 98, 300, 4000] {
+            let mut fast = Genesis::new(&rom, Some((true, false))).unwrap();
+            let mut slow = Genesis::new(&rom, Some((true, false))).unwrap();
+            for g in [&mut fast, &mut slow] {
+                g.cpu.pc = 0x20e;
+                g.cpu_mclk = 0;
+                g.hw.refresh = refresh;
+                g.cpu.d[reg as usize] = 0xabcd0000 | count;
+            }
+            slow.hw.idle.off = true;
+            for target in [127, 255, 354, 553, 1280, 1801, 3333, 5500] {
+                for g in [&mut fast, &mut slow] {
+                    g.run_until(target);
+                }
+                assert_eq!(fast.cpu_mclk, slow.cpu_mclk);
+                assert_eq!(fast.hw.refresh, slow.hw.refresh);
+                assert_eq!(fast.prev_start, slow.prev_start);
+                assert_eq!(fast.cpu.total_cycles, slow.cpu.total_cycles);
+                assert!(
+                    fast.save_state() == slow.save_state(),
+                    "D{reg} {count} {target}"
+                );
+            }
+            if count == 65535 && !cfg!(feature = "trace") {
+                assert!(fast.hw.idle.skipped > 20);
+            }
+        }
+    }
+}
+
+#[test]
 fn wait_loops_fast_forward_exactly_within_a_call() {
     // Each loop runs on line 0 with the display on, outside VBlank, and
     // ends in STOP #$2700 if it exits. Whether some pass must be skipped:
-    let forms: [(&[u16], bool); 12] = [
+    let forms: [(&[u16], bool); 17] = [
+        // Two status reads with a word branch out of the loop.
+        (
+            &[
+                0x3039, 0x00c0, 4, 0x0800, 3, 0x6600, 14, 0x3039, 0x00c0, 4, 0x0800, 3, 0x67e6,
+            ],
+            true,
+        ),
+        (
+            &[
+                0x3039, 0x00c0, 4, 0x0800, 2, 0x6600, 14, 0x3039, 0x00c0, 4, 0x0800, 3, 0x67e6,
+            ],
+            false,
+        ),
+        // A constant MOVEA can precede a VBlank wait. A time-varying
+        // HBlank test or two different assignments cannot qualify.
+        (&[0x207c, 0x00c0, 4, 0x3010, 0x0800, 3, 0x67f2], true),
+        (&[0x227c, 0x00c0, 4, 0x3011, 0x0800, 2, 0x67f2], false),
+        (&[0x247c, 0x00ff, 0, 0x247c, 0x00c0, 4, 0x60f2], false),
         // TST.W ($FF0000).l; BEQ.S
         (&[0x4a79, 0x00ff, 0x0000, 0x67f8], true),
         // MOVE.W ($C00004).l,D1; BTST #3,D1; BEQ.S (Soleil)
@@ -1789,7 +1896,10 @@ fn wait_loops_fast_forward_exactly_within_a_call() {
         };
         let mut skipped = 0;
         for start in (0..700).step_by(53) {
-            for target in (start + 1300..start + 2000).step_by(31) {
+            // Long loops need two complete passes to validate and one
+            // spare pass to preserve the second status read.
+            let end = if code.len() == 13 { 3350 } else { 2000 };
+            for target in (start + 1300..start + end).step_by(31) {
                 let (fast, slow) = (run(true, start, target), run(false, start, target));
                 assert_eq!(fast.0, slow.0, "{code:04x?} from {start} to {target}");
                 assert!(fast.1 == slow.1, "{code:04x?} from {start} to {target}");

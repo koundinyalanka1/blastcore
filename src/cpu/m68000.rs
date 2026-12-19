@@ -43,6 +43,8 @@ pub trait M68kBus {
     /// the instruction: the close of a possible wait loop, which the bus's
     /// scheduler may fast-forward (the Mega Drive's `idle`).
     fn loop_branch(&mut self, _cpu: &mut M68000) {}
+    /// A taken DBF may end a delay loop on a plain memory bus.
+    fn delay_branch(&mut self, _cpu: &mut M68000) {}
     /// The word at even `addr` if the bus can read it inline and without a
     /// side effect (the Mega Drive's work RAM and plain ROM pages), as
     /// `read16` would; `None` leaves the read to `read16`.
@@ -1718,23 +1720,31 @@ impl M68000 {
     fn dbcc<B: M68kBus>(&mut self, bus: &mut B, op: u16, reg: u16) -> R<()> {
         let cc = (op >> 8) & 15;
         let disp = sext16(self.fetch(bus)?);
-        if self.cond(cc) {
+        if cc != 1 && self.cond(cc) {
             self.cycles += 8;
             return Ok(());
         }
-        let r = reg as usize;
-        let cnt = (self.d[r] as u16).wrapping_sub(1);
-        // DBcc prefetches before committing the decrement.
-        if !cfg!(feature = "gpgx-parity") && disp & 1 != 0 && cnt != 0xffff {
-            self.cycles += 6;
-            return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
-        }
-        self.d[r] = (self.d[r] & 0xffff_0000) | u32::from(cnt);
-        if cnt == 0xffff {
+        let r = usize::from(reg);
+        let value = self.d[r];
+        if value as u16 == 0 {
+            self.d[r] = value | 0xffff;
             self.cycles += 10;
+            return Ok(());
+        }
+        // A taken branch never borrows from the high word. Hardware
+        // prefetches before committing the decrement. Parity mode
+        // preserves the previous ordering on an address fault.
+        self.cycles += 6;
+        let target = self.pc.wrapping_sub(2).wrapping_add(disp);
+        if cfg!(feature = "gpgx-parity") {
+            self.d[r] = value - 1;
+            self.jump(target)?;
         } else {
-            self.cycles += 6;
-            return self.jump(self.pc.wrapping_sub(2).wrapping_add(disp));
+            self.jump(target)?;
+            self.d[r] = value - 1;
+        }
+        if cc == 1 && disp >= (-130i32) as u32 {
+            bus.delay_branch(self);
         }
         Ok(())
     }
@@ -1835,9 +1845,9 @@ impl M68000 {
         }
         self.cycles += 6;
         self.jump(self.pc.wrapping_add(sext8(u32::from(op))))?;
-        // A short branch back: a displacement of -18 to -2 (-1 makes the
+        // A short branch back: a displacement of -26 to -2 (-1 makes the
         // target odd, which `jump` refused).
-        if op as u8 >= 0xee {
+        if op as u8 >= 0xe6 {
             bus.loop_branch(self);
         }
         Ok(())

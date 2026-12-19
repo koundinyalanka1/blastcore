@@ -42,7 +42,7 @@ impl<K, const W: usize, const PAGE: usize> Clone for Background<K, W, PAGE> {
 /// On 32-bit ARM a general memcmp can compare one byte at a
 /// time when VRAM and the snapshot have different alignments.
 #[inline(always)]
-fn different<const N: usize>(page: &[u8; N], old: &[u8; N]) -> bool {
+pub(crate) fn different<const N: usize>(page: &[u8; N], old: &[u8; N]) -> bool {
     #[cfg(all(
         target_arch = "arm",
         target_endian = "little",
@@ -103,6 +103,11 @@ impl<K: Eq + Copy + Default, const W: usize, const PAGE: usize> Background<K, W,
         }
         self.changed = 0;
         self.active = true;
+    }
+
+    /// During active display, only the VDP writes its public memories.
+    pub fn active(&self) -> bool {
+        self.active
     }
 
     pub fn end(&mut self) {

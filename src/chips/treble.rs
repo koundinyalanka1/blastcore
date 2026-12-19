@@ -75,18 +75,55 @@ impl Treble {
     pub fn output(&mut self, taps: &Taps, l: i32, r: i32) -> (i32, i32) {
         let p = self.pos % (TAPS - 1);
         let past = &self.ring[p..p + TAPS - 1];
-        let x = |k: usize| {
-            if k == TAPS - 1 { (l, r) } else { past[k] }
+        #[cfg(all(target_arch = "arm", any(target_os = "linux", target_os = "android")))]
+        let sum = {
+            // A symmetric pair can require 33 bits on input. Accumulate
+            // its two products separately with ARMv7 signed 32 x 32
+            // multiplies. All nine products fit in the 64-bit result.
+            let (mut ll, mut lh, mut rl, mut rh) = (0u32, 0u32, 0u32, 0u32);
+            let mut tap = |(left, right): (i32, i32), gain: i32| {
+                // SAFETY: SMLAL uses integer registers only, adding the
+                // signed product to the specified high/low word pair.
+                unsafe {
+                    core::arch::asm!(
+                        "smlal {ll}, {lh}, {left}, {gain}",
+                        "smlal {rl}, {rh}, {right}, {gain}",
+                        ll = inout(reg) ll, lh = inout(reg) lh,
+                        rl = inout(reg) rl, rh = inout(reg) rh,
+                        left = in(reg) left, right = in(reg) right,
+                        gain = in(reg) gain,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                }
+            };
+            tap(past[0], taps[4]);
+            tap(past[1], taps[3]);
+            tap(past[2], taps[2]);
+            tap(past[3], taps[1]);
+            tap(past[4], taps[0]);
+            tap(past[5], taps[1]);
+            tap(past[6], taps[2]);
+            tap(past[7], taps[3]);
+            tap((l, r), taps[4]);
+            let join = |lo: u32, hi: u32| i64::from(hi) << 32 | i64::from(lo);
+            [join(ll, lh), join(rl, rh)]
         };
-        let (c0, c1) = x(DELAY);
-        let mut sum = [taps[0] as i64 * c0 as i64, taps[0] as i64 * c1 as i64];
-        for (k, &t) in taps.iter().enumerate().skip(1) {
-            let (a, b) = (x(DELAY - k), x(DELAY + k));
-            // Inputs from a damaged save state cannot overflow these sums:
-            // nine products of 31-bit samples and 17-bit taps fit in 51 bits.
-            sum[0] += t as i64 * (a.0 as i64 + b.0 as i64);
-            sum[1] += t as i64 * (a.1 as i64 + b.1 as i64);
-        }
+        #[cfg(not(all(target_arch = "arm", any(target_os = "linux", target_os = "android"))))]
+        let sum = {
+            let x = |k: usize| {
+                if k == TAPS - 1 { (l, r) } else { past[k] }
+            };
+            let (c0, c1) = x(DELAY);
+            let mut sum = [taps[0] as i64 * c0 as i64, taps[0] as i64 * c1 as i64];
+            for (k, &t) in taps.iter().enumerate().skip(1) {
+                let (a, b) = (x(DELAY - k), x(DELAY + k));
+                // Inputs from a damaged save state cannot overflow these sums:
+                // nine products of 31-bit samples and 17-bit taps fit in 51 bits.
+                sum[0] += t as i64 * (a.0 as i64 + b.0 as i64);
+                sum[1] += t as i64 * (a.1 as i64 + b.1 as i64);
+            }
+            sum
+        };
         // The input replaces the oldest one, in both copies.
         self.ring[p] = (l, r);
         self.ring[p + TAPS - 1] = (l, r);

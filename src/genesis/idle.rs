@@ -31,7 +31,7 @@ use crate::cpu::m68000::{M68000, base_cycles};
 /// No loop armed.
 const NONE: u32 = u32::MAX;
 /// The most instructions before a loop's branch.
-const BODY: usize = 4;
+const BODY: usize = 5;
 /// Slots of the table of loops found not to qualify.
 const REJECTED: usize = 32;
 /// Frames between clearings of that table.
@@ -45,8 +45,8 @@ const Z: u32 = 4;
 const N: u32 = 8;
 
 /// The most code words of a loop, its branch included: the hook takes
-/// branches back of up to 18 bytes.
-const CODE: usize = 9;
+/// branches back of up to 26 bytes.
+const CODE: usize = 13;
 
 /// The last loop found to qualify, and the machine state one pass must
 /// repeat.
@@ -82,6 +82,9 @@ pub(super) struct IdleLoop {
     /// not decoded again for up to `RECHECK` frames, and the frames since
     /// the table was cleared.
     rejected: [u32; REJECTED],
+    /// A DBF can return to the start of a valid polling loop. Rejecting
+    /// it as a NOP delay must leave the ordinary branch eligible.
+    rejected_delays: [u32; REJECTED],
     frames: u32,
     /// Tests: no loop is a candidate.
     #[cfg(test)]
@@ -133,6 +136,7 @@ impl IdleLoop {
             sr: 0,
             total: 0,
             rejected: [NONE; REJECTED],
+            rejected_delays: [NONE; REJECTED],
             frames: 0,
             #[cfg(test)]
             off: false,
@@ -152,6 +156,19 @@ impl IdleLoop {
         self.rejected[slot(head)] != head
     }
 
+    #[inline]
+    pub(super) fn delay_candidate(&self, head: u32) -> bool {
+        #[cfg(test)]
+        if self.off {
+            return false;
+        }
+        self.rejected_delays[slot(head)] != head
+    }
+
+    pub(super) fn reject_delay(&mut self, head: u32) {
+        self.rejected_delays[slot(head)] = head;
+    }
+
     /// At the end of a frame: disarms the loop, since the names of
     /// `run_until` calls repeat from frame to frame. Every `RECHECK` frames,
     /// checks rejected loops again: code in work RAM, a bank switch or
@@ -163,6 +180,7 @@ impl IdleLoop {
         if self.frames == RECHECK {
             self.frames = 0;
             self.rejected = [NONE; REJECTED];
+            self.rejected_delays = [NONE; REJECTED];
         }
     }
 
@@ -500,9 +518,10 @@ fn mask(size: u32) -> u32 {
 
 /// The length in bytes and CPU cycles of an instruction at `pc` that reads
 /// only registers, immediate data, work RAM or the VDP's status and HV
-/// counter and writes only the flags or a data register: TST, CMP, CMPI,
-/// BTST, AND, ANDI to a data register, MOVE to a data register and NOP; or a
-/// conditional branch out of the loop (from `head` to the branch back at
+/// counter and leaves only the flags or a data register changed. Accept
+/// TST, CMP, CMPI, BTST, AND, ANDI to a data register, MOVE to a data
+/// register, NOP, an idempotent immediate MOVEA.L or a conditional
+/// branch out of the loop (from `head` to the branch back at
 /// `branch`), not taken, since a pass that takes it does not return.
 /// Applies it to `flow`.
 fn reader(
@@ -550,6 +569,16 @@ fn reader(
                 _ => 4,
             };
             (size, 0, size != 1, true)
+        }
+        // MOVEA.L #address,An. A loop can reload a port address on
+        // each pass. Only accept a write of the existing value. Every
+        // occurrence must agree, even if the same An is written twice.
+        // The code words and all address registers are part of the key.
+        _ if op & 0xf1ff == 0x207c => {
+            let hi = word(mem, pc.wrapping_add(2))?;
+            let lo = word(mem, pc.wrapping_add(4))?;
+            let value = u32::from(hi) << 16 | u32::from(lo);
+            return (cpu.a[usize::from(op >> 9 & 7)] == value).then(|| (6, base_cycles(op)));
         }
         _ => return None,
     };
@@ -684,5 +713,17 @@ mod tests {
                 "{cycles:?} t={t} refresh={refresh} target={target} spare={spare}"
             );
         }
+    }
+    #[test]
+    fn rejecting_a_delay_preserves_a_wait_at_the_same_address() {
+        let mut loops = IdleLoop::new();
+        let head = 0x800;
+        loops.reject_delay(head);
+        assert!(!loops.delay_candidate(head));
+        assert!(loops.candidate(head));
+        for _ in 0..RECHECK {
+            loops.new_frame();
+        }
+        assert!(loops.delay_candidate(head));
     }
 }

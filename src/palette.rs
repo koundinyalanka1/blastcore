@@ -2,6 +2,151 @@
 //! indices 0..=63 with its backdrop at 0. The 8-bit VDPs also use 64 for
 //! the backdrop. Entries 0..=63 share their high byte (0xff or 0).
 
+/// In TMS modes the sprite flag does not change the palette, and
+/// index 0 maps to the same backdrop as index 64.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+pub(crate) fn expand_tms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256]) {
+    use std::arch::aarch64::*;
+    debug_assert!(
+        indices
+            .iter()
+            .all(|&i| lut[i as usize] == lut[(i & 15) as usize])
+    );
+    let dst: &mut [u32; 256] = frame.try_into().unwrap();
+    // SAFETY: NEON is enabled, the table covers sixteen u32 entries
+    // and each iteration reads and writes sixteen complete pixels.
+    unsafe {
+        let table = vld4q_u8(lut.as_ptr().cast());
+        for (out, src) in dst
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(indices.as_chunks::<16>().0)
+        {
+            let x = vandq_u8(vld1q_u8(src.as_ptr()), vdupq_n_u8(15));
+            let pixels = uint8x16x4_t(
+                vqtbl1q_u8(table.0, x),
+                vqtbl1q_u8(table.1, x),
+                vqtbl1q_u8(table.2, x),
+                table.3,
+            );
+            vst4q_u8(out.as_mut_ptr().cast(), pixels);
+        }
+    }
+}
+
+/// TMS indices below 128 use only their low nibble. PSHUFB
+/// ignores bits 4..6, so tile, sprite and backdrop entries can
+/// share a table. Each palette entry has the same high byte.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+pub(crate) unsafe fn expand_tms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256]) {
+    use std::arch::x86_64::*;
+    debug_assert!(
+        indices
+            .iter()
+            .all(|&i| i < 128 && lut[i as usize] == lut[(i & 15) as usize])
+    );
+    let dst: &mut [u32; 256] = frame.try_into().unwrap();
+    // SAFETY: the four loads read exactly 16 palette entries. All
+    // other accesses stay within full 16-pixel chunks. Unaligned
+    // addresses are supported for both loads and stores.
+    unsafe {
+        let order = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let pal = lut.as_ptr().cast::<__m128i>();
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| _mm_shuffle_epi8(_mm_loadu_si128(pal.add(i)), order));
+        let bg0 = _mm_unpacklo_epi32(a, b);
+        let bg1 = _mm_unpacklo_epi32(c, d);
+        let blue = _mm_unpacklo_epi64(bg0, bg1);
+        let green = _mm_unpackhi_epi64(bg0, bg1);
+        let red = _mm_unpacklo_epi64(_mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d));
+        let alpha = _mm_set1_epi8((lut[0] >> 24) as i8);
+        for (out, src) in dst
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(indices.as_chunks::<16>().0)
+        {
+            let x = _mm_loadu_si128(src.as_ptr().cast());
+            let b = _mm_shuffle_epi8(blue, x);
+            let g = _mm_shuffle_epi8(green, x);
+            let r = _mm_shuffle_epi8(red, x);
+            let bg0 = _mm_unpacklo_epi8(b, g);
+            let bg1 = _mm_unpackhi_epi8(b, g);
+            let ra0 = _mm_unpacklo_epi8(r, alpha);
+            let ra1 = _mm_unpackhi_epi8(r, alpha);
+            let p = out.as_mut_ptr().cast::<__m128i>();
+            _mm_storeu_si128(p, _mm_unpacklo_epi16(bg0, ra0));
+            _mm_storeu_si128(p.add(1), _mm_unpackhi_epi16(bg0, ra0));
+            _mm_storeu_si128(p.add(2), _mm_unpacklo_epi16(bg1, ra1));
+            _mm_storeu_si128(p.add(3), _mm_unpackhi_epi16(bg1, ra1));
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ),
+        all(
+            target_arch = "arm",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "android")
+        )
+    )
+))]
+#[test]
+fn tms_palettes_match_the_shared_sprite_and_tile_colours() {
+    for seed in 0..=255u32 {
+        let lut = std::array::from_fn(|i| {
+            ((seed & 1) * 0xff00_0000) | (((i as u32 & 15) * 0x053651 + seed * 127) & 0xff_ffff)
+        });
+        let idx: [u8; 256] = std::array::from_fn(|i| if i % 37 == 0 { 64 } else { (i % 32) as u8 });
+        let mut buf = [123u32; 258];
+        let line = &mut buf[1..=256];
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 is available.
+            unsafe {
+                expand_tms(line, &idx, &lut);
+            }
+        } else {
+            return;
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        expand_tms(line, &idx, &lut);
+        #[cfg(all(
+            target_arch = "arm",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if crate::arm_neon::available() {
+            // SAFETY: NEON is available.
+            unsafe {
+                crate::arm_neon::expand_tms(line.try_into().unwrap(), &idx, &lut);
+            }
+        } else {
+            return;
+        }
+        assert_eq!(line, &idx.map(|i| lut[i as usize]));
+        assert_eq!((buf[0], buf[257]), (123, 123));
+    }
+}
+
 /// The 8-bit systems use only 32 colours, plus index 64 for the
 /// backdrop. Two NEON tables per component suffice for the whole line.
 #[cfg_attr(target_arch = "arm", inline(always))]

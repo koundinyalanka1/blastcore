@@ -5,7 +5,7 @@
 //! repeat, the same instruction boundaries will recur until an interrupt
 //! changes or the frame ends. No trial access reaches an I/O device.
 
-use super::{Hw, SLOW_PAGE, Z80, Z80Bus};
+use super::{Hw, Model, SLOW_PAGE, Z80, Z80Bus};
 
 struct Probe<'a> {
     hw: &'a Hw,
@@ -62,6 +62,7 @@ struct Boundary {
 #[derive(Default)]
 pub(super) struct Idle {
     steps: [Boundary; 8],
+    counter: bool,
     period: u32,
     fetches: u8,
     elapsed: u32,
@@ -70,6 +71,7 @@ pub(super) struct Idle {
 impl Idle {
     pub(super) fn clear(&mut self) {
         self.period = 0;
+        self.counter = false;
     }
 
     #[inline(never)]
@@ -104,19 +106,97 @@ impl Idle {
         }
     }
 
+    // A repeated IN A,(V counter); CP r/n; JR cc only reads a
+    // constant until the beam enters the next line. Start at any of
+    // the three instruction boundaries. Revalidate each line since
+    // ordinary instructions ran at the preceding line end.
+    #[inline(never)]
+    fn counter_wait(&mut self, cpu: &mut Z80, hw: &mut Hw, ticks: u32) -> u32 {
+        self.clear();
+        let pc = hw.instr.0;
+        let offset = cpu.pc.wrapping_sub(pc);
+        if offset > 4
+            || ticks < 80
+            || !cpu.can_poll()
+            || hw.model == Model::Sg1000
+            || pc & 0x3ff > 1018
+            || hw.read_map[pc as usize >> 10] == SLOW_PAGE
+        {
+            return 0;
+        }
+        let byte = |d| hw.peek_mem(pc + d, true).0;
+        if byte(0) != 0xdb || byte(1) & 0xc1 != 0x40 {
+            return 0;
+        }
+        let (jr, period) = match byte(2) {
+            0xb8..=0xbd | 0xbf => (3, 27),
+            0xfe => (4, 30),
+            _ => return 0,
+        };
+        if !matches!(byte(jr), 0x20 | 0x28 | 0x30 | 0x38)
+            || byte(jr + 1) != 0u8.wrapping_sub(jr as u8 + 2)
+        {
+            return 0;
+        }
+        let prefix = match offset {
+            0 => 0,
+            2 => 2,
+            x if x == jr => 1,
+            _ => return 0,
+        };
+        let mut elapsed = 0;
+        // Run the partial pass and one complete pass on the real
+        // bus. Their counter reads are at most 30 ticks into this
+        // span. Neither CP nor JR has any I/O or interrupt effect.
+        for step in 1..=prefix + 3 {
+            elapsed += cpu.step(hw);
+            if (step == prefix || step == prefix + 3) && cpu.pc != pc {
+                return elapsed;
+            }
+        }
+        // A taken JR sets WZ to pc. The completed pass has left A,
+        // F, Q, WZ and both bus latches as all full repeats will.
+        // Every skipped IN finishes before the line edge. Leave
+        // a possible crossing read to the normal scheduler.
+        let passes = (ticks - elapsed) / period;
+        cpu.repeat_passes(passes, 3, u64::from(period));
+        self.counter = true;
+        elapsed + passes * period
+    }
+
+    // Keep the discovery work off the hot path once the loop has
+    // repeated. A counter wait can consume ticks without arming a
+    // cached period, whereas an ordinary loop starts at boundary zero.
+    #[inline(never)]
+    fn discover(&mut self, cpu: &mut Z80, hw: &mut Hw, ticks: u32) -> u32 {
+        cpu.irq = hw.vdp_irq;
+        if !self.counter {
+            self.find(cpu, hw);
+            if self.period != 0 {
+                return 0;
+            }
+        }
+        if cpu.pc.wrapping_sub(hw.instr.0) <= 4 {
+            self.counter_wait(cpu, hw, ticks)
+        } else {
+            self.counter = false;
+            0
+        }
+    }
+
+    #[inline]
     pub(super) fn run(&mut self, cpu: &mut Z80, hw: &mut Hw, ticks: u32) -> u32 {
         if cpu.irq != hw.vdp_irq {
             self.clear();
         }
         if self.period == 0 {
             // Bound the cost for games doing useful work on every line.
-            if hw.line & 7 != 0 {
+            if hw.line & 7 != 0 && !self.counter {
                 return 0;
             }
-            cpu.irq = hw.vdp_irq;
-            self.find(cpu, hw);
+            let advanced = self.discover(cpu, hw, ticks);
             if self.period == 0 {
-                return 0;
+                return advanced;
             }
         }
         // Stop at the first instruction boundary at or beyond the target.

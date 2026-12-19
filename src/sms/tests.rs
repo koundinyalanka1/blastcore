@@ -1900,3 +1900,109 @@ fn long_psg_intervals_keep_filter_cursors_and_stereo_levels() {
         }
     }
 }
+
+#[test]
+fn counter_polls_respect_the_line_edge_and_interrupts() {
+    for model in [Model::MasterSystem, Model::GameGear] {
+        for code in [
+            &[0xdb, 0x7e, 0xb8, 0x38, 0xfb][..],
+            &[0xdb, 0x40, 0xfe, 82, 0x38, 0xfa][..],
+            &[0xdb, 0x7e, 0xb9, 0x20, 0xfb][..],
+        ] {
+            let mut rom = vec![0; 0x8000];
+            rom[..code.len()].copy_from_slice(code);
+            let mut fast = Sms::new(model, &rom, false).unwrap();
+            fast.z80.b = 82;
+            fast.z80.c = 82;
+            fast.z80.iff1 = true;
+            fast.z80.r = 0xfe;
+            let mut slow = fast.clone();
+            let mut idle = idle::Idle::default();
+            let mut saved = 0;
+            for line in 0..84 {
+                let debt = line as u32 % 13;
+                for m in [&mut fast, &mut slow] {
+                    m.hw.line = line;
+                    m.hw.line_cycle = debt;
+                    m.hw.vdp_irq = line == 83;
+                }
+                let advance = idle.run(&mut fast.z80, &mut fast.hw, 228 - debt);
+                fast.hw.line_cycle += advance;
+                saved += advance;
+                for m in [&mut fast, &mut slow] {
+                    while m.hw.line_cycle < 228 {
+                        m.z80.irq = m.hw.vdp_irq;
+                        let c = m.z80.step(&mut m.hw);
+                        m.hw.line_cycle += c;
+                    }
+                }
+                assert_eq!(fast.hw.bus, slow.hw.bus);
+                assert_eq!(fast.hw.last_fetch, slow.hw.last_fetch);
+                assert_eq!(fast.hw.instr, slow.hw.instr);
+                assert_eq!(fast.hw.line_cycle, slow.hw.line_cycle);
+                assert!(
+                    fast.save_state() == slow.save_state(),
+                    "line {line} code {code:?}"
+                );
+            }
+            assert!(saved > 12000);
+        }
+    }
+}
+
+#[test]
+fn counter_polls_match_the_interpreter_at_each_remaining_tick() {
+    for model in [Model::MasterSystem, Model::GameGear] {
+        for cond in [0x20, 0x28, 0x30, 0x38] {
+            for immediate in [false, true] {
+                let mut rom = vec![0; 0x8000];
+                let jr = if immediate { 4 } else { 3 };
+                rom[..6].copy_from_slice(&[0xdb, 0x7e, 0xfe, 80, cond, 0xfa]);
+                if !immediate {
+                    rom[2..5].copy_from_slice(&[0xb8, cond, 0xfb]);
+                }
+                let mut fast = Sms::new(model, &rom, false).unwrap();
+                let mut slow = fast.clone();
+                for line in [72, 80, 88] {
+                    for pc in [0, 2, jr] {
+                        for ticks in 1..=228 {
+                            for m in [&mut fast, &mut slow] {
+                                m.hw.line = line;
+                                m.hw.line_cycle = 228 - ticks;
+                                m.hw.instr = (0, false);
+                                m.hw.vdp_irq = false;
+                                m.hw.last_fetch = 37;
+                                m.hw.bus = 19;
+                                m.z80 = Z80::default();
+                                m.z80.pc = pc;
+                                m.z80.a = 72;
+                                m.z80.b = 80;
+                                m.z80.f = 0x41;
+                                m.z80.r = 0xfe;
+                            }
+                            let mut idle = idle::Idle::default();
+                            let elapsed = idle.run(&mut fast.z80, &mut fast.hw, ticks);
+                            fast.hw.line_cycle += elapsed;
+                            for m in [&mut fast, &mut slow] {
+                                while m.hw.line_cycle < 228 {
+                                    let c = m.z80.step(&mut m.hw);
+                                    m.hw.line_cycle += c;
+                                }
+                            }
+                            assert!(
+                                fast.z80.repeats(&slow.z80),
+                                "cond {cond:x}, line {line}, pc {pc}, ticks {ticks}"
+                            );
+                            assert_eq!(fast.z80.r, slow.z80.r);
+                            assert_eq!(fast.z80.cycles, slow.z80.cycles);
+                            assert_eq!(fast.hw.bus, slow.hw.bus);
+                            assert_eq!(fast.hw.last_fetch, slow.hw.last_fetch);
+                            assert_eq!(fast.hw.instr, slow.hw.instr);
+                            assert_eq!(fast.hw.line_cycle, slow.hw.line_cycle);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

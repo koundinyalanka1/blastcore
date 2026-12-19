@@ -70,7 +70,40 @@ impl Coverage {
         }
     }
 
+    /// While the scheduler owns VRAM, a repeated lookup at the same
+    /// table address needs no Y-byte scan until a data write. The
+    /// horizontal position and pattern still come from live VRAM.
+    #[inline]
     fn scan(
+        cache: &mut Option<Box<Self>>,
+        previous: &mut usize,
+        table: usize,
+        read: impl FnOnce() -> [u8; 64],
+        height: Option<i32>,
+        size: i32,
+        line: i32,
+    ) -> (u64, usize) {
+        if table != usize::MAX
+            && *previous == table
+            && let Some(rows) = cache.as_ref()
+            && rows.mode4_height == height
+            && rows.size == size
+        {
+            return rows.at(line);
+        }
+        *previous = table;
+        Self::refresh(cache, &read(), height, size, line)
+    }
+
+    fn at(&self, line: i32) -> (u64, usize) {
+        (
+            self.lines.get((line + 1) as usize).copied().unwrap_or(0),
+            self.end,
+        )
+    }
+
+    #[inline(never)]
+    fn refresh(
         cache: &mut Option<Box<Self>>,
         ys: &[u8; 64],
         height: Option<i32>,
@@ -78,13 +111,13 @@ impl Coverage {
         line: i32,
     ) -> (u64, usize) {
         let rows = cache.get_or_insert_with(|| Box::new(Self::build(ys, height, size)));
-        if rows.mode4_height != height || rows.size != size || &rows.ys != ys {
+        if rows.mode4_height != height
+            || rows.size != size
+            || crate::background::different(&rows.ys, ys)
+        {
             **rows = Self::build(ys, height, size);
         }
-        (
-            rows.lines.get((line + 1) as usize).copied().unwrap_or(0),
-            rows.end,
-        )
+        rows.at(line)
     }
 }
 
@@ -101,6 +134,8 @@ pub struct Vdp {
     pal: bool,
     pub vram: Vec<u8>,
     coverage: Option<Box<Coverage>>,
+    /// Active sprite table, or MAX after a write or between frames.
+    coverage_base: usize,
     pub(super) background: crate::background::Background<[u8; 11], 256, 256>,
     pub cram: [u16; 32],
     pub regs: [u8; 16],
@@ -152,6 +187,28 @@ pub struct Vdp {
     reg0_seen: u8,
 }
 
+#[inline(always)]
+fn store_mode4(out: &mut [u8; 256], idx: &[u8; 256], left_blank: bool) {
+    // Clear priority and sprite flags four pixels at a time on
+    // ARMv7 targets built without automatic NEON vectorization.
+    #[cfg(target_arch = "arm")]
+    for (dst, &src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(idx.as_chunks::<4>().0)
+    {
+        *dst = (u32::from_ne_bytes(src) & 0x1f1f_1f1f).to_ne_bytes();
+    }
+    #[cfg(not(target_arch = "arm"))]
+    for (dst, src) in out.iter_mut().zip(idx.iter()) {
+        *dst = src & 0x1f;
+    }
+    if left_blank {
+        out[..8].fill(0x40);
+    }
+}
+
 impl Vdp {
     pub fn new(kind: Kind, pal: bool) -> Self {
         Self::new_inner(kind, pal, false)
@@ -180,6 +237,7 @@ impl Vdp {
             pal,
             vram: vec![0; 0x4000],
             coverage: None,
+            coverage_base: usize::MAX,
             background: Default::default(),
             cram: [0; 32],
             regs,
@@ -248,6 +306,7 @@ impl Vdp {
 
     /// Latch the active height; mode changes take effect next frame.
     pub fn begin_frame(&mut self) -> u16 {
+        self.coverage_base = usize::MAX;
         self.palette_ready = false;
         #[cfg(feature = "gpgx-parity")]
         let resize = std::mem::take(&mut self.resize);
@@ -386,6 +445,7 @@ impl Vdp {
                 }
                 // TMS9918A 4K/16K VRAM address swizzle on R1 bit 7 toggle (GPGX `vdp_reg_w`).
                 if r == 1 && (old ^ d) & 0x80 != 0 {
+                    self.coverage_base = usize::MAX;
                     self.background.end();
                     let copy = self.vram.clone();
                     for i in (0..0x4000).step_by(2) {
@@ -426,6 +486,7 @@ impl Vdp {
         self.latch = false;
         let a = self.addr as usize;
         if self.kind == Kind::Tms {
+            self.coverage_base = usize::MAX;
             self.background.write(a);
             self.vram[a] = v;
             self.addr = (self.addr + 1) & 0x3fff;
@@ -445,6 +506,7 @@ impl Vdp {
                 self.cram[a & 31] = v as u16;
             }
         } else {
+            self.coverage_base = usize::MAX;
             self.background.write(a);
             self.vram[a] = v;
         }
@@ -533,15 +595,16 @@ impl Vdp {
             if !self.palette_ready {
                 self.refresh_palette(mode4);
             }
-            self.expand_line(y);
+            self.expand_line(y, mode4);
         }
     }
 
     /// Re-translate the cached palette indices of line `y` into RGB (GPGX `remap_line`).
     pub fn remap_line(&mut self, y: usize) {
         if !self.skip_render {
-            self.refresh_palette(self.mode4());
-            self.expand_line(y);
+            let mode4 = self.mode4();
+            self.refresh_palette(mode4);
+            self.expand_line(y, mode4);
         }
     }
 
@@ -563,8 +626,42 @@ impl Vdp {
         self.palette_ready = true;
     }
 
-    fn expand_line(&mut self, y: usize) {
+    fn expand_line(&mut self, y: usize, _mode4: bool) {
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if !_mode4 {
+            crate::palette::expand_tms(line, &self.last_idx, &self.remap_lut);
+            return;
+        }
+        #[cfg(all(
+            target_arch = "arm",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if !crate::arm_neon::available() {
+            crate::arm_neon::scalar_line(line.try_into().unwrap(), &self.last_idx, &self.remap_lut);
+            return;
+        } else if !_mode4 {
+            // SAFETY: the OS advertises NEON and this is a TMS palette.
+            unsafe {
+                crate::arm_neon::expand_tms(
+                    line.try_into().unwrap(),
+                    &self.last_idx,
+                    &self.remap_lut,
+                );
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !_mode4 && std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: the CPU has SSSE3 and the TMS palette repeats.
+            unsafe { crate::palette::expand_tms(line, &self.last_idx, &self.remap_lut) };
+            return;
+        }
         crate::palette::expand_sms(line, &self.last_idx, &self.remap_lut);
     }
 
@@ -677,6 +774,15 @@ impl Vdp {
             };
             let bg = &mut idx[shift..shift + 256];
             if let Some(cached) = self.background.get(index, key) {
+                // A straight, cached row without sprites needs no temporary
+                // copy. Sprite evaluation for the next line still runs.
+                if shift == 0 && self.obj_count[y & 1] == 0 && self.extra[y & 1].is_empty() {
+                    store_mode4(&mut self.last_idx, cached, r[0] & 0x20 != 0);
+                    if (y as u16) + 1 < self.height {
+                        self.parse_sprites(y as i32);
+                    }
+                    return;
+                }
                 bg.copy_from_slice(cached);
             } else {
                 let mut pages = 0u64;
@@ -792,25 +898,11 @@ impl Vdp {
         if (y as u16) + 1 < self.height {
             self.parse_sprites(y as i32);
         }
-        // Clear priority and sprite flags four pixels at a time on
-        // ARMv7 targets built without automatic NEON vectorization.
-        #[cfg(target_arch = "arm")]
-        for (dst, &src) in self
-            .last_idx
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(idx.as_chunks::<4>().0)
-        {
-            *dst = (u32::from_ne_bytes(src) & 0x1f1f_1f1f).to_ne_bytes();
-        }
-        #[cfg(not(target_arch = "arm"))]
-        for (dst, src) in self.last_idx.iter_mut().zip(idx.iter()) {
-            *dst = src & 0x1f;
-        }
-        if r[0] & 0x20 != 0 {
-            self.last_idx[..8].fill(0x40);
-        }
+        store_mode4(
+            &mut self.last_idx,
+            idx.first_chunk().unwrap(),
+            r[0] & 0x20 != 0,
+        );
     }
 
     /// GPGX `parse_satb_m4` / `parse_satb_tms`: find up to 8 (Mode 4) or 4 (TMS)
@@ -833,17 +925,31 @@ impl Vdp {
                     self.status &= 0xe0;
                     return;
                 }
-                let mut ys = [0u8; 64];
-                for (y, sprite) in ys.iter_mut().zip(entries.as_chunks::<4>().0) {
-                    *y = sprite[0];
-                }
-                let (mut mask, end) =
-                    Coverage::scan(&mut self.coverage, &ys, None, height << (r[1] & 1), line);
+                let table = if self.background.active() {
+                    sat
+                } else {
+                    usize::MAX
+                };
+                let (mut mask, end) = Coverage::scan(
+                    &mut self.coverage,
+                    &mut self.coverage_base,
+                    table,
+                    || {
+                        let mut ys = [0u8; 64];
+                        for (y, sprite) in ys.iter_mut().zip(entries.as_chunks::<4>().0) {
+                            *y = sprite[0];
+                        }
+                        ys
+                    },
+                    None,
+                    height << (r[1] & 1),
+                    line,
+                );
                 i = end;
                 while mask != 0 {
                     let n = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let row = (line as u8).wrapping_sub(ys[n]) >> (r[1] & 1);
+                    let row = (line as u8).wrapping_sub(entries[n * 4]) >> (r[1] & 1);
                     let o = [
                         row,
                         self.vram[sat + n * 4 + 1],
@@ -878,7 +984,20 @@ impl Vdp {
         }
         let size = height << (r[1] & 1);
         let ys = sat.first_chunk::<64>().unwrap();
-        let (mut mask, _) = Coverage::scan(&mut self.coverage, ys, Some(h), size, line);
+        let table = if self.background.active() {
+            base
+        } else {
+            usize::MAX
+        };
+        let (mut mask, _) = Coverage::scan(
+            &mut self.coverage,
+            &mut self.coverage_base,
+            table,
+            || *ys,
+            Some(h),
+            size,
+            line,
+        );
         let mut count = 0;
         while mask != 0 {
             let i = mask.trailing_zeros() as usize;
@@ -1617,6 +1736,47 @@ mod render_tests {
                         assert_eq!(v.last_idx, fresh.last_idx, "{kind:?} {step} {y}");
                         assert_eq!(v.status, fresh.status);
                     }
+                }
+                v.background.end();
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_sprite_tables_track_writes_mode_changes_and_direct_edits() {
+        for kind in [Kind::Tms, Kind::Sms, Kind::Gg, Kind::GgSms] {
+            let mut v = Vdp::new(kind, false);
+            for frame in 0..4 {
+                v.vram.fill(0);
+                for (index, data) in v.vram.iter_mut().enumerate() {
+                    *data = (index as u8).wrapping_mul(7).wrapping_add(frame);
+                }
+                v.begin_frame();
+                v.background.begin(&v.vram, 256);
+                for line in -1..192 {
+                    if line % 11 == 3 {
+                        v.regs[5] ^= 2;
+                    }
+                    if line % 13 == 1 {
+                        v.regs[1] ^= 3;
+                    }
+                    if line % 17 == 2 {
+                        v.regs[0] ^= 4;
+                    }
+                    if line % 5 == 3 {
+                        v.addr = (u16::from(v.regs[5] & 0x7e) << 7) + 4;
+                        v.code = 1;
+                        v.write_data(line as u8);
+                    }
+                    let mut fresh = v.clone();
+                    fresh.coverage = None;
+                    fresh.parse_sprites(line);
+                    v.parse_sprites(line);
+                    assert_eq!(v.obj_count, fresh.obj_count);
+                    assert_eq!(v.obj, fresh.obj);
+                    assert_eq!(v.extra, fresh.extra);
+                    assert_eq!(v.status, fresh.status);
+                    assert_eq!(v.spr_ovr, fresh.spr_ovr);
                 }
                 v.background.end();
             }
