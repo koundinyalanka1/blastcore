@@ -343,6 +343,70 @@ fn fast_forward_caps_pending_audio_and_drops_it_on_return() {
 }
 
 #[test]
+fn frame_sized_refills_do_not_accelerate_the_audio_clock() {
+    // A normal device consumes smaller blocks than the producer makes.
+    // At the high watermark there may be up to one extra frame in the
+    // queue. Model complete refills without depending on wall time.
+    let clocks = [
+        (53_267.038_690_48, 59.922_743_4),
+        (52_781.174_603_17, 49.701_459_19),
+        (44_744.312_5, 59.922_743_4),
+        (44_336.186_666_67, 49.701_459_19),
+    ];
+    for (in_rate, fps) in clocks {
+        for rate in [44_100, 48_000] {
+            let mut a = Audio {
+                queue: VecDeque::new(),
+                in_rate,
+                out_rate: f64::from(rate),
+                phase: 0.0,
+                last_read: None,
+                bias: 0.0,
+            };
+            let mut emitted = 0;
+            let mut frame = 0;
+            let mut rendered = 0;
+            let mut pcm = [0; 2048];
+            for pairs in [128, 192, rate as usize / 100, 1024]
+                .into_iter()
+                .cycle()
+                .take(100)
+            {
+                while a.queue.len() <= a.target() {
+                    frame += 1;
+                    let end = (f64::from(frame) * in_rate / fps).floor() as usize;
+                    a.queue
+                        .extend(std::iter::repeat_n((1200, -1200), end - emitted));
+                    emitted = end;
+                }
+                assert_eq!(a.read(&mut pcm[..pairs * 2], fps), pairs);
+                assert!(!a.queue.is_empty());
+                rendered += pairs;
+                let consumed = (emitted - a.queue.len()) as f64 + a.phase;
+                let expected = rendered as f64 * in_rate / a.out_rate;
+                assert!(
+                    (consumed - expected).abs() < 1e-6,
+                    "{consumed} vs {expected}"
+                );
+            }
+            // Rate correction stays available for starvation, excess
+            // buffering and netplay's independent clock adjustment.
+            let target = a.target();
+            let mut step = |level, bias| {
+                a.queue.resize(level, (0, 0));
+                a.bias = bias;
+                a.phase = 0.0;
+                assert_eq!(a.read(&mut pcm[..200], fps), 100);
+                ((level - a.queue.len()) as f64 + a.phase) * f64::from(rate) / in_rate
+            };
+            assert!(step(target / 2, 0.0) < 100.0);
+            assert!(step(target * 2, 0.0) > 100.0);
+            assert!(step(target, -0.005) < 100.0);
+        }
+    }
+}
+
+#[test]
 fn audio_is_resampled_to_device_rate_and_paces_emulation() {
     let d = dir("audio");
     let path = rom(&d, "genesis_smoke.bin", "md");
@@ -723,7 +787,7 @@ fn phase5_sram_dots_audio_underrun_relay_drop_and_netplay_guards() {
         bias: 0.0,
     };
     let mut out = [0i16; 8];
-    assert_eq!(a.read(&mut out), 4);
+    assert_eq!(a.read(&mut out, 60.0), 4);
     assert_eq!(a.phase, 0.0);
 
     // 3) copy_frame & smp_read_audio reject overflow lengths cleanly.

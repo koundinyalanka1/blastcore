@@ -159,13 +159,18 @@ impl Audio {
     }
 
     /// Linear-interpolated resampling with +/-0.5% dynamic rate control.
-    fn read(&mut self, out: &mut [i16]) -> usize {
+    fn read(&mut self, out: &mut [i16], fps: f64) -> usize {
         if self.out_rate <= 0.0 {
             return 0;
         }
         self.last_read = Some(Instant::now());
         let target = self.target().max(1) as f64;
-        let fill = (self.queue.len() as f64 - target) / target;
+        // The producer waits only after a whole emulated frame
+        // crosses the target. This much overshoot is normal and
+        // must not continuously accelerate a healthy device clock.
+        let high = target + (self.in_rate / fps).ceil();
+        let level = self.queue.len() as f64;
+        let fill = (level - level.clamp(target, high)) / target;
         let step = self.in_rate / self.out_rate * (1.0 + 0.005 * fill.clamp(-1.0, 1.0) + self.bias);
         let frames = out.len() / 2;
         for k in 0..frames {
@@ -459,7 +464,7 @@ impl Player {
 
     /// Fill interleaved stereo `out` at the device rate; returns frames written.
     pub fn read_audio(&self, out: &mut [i16]) -> usize {
-        let n = lock(&self.shared.audio).read(out);
+        let n = lock(&self.shared.audio).read(out, self.shared.fps);
         self.shared.audio_cv.notify_all();
         n
     }

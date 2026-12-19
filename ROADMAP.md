@@ -412,6 +412,97 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Pace the player at the source clock (M14k)
+
+The producer waits once its 64 ms target is exceeded. It enqueues
+whole video frames, so a healthy queue can hold up to one extra
+frame. Treat that interval as normal in `Audio::read`. Keep the
+existing rate correction outside it and the independent netplay
+adjustment. No timing or ABI change in the libretro core.
+
+- `cargo +stable test --locked --offline --lib --features player -- frame_sized_refills`
+  tests PAL and NTSC, 44.1 and 48 kHz playback, variable pull sizes,
+  low and excessive fill and netplay trim. A local 30-second model
+  also ran 96 combinations of native clocks, output rates and pull
+  sizes. The previous controller accelerated the sample clock by
+  19.49–24.49 ms. The new one stayed at the nominal ratio.
+- A local release probe captured PCM from the same game inputs for
+  both versions of `Audio::read`. It refilled through `Audio::enqueue`
+  up to the producer stop condition before every simulated 10 ms
+  callback and kept the device active. The measured sample position
+  was the emitted pair count minus queue length plus fractional phase.
+  The gameplay clock check used emulated frame time minus the unplayed
+  queue duration, compared with the duration requested by the device.
+  All 327 games ran for 30 seconds at both rates. No queue emptied
+  during 1,962,000 simulated pulls per version. Of the 327 games, 296
+  produced nonzero sound in this script. With `a84f4ec`, median peak
+  gameplay clock error was 19.797 ms and the worst was 23.936 ms.
+  After the change the median was 0.020115 ms and 653 of 654 runs
+  stayed below 0.021428 ms. Sonic Blast fell from 23.935 to 0.021428 ms
+  and Sonic 2 from 19.786 to 0.017433 ms. The pre-pull queue still held
+  about 64–84 ms. No speaker or display latency is included.
+- One initial run of Plataforma Ultimate at 44.1 kHz reached 11.062 ms.
+  Simulating a 251 ms device interruption before pull 903 reproduced
+  the original row exactly. The inactive-device cap discarded 589
+  sample pairs and reset a fractional phase of 0.688988, accounting
+  for a jump of 11.044560 ms. Three independent reruns and an
+  explicitly active-device run agreed exactly and stayed below
+  0.017433 ms. The first run did not record scheduling pauses directly.
+- `bash scripts/check.sh` on the isolated player build passed 299
+  default, 372 all-feature and 30 libretro library tests, both CLI
+  checks, the C smoke test, offline rcheevos and the RetroAchievements
+  client. Both C headers matched and
+  `python3 flutter/blastcore/tool/keep_symbols.py --check` passed.
+- **Not run** with physical output hardware. A libretro host such as
+  RetroPal has its own audio clock and queue.
+
+### 2026-12-19 · Longer paired runs and late-frame replay (M14k)
+
+For the next 32 games outside the first 50, include every remaining
+ARM64 RGB565 loss or loss in both initial host FPS runs. Repeat
+`FMT=rgb565 AV_SYNC=1 AV_ROWS="$new_file" PAIR="$peer" taskset -c 2 "$bench" "$primary" "$game" 1200`
+in both orders with a fresh file each time. Each pass had 1,200 warmup
+and 1,200 timed frames with the same Blastcore core as `e89df29`.
+
+| Shared x86-64 host | Blastcore | GPGX |
+| --- | ---: | ---: |
+| Median uncapped FPS, first order | 546 | 575 |
+| Median uncapped FPS, reverse order | 531 | 534 |
+| Elapsed deadline misses, first / reverse | 596 / 781 | 574 / 764 |
+| Same elapsed deadline missed twice | 29 | 25 |
+| Same CPU deadline missed twice | 12 | 10 |
+
+Blastcore won both FPS runs in eight games, split ten and lost both
+in fourteen. The 153,600 Blastcore calls had no missing audio, video
+or input polls. Peak audio clock error was below 0.020115 ms.
+Replaying the 24 previously quiet games with three control sequences
+for 3,600 frames each in a local `tests/core_bench.c` probe found sound
+in six. Both cores agreed on the onset and on the remaining 18 silent
+Master System games. This does not establish that later scenes play
+correctly.
+
+RetroPal's native Linux `test_blastcore` at `6305ce6` ran the core
+with a local sample counter. All 327 games matched 90 frames of
+video, PCM and system RAM after both rewind and file restore. Input
+changed the video or RAM of 306 games after 239 warmup frames, 15
+after 600 and four after 1,200. Williams Arcade's Greatest Hits and
+Tro-Now needed 3,000 in this search. The 90-frame clips had nonzero
+audio in 195 games. Relative to each clip's start, the largest
+deviation from the nominal frame clock was 0.024811 ms. This checks
+libretro callbacks in the host before playback by the sound device.
+A separate 4,200-frame `tests/core_diff.c` run reached gameplay in
+Williams Arcade and reported zero differing video, audio or RAM
+frames against GPGX using its audio comparison tolerances.
+
+The four repeat CPU misses on Sonic 2 and Virtua Racing were
+replayed from saves 12 frames before each target in a local
+`tests/arm_count.c` probe.
+The target picture and sound matched continuous play. Compared with
+`3e44ccf`, `e89df29` executed fewer instructions in all four cases
+on x86-64 (0.36–0.61%), ARM64 (0.25–0.48%) and ARMv7 (4.07–8.93%).
+The host deadline misses remain unexplained. Low-end phone timing
+was **not run**.
+
 ### 2026-12-19 · Discard old audio at playback transitions (M14k)
 
 The threaded player now queues PCM before publishing the completed frame.
