@@ -392,10 +392,10 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
-   - **M14k speed, next (2026-12-19):** the two-cell scroll entry below leaves 48 of 327 titles at or above GPGX's ARM64 RGB565 instruction count. Continue with cold-boot ARMv7 comparisons, including Sonic Blast. Recheck FM instruments and silent channels on Master System, and measure the cost of RGB565 conversion and sprite evaluation on older ARM cores.
-     1. Keep the 12 previous gaps under test, especially Comix Zone, After Burner, Sonic 2 on Game Gear and Bank Panic on SG-1000. Recheck Genesis deadline misses in Virtua Racing and Sonic 2. Collect both paired orders, `FRAME_TIMES=1 AV_SYNC=1`, power, temperature, audio output and signed-app presentation times on real devices.
-     2. The next 12 include Gold Rush, Papi Commando Remix, Vilq Adventure, Error Rush and MegaGames 3 in 1 on Genesis. Check Waimanu, Space Hawks and Golden Axe on Master System, Defenders of Oasis, Space Harrier and Sonic the Hedgehog v1.0 on Game Gear, and Flicky on SG-1000. This covers the last SG-1000 gap outside the previous 12.
-     3. Obtain real Pico and Sega CD media and required BIOSes. Keep synthetic checks separate.
+   - **M14k speed, next (2026-12-19):** the ARM palette and OPLL changes leave 45 of 327 cartridges behind GPGX in the ARM64 RGB565 window. Keep all 327 in the regression sweep. Of 50 titles selected for continuous ARMv7 testing, 35 still trail GPGX.
+     1. Profile the Genesis layer compositor, 68000 and Z80 on ARMv7. Check Mode 4 sprite priority, clipping and collisions on the 8-bit consoles. Recheck Sonic Blast on both ARM targets and the SG-1000 gaps including Bank Panic and Flicky.
+     2. The next twelve outside the previous two groups are Rick Dangerous 2, Mega Cheril Perils, Road Rash II, Virtua Worm 2, IK+ Deluxe, Klax and Rad Rhino on Genesis, Alex Kidd in Shinobi World on Master System, and Pete Sampras Tennis, Taisen-gata Daisenryaku G, Ronald in the Magical World and Garfield on Game Gear. All four SG-1000 gaps are already in the earlier groups.
+     3. Record both paired orders, `FRAME_TIMES=1 AV_SYNC=1`, speaker and display timing, sustained power and temperature on low-end devices. Check signed builds and real Pico and Sega CD media with any required BIOSes.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -411,6 +411,94 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-19 · ARM palettes, Genesis line timing and YM2413 silence (M14k)
+
+- The little-endian ARMv7 Linux and Android builds read the OS hardware
+  capability flag once. On CPUs supporting NEON, the core packs 16 RGB565
+  pixels per iteration and expands eight Master System, Game Gear or
+  SG-1000 pixels from the palette. Other CPUs and partial rows retain
+  their scalar paths. The vector code is part of the binary. It needs
+  neither executable memory allocation nor downloaded code.
+- The ARM64 palette conversion uses a single interleaved load for the
+  second half of the 32-colour palette. With that half's alpha unused,
+  the previous compiler output used several loads and table shuffles.
+  This also resolved an intermediate increase of 54 instructions over
+  12 frames of James Bond 007. Mode 4 clears priority and sprite bits
+  four pixels at a time on ARMv7.
+- Genesis advances a single line counter from VBlank, updates each bank
+  of controller timeouts separately and skips empty sprite rows after
+  clearing both counts. Tests cover damaged timers, wraparound and
+  retaining a pending sprite overflow.
+- YM2413 now gets the shared operator tables once per active sample.
+  When all envelopes are off and feedback has drained, it still clocks
+  noise, modulation and programmed phase increments. State loading
+  reconstructs the shortcut. Tests compare against the full path
+  through clock rollover, rhythm key-on and restored feedback.
+
+#### Cartridge instruction counts
+
+All 327 cartridges took fewer instructions than `3e44ccf` in each of the
+four comparisons. The table gives median percentage changes. All builds
+used the same `tests/arm_count.c` from `3e44ccf` with the QEMU 7.2
+instruction counter. The first three columns measure XRGB8888 over the
+first 12 frames from the frame-1200 state. ARM64 uses Android Cortex-A53
+emulation and ARMv7 uses Linux hard float under an emulated Cortex-A7.
+For ARM64 RGB565 the measurement covers frames 1212–1247 after 12
+settling frames. GPGX `51348f6` uses its own states. Wins count strict
+reductions in the RGB565 window.
+
+| System | ARM64 | ARMv7 | x86-64 | RGB565 vs prior | RGB565 vs GPGX | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Genesis | −0.789 | −0.389 | −1.058 | −0.768 | −18.159 | 87/112 |
+| Master System | −0.647 | −24.362 | −0.042 | −0.677 | −31.471 | 109/115 |
+| Game Gear | −0.559 | −22.991 | −0.045 | −0.583 | −26.103 | 40/50 |
+| SG-1000 | −0.516 | −10.243 | −0.020 | −0.512 | −21.843 | 46/50 |
+| All | −0.651 | −12.877 | −0.058 | −0.677 | −24.457 | 282/327 |
+
+Odeio Carros, After Burner and Shinobi moved ahead of GPGX. The remaining
+45 comprise 25 Genesis, six Master System, ten Game Gear and four SG-1000
+titles. Small differences can reflect code layout or a particular scene.
+
+With `FMT=rgb565 qemu-arm -cpu cortex-a7 -plugin "$meter" "$probe" "$rom" 1200 - 36 12`,
+50 distinct titles ran from power-on across both Blastcore builds and
+GPGX. These were the 39 earlier titles plus the next twelve, with Mega
+Cheril Perils in both. Blastcore used fewer instructions in 50/50 against
+the earlier build (median −27.702%). Wins over GPGX rose from 5 to 15
+on this difficult subset, with 3/18 Genesis, 7/11 Master System, 1/12
+Game Gear and 4/9 SG-1000. The median gap was still +12.457%. Sonic
+Blast on Master System used 41.615% fewer instructions than before and
+23.693% fewer than GPGX.
+
+#### Verification
+
+- `BASE=3e44ccf HASH_STATE=1 STATE_EVERY=37 JOBS=1 bash scripts/check-exact.sh target/scroll/ref.list 600`
+  matched all 196,200 host frames across 200 private and 127 homebrew
+  cartridges. This covered pictures, samples, exposed memory and sampled
+  save states. The final palette adjustment affects ARM64 alone.
+- With `-DHASH_AV` the same 327 states matched 12 frames of picture,
+  audio and sample counts against the previous host build on ARM64
+  and ARMv7 in both formats and on ARMv7 with NEON disabled in RGB565.
+  A standalone palette test matched scalar lookup and guards for
+  2,097,152 pixels on each of the three configurations. Both 90-frame
+  branches of `FMT=rgb565 python3 scripts/check-response.py "$probe" "$rom" "$state" --compare "$old"`
+  matched for every cartridge.
+- Synthetic Pico and Sega CD each matched 600 frames with
+  `HASH_STATE=1 STATE_EVERY=37 REWIND=150,330` and the ARM picture and
+  sound checks. Both used fewer instructions over 12 frames in both
+  formats on both ARM targets. Synthetic CD wall-time results changed
+  winner with run order, so no speed conclusion follows.
+- `bash scripts/check.sh` passed 299 default and 369 all-feature library
+  tests (2 and 3 ignored), CLI checks, 30 libretro tests, C smoke, five
+  offline achievement checks and the client award. The sandbox denied
+  three UDP tests on the first run. All three and the complete rerun
+  passed with local UDP available. Release library Clippy with
+  `--features libretro -- -D warnings` passed on both Android ARM targets.
+  The focused Linux ARMv7 release tests passed under `qemu-arm -cpu cortex-a7`
+  with and without NEON (17 per configuration).
+- **Not run** on physical low-end devices. Real Pico and CD software,
+  iOS and Xcode, signed app presentation, measured speaker latency,
+  thermals and store review remain unverified.
 
 ### 2026-12-19 · Continuous boot timing and Start probes (M14k)
 

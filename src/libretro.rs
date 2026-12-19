@@ -1018,6 +1018,12 @@ fn convert(
     let bpp = if format == FORMAT_XRGB8888 { 4 } else { 2 };
     let total = w * h * bpp;
     out.resize(total, 0);
+    #[cfg(all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    let neon = format == FORMAT_RGB565 && crate::arm_neon::available();
     let mut dst_rows = out.chunks_exact_mut(w * bpp);
     for (row, dst) in frame.chunks(stride).take(h).zip(&mut dst_rows) {
         let row = &row[..w];
@@ -1057,6 +1063,17 @@ fn convert(
                         }
                     }
                     (rest, tail)
+                };
+                #[cfg(all(
+                    target_arch = "arm",
+                    target_endian = "little",
+                    any(target_os = "linux", target_os = "android")
+                ))]
+                let (row, dst) = if neon {
+                    // SAFETY: the CPU advertises NEON for this process.
+                    unsafe { crate::arm_neon::pack(row, dst) }
+                } else {
+                    (row, dst)
                 };
                 for (d, &p) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row) {
                     let v =

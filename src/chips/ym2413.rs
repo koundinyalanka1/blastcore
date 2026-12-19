@@ -1,5 +1,5 @@
 //! Yamaha OPLL (YM2413). Each sample advances nine pairs of operators at clock / 72.
-use super::ym2612::Ym2612;
+use super::ym2612::{Tables, Ym2612, tables};
 use crate::state::{StateReader, StateWriter};
 
 // YM2413 instrument ROM in the eight-byte user-instrument register format.
@@ -181,6 +181,7 @@ impl Operator {
 
     /// Advance the envelope by one sample. Returns `true` if Damp completed
     /// (carrier resets both slots' phases).
+    #[inline(always)]
     fn envelope(
         &mut self,
         patch: &[u8; 8],
@@ -266,12 +267,16 @@ impl Operator {
         false
     }
 
-    fn wave(&self, phase: i32, level: u32, half: bool) -> i32 {
+    fn wave(&self, table: &Tables, phase: i32, level: u32, half: bool) -> i32 {
         if self.envelope == Envelope::Off || self.attenuation >= 124 || (half && phase & 512 != 0) {
             return 0;
         }
         // OPLL attenuation steps are four times the size of the OPN steps.
-        Ym2612::op_out(phase as u32, (u32::from(self.attenuation) + level) * 4) / 2
+        Ym2612::op_out_with(
+            table,
+            phase as u32,
+            (u32::from(self.attenuation) + level) * 4,
+        ) / 2
     }
 }
 
@@ -370,6 +375,15 @@ fn advance_noise(mut noise: u32) -> u32 {
     noise
 }
 
+/// A conservative shortcut rebuilt from the serialized chip state.
+/// Active also covers a voice whose last feedback samples are draining.
+#[derive(Clone, Copy, PartialEq)]
+enum VoiceState {
+    Reset,
+    PhaseOnly,
+    Active,
+}
+
 #[derive(Clone)]
 pub(crate) struct Ym2413 {
     voices: [Voice; 9],
@@ -379,6 +393,7 @@ pub(crate) struct Ym2413 {
     feedback: [[i32; 2]; 9],
     time: u32,
     noise: u32,
+    voice_state: VoiceState,
 }
 
 impl Default for Ym2413 {
@@ -391,6 +406,7 @@ impl Default for Ym2413 {
             feedback: [[0; 2]; 9],
             time: 0,
             noise: 1,
+            voice_state: VoiceState::Reset,
         }
     }
 }
@@ -407,6 +423,9 @@ impl Ym2413 {
         let old = self.regs[addr];
         self.regs[addr] = value;
         if old != value {
+            if self.voice_state == VoiceState::Reset {
+                self.voice_state = VoiceState::PhaseOnly;
+            }
             match addr {
                 // A user patch can be shared by any number of voices.
                 0..=7 => self.refresh(0..9),
@@ -429,7 +448,24 @@ impl Ym2413 {
                     op.key(key || drum_key);
                 }
             }
+            self.refresh_silence();
         }
+    }
+
+    fn refresh_silence(&mut self) {
+        self.voice_state = if !self
+            .ops
+            .iter()
+            .flatten()
+            .all(|op| op.envelope == Envelope::Off && op.attenuation == 127)
+            || self.feedback != [[0; 2]; 9]
+        {
+            VoiceState::Active
+        } else if self.regs == [0; 64] {
+            VoiceState::Reset
+        } else {
+            VoiceState::PhaseOnly
+        };
     }
 
     fn refresh(&mut self, channels: std::ops::Range<usize>) {
@@ -439,8 +475,25 @@ impl Ym2413 {
     }
 
     pub fn clock(&mut self) -> i32 {
+        if self.voice_state != VoiceState::Active {
+            // Noise, LFO and any programmed phase increments determine
+            // the next audible sample even with every envelope off.
+            self.time = self.time.wrapping_add(1);
+            if self.voice_state == VoiceState::PhaseOnly {
+                let step = (self.time as usize / 1024) & 7;
+                for (pair, voice) in self.ops.iter_mut().zip(&self.voices) {
+                    for (op, delta) in pair.iter_mut().zip(voice.delta[step]) {
+                        op.phase = op.phase.wrapping_add(delta) & 0x03ff_ffff;
+                    }
+                }
+            }
+            self.noise = advance_noise(self.noise);
+            return 0;
+        }
         // Advance LFO, evaluate channel outputs, then advance envelopes, phases
         // and noise (hardware / OPLL sample order).
+        // Take one shared reference for all 18 operator outputs.
+        let table = tables();
         let lfo_t = self.time.wrapping_add(1);
         let am_idx = (lfo_t / 64) % 210;
         let am_raw = if am_idx < 7 {
@@ -505,7 +558,7 @@ impl Ym2413 {
                         (_, 1) if !split => pg + 2 * (prev_mod >> 1),
                         _ => pg,
                     };
-                    let out = op.wave(phase, level, patch[3] & (8 << slot) != 0);
+                    let out = op.wave(table, phase, level, patch[3] & (8 << slot) != 0);
                     if slot == 0 {
                         self.feedback[ch] = [self.feedback[ch][1], out];
                     }
@@ -516,16 +569,10 @@ impl Ym2413 {
 
                 // Hat and cymbal were sampled before this loop. Remaining
                 // envelope and phase changes affect only the next sample.
-                let mut reset_phase = false;
-                for (slot, op) in self.ops[ch].iter_mut().enumerate() {
-                    let releases = slot == 1 || drums;
-                    let done =
-                        op.envelope(patch, slot, voice.pitch, voice.sustain, releases, lfo_t);
-                    if done && slot == 1 {
-                        reset_phase = true;
-                    }
-                }
-                if reset_phase {
+                // Only the carrier finishing Damp resets both phases.
+                // Melody modulators keep their level on release.
+                self.ops[ch][0].envelope(patch, 0, voice.pitch, voice.sustain, drums, lfo_t);
+                if self.ops[ch][1].envelope(patch, 1, voice.pitch, voice.sustain, true, lfo_t) {
                     self.ops[ch][0].phase = 0;
                     self.ops[ch][1].phase = 0;
                 }
@@ -588,6 +635,7 @@ impl Ym2413 {
                 r.bad |= sample.unsigned_abs() > 4096;
             }
         }
+        self.refresh_silence();
     }
 }
 
@@ -679,6 +727,69 @@ mod tests {
         write(&mut c2, 0x20, 0x00);
         assert_eq!(c2.ops[0][1].envelope, Envelope::Off);
     }
+    #[test]
+    fn reset_voices_keep_noise_time_and_wake_up_for_rhythm() {
+        fn state(chip: &Ym2413) -> Vec<u8> {
+            let mut w = StateWriter::new();
+            chip.save(&mut w);
+            w.buf
+        }
+        let mut fast = Ym2413 {
+            time: u32::MAX - 15,
+            ..Ym2413::default()
+        };
+        let mut slow = fast.clone();
+        slow.voice_state = VoiceState::Active;
+        for _ in 0..8193 {
+            assert_eq!(fast.clock(), slow.clock());
+        }
+        let bytes = state(&fast);
+        assert_eq!(bytes, state(&slow));
+        write(&mut fast, 0x10, 7);
+        let mut r = StateReader::new(&bytes);
+        fast.load(&mut r);
+        assert!(!r.bad && fast.voice_state == VoiceState::Reset);
+        for chip in [&mut fast, &mut slow] {
+            write(chip, 0x17, 0xc0);
+            write(chip, 0x27, 0x0b);
+            write(chip, 0x18, 0x40);
+            write(chip, 0x28, 0x07);
+            write(chip, 0x0e, 0x20);
+            assert!(chip.voice_state == VoiceState::PhaseOnly);
+        }
+        slow.voice_state = VoiceState::Active;
+        for _ in 0..8193 {
+            assert_eq!(fast.clock(), slow.clock());
+        }
+        assert_eq!(state(&fast), state(&slow));
+        let bytes = state(&fast);
+        let mut r = StateReader::new(&bytes);
+        fast.load(&mut r);
+        assert!(!r.bad && fast.voice_state == VoiceState::PhaseOnly);
+        for chip in [&mut fast, &mut slow] {
+            write(chip, 0x0e, 0x3f);
+            assert!(chip.voice_state == VoiceState::Active);
+        }
+        let mut heard = false;
+        for _ in 0..4096 {
+            let sample = fast.clock();
+            heard |= sample != 0;
+            assert_eq!(sample, slow.clock());
+        }
+        assert!(heard);
+        assert_eq!(state(&fast), state(&slow));
+
+        // A state with clear registers can still have pending feedback.
+        let mut chip = Ym2413::default();
+        chip.feedback[1] = [7, 9];
+        let bytes = state(&chip);
+        let mut r = StateReader::new(&bytes);
+        fast.load(&mut r);
+        assert!(!r.bad && fast.voice_state == VoiceState::Active);
+        fast.clock();
+        assert_eq!(fast.feedback[1], [9, 0]);
+    }
+
     #[test]
     fn register_sweep_preserves_opll_samples_and_states() {
         let mut chip = Ym2413::default();

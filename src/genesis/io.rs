@@ -193,19 +193,20 @@ impl Io {
     /// Once per line, like GPGX `gamepad_refresh`: the 6-button counter
     /// times out about 1.6 ms after the last TH rise.
     pub fn line(&mut self) {
-        for (n, t) in self
-            .count
-            .iter_mut()
-            .zip(&mut self.timeout)
-            .chain(self.way_count.iter_mut().zip(&mut self.way_timeout))
-        {
-            // A damaged save state can hold any count: it wraps, as in a
-            // release build, rather than panic a debug build.
-            *t = t.wrapping_add(1);
-            if *t > 26 {
-                (*n, *t) = (0, 0);
+        // Keep each fixed-size bank separate so the compiler can
+        // advance all six timeouts without an iterator state machine.
+        #[inline(always)]
+        fn advance<const N: usize>(counts: &mut [u8; N], timeouts: &mut [u8; N]) {
+            for (n, t) in counts.iter_mut().zip(timeouts) {
+                // A damaged save can contain any byte, including 255.
+                *t = t.wrapping_add(1);
+                if *t > 26 {
+                    (*n, *t) = (0, 0);
+                }
             }
         }
+        advance(&mut self.count, &mut self.timeout);
+        advance(&mut self.way_count, &mut self.way_timeout);
     }
 
     pub fn set_tap(&mut self, p: usize, tap: Tap) {
@@ -669,6 +670,23 @@ impl Io {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pad_timeouts_advance_independently_across_both_banks() {
+        let mut io = Io::new(true, false);
+        io.count = [1, 2];
+        io.timeout = [25, 26];
+        io.way_count = [3, 4, 5, 6];
+        io.way_timeout = [26, 0, 255, 27];
+        io.line();
+        assert_eq!(io.count, [1, 0]);
+        assert_eq!(io.timeout, [26, 0]);
+        assert_eq!(io.way_count, [0, 4, 5, 0]);
+        assert_eq!(io.way_timeout, [0, 1, 0, 0]);
+        io.line();
+        assert_eq!(io.count, [0, 0]);
+        assert_eq!(io.timeout, [0, 1]);
+    }
+
     #[test]
     fn a_damaged_timeout_cannot_overflow() {
         let mut io = Io::new(true, false);

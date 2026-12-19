@@ -792,6 +792,19 @@ impl Vdp {
         if (y as u16) + 1 < self.height {
             self.parse_sprites(y as i32);
         }
+        // Clear priority and sprite flags four pixels at a time on
+        // ARMv7 targets built without automatic NEON vectorization.
+        #[cfg(target_arch = "arm")]
+        for (dst, &src) in self
+            .last_idx
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(idx.as_chunks::<4>().0)
+        {
+            *dst = (u32::from_ne_bytes(src) & 0x1f1f_1f1f).to_ne_bytes();
+        }
+        #[cfg(not(target_arch = "arm"))]
         for (dst, src) in self.last_idx.iter_mut().zip(idx.iter()) {
             *dst = src & 0x1f;
         }

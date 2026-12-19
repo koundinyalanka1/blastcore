@@ -415,6 +415,11 @@ impl Vdp {
         if self.sprite_pixels != 0 {
             visible = [visible[0] & 0xffff_ffff, 0];
         }
+        if visible == [0; 2] {
+            self.obj_count[slot] = 0;
+            self.extra_count[slot] = 0;
+            return;
+        }
         let base = self.sat_base();
         let l = if self.im2 {
             (next as u16 + 128) * 2 + self.odd as u16
@@ -2122,6 +2127,18 @@ const fn sh_merge(bx: u8, sx: u8) -> u8 {
 #[cfg(test)]
 mod sh_tests {
     use super::{layer_tables, over, priority_tag, sh_bg, sh_merge};
+
+    #[test]
+    fn empty_sprite_row_clears_both_counts_and_keeps_overflow() {
+        let mut v = super::Vdp::new(false);
+        v.obj_count = [3, 2];
+        v.extra_count = [4, 5];
+        v.sprite_ovf = true;
+        v.parse_sprites(-1);
+        assert_eq!(v.obj_count, [0, 2]);
+        assert_eq!(v.extra_count, [0, 5]);
+        assert!(v.sprite_ovf);
+    }
 
     #[test]
     fn sprite_masks_match_the_link_walk_across_modes_and_writes() {

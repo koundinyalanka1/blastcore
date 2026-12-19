@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 /// The operator output tables: the chip's log-sine and exponential ROMs,
 /// folded into one lookup each.
-struct Tables {
+pub(super) struct Tables {
     /// The log-sine attenuation (4.8 fixed point) of each of the wave's
     /// 1,024 phases, shifted left one, with the sine's sign in bit 0.
     sin: [u16; 1024],
@@ -114,7 +114,7 @@ static LFO_PM: [i16; 128 * 8 * 32] = {
     pm
 };
 
-fn tables() -> &'static Tables {
+pub(super) fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
         let mut logsin = [0; 256];
@@ -837,14 +837,10 @@ impl Ym2612 {
         }
     }
 
-    pub(super) fn op_out(phase: u32, att: u32) -> i32 {
-        Self::op_out_with(tables(), phase, att)
-    }
-
     /// An operator's output at phase `phase` (its low 10 bits) and
     /// attenuation `att` (4.6 fixed point): silent from 0x340.
     #[inline(always)]
-    fn op_out_with(t: &Tables, phase: u32, att: u32) -> i32 {
+    pub(super) fn op_out_with(t: &Tables, phase: u32, att: u32) -> i32 {
         // The total attenuation, 4.8 fixed point, shifted left one over
         // the sign.
         let x = u32::from(t.sin[(phase & 0x3ff) as usize]) + (att << 3);
@@ -1392,7 +1388,7 @@ mod tests {
                 };
                 let want = if phase & 0x200 != 0 { -level } else { level };
                 assert_eq!(
-                    Ym2612::op_out(phase, att),
+                    Ym2612::op_out_with(tables(), phase, att),
                     want,
                     "phase {phase:#x} att {att:#x}"
                 );

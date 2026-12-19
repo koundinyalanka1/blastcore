@@ -1958,13 +1958,11 @@ impl Genesis {
         // Like GPGX, a frame runs from the VBlank line through the next active
         // display, so input polled here reaches the picture shown afterwards.
         let total = self.hw.vdp.total_lines();
-        let active = self.hw.vdp.active_lines();
-        for (k, line) in (active..total).chain(0..active).enumerate() {
+        let mut line = self.hw.vdp.active_lines();
+        self.hw.dma_end = 0;
+        for k in 0..usize::from(total) {
             self.frame_line = k as u32;
             self.hw.frame_mclk = k as u32 * LINE_MCLK;
-            if k == 0 {
-                self.hw.dma_end = 0;
-            }
             let vint = self.hw.vdp.begin_line(line, k == 0) && !self.fresh;
             self.gun_line(line);
             self.hw.io.line();
@@ -2020,6 +2018,7 @@ impl Genesis {
             {
                 self.mix_audio(self.hw.frame_mclk + LINE_MCLK);
             }
+            line = if line + 1 == total { 0 } else { line + 1 };
         }
         self.hw.vdp.background.end();
         #[cfg(feature = "gpgx-parity")]

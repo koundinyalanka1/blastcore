@@ -1,3 +1,9 @@
+#[cfg(all(
+    target_arch = "arm",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "android")
+))]
+mod arm_neon;
 mod background;
 mod bus;
 #[cfg(feature = "libretro")]

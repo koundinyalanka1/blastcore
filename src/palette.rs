@@ -8,6 +8,16 @@
 pub(crate) fn expand_sms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256]) {
     debug_assert!(indices.iter().all(|&x| x < 32 || x == 64));
     #[cfg(all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    if crate::arm_neon::available() {
+        // SAFETY: the CPU advertises NEON for this process.
+        unsafe { crate::arm_neon::expand_sms(frame.try_into().unwrap(), indices, lut) };
+        return;
+    }
+    #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
         target_endian = "little"
@@ -22,10 +32,19 @@ pub(crate) fn expand_sms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256
         unsafe {
             let p = lut.as_ptr();
             let a = vld4q_u8(p.cast());
-            let b = vld4q_u8(p.add(16).cast());
-            let blue = uint8x16x2_t(a.0, b.0);
-            let green = uint8x16x2_t(a.1, b.1);
-            let red = uint8x16x2_t(a.2, b.2);
+            // Only the first half needs alpha. LLVM otherwise lowers the
+            // second load to multiple table shuffles for the three used
+            // channels. A single LD4 reads the complete second half.
+            let (b0, b1, b2): (uint8x16_t, uint8x16_t, uint8x16_t);
+            core::arch::asm!(
+                "ld4 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{ptr}]",
+                ptr = in(reg) p.add(16),
+                lateout("v0") b0, lateout("v1") b1, lateout("v2") b2, lateout("v3") _,
+                options(readonly, nostack, preserves_flags),
+            );
+            let blue = uint8x16x2_t(a.0, b0);
+            let green = uint8x16x2_t(a.1, b1);
+            let red = uint8x16x2_t(a.2, b2);
             let [b, g, r, _] = lut[64].to_le_bytes().map(|v| vdupq_n_u8(v));
             for (out, src) in dst
                 .as_chunks_mut::<16>()
