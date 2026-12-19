@@ -392,11 +392,11 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
-   - **M14k speed, next (2026-12-19):** see the Genesis frame times and Sonic Blast entry below. `a45d021` reduced ARM64, ARMv7 and x86-64 instruction counts for all 327 games against `94e7b65`. With both cores requesting RGB565, 76 of 200 games still used at least as many ARM64 instructions as GPGX.
-     1. Check CPU and wall time, p95 and p99, temperature, power and signed-app frame pacing on low-tier Android and Apple hardware. Record `FRAME_TIMES=1` in paired runs to locate repeatable stalls. Include Sonic Blast (SMS), RoboCop 3, Williams Arcade's Greatest Hits and Sonic 2.
-     2. Profile the Comix Zone burst at script frame 1239 (68000 logic, VDP status and planes), Sonic 2 at 1274 (MOVE and group 0), and Gunstar Heroes at 1250 (PSG edges). Repeat both formats and later windows. Distinguish instruction count wins from tail latency on real devices.
-     3. Inspect the remaining 8-bit gaps and retain the Z80 wait-loop check bus. The cross-call loop reuse prototype (slice R, 2026-12-17) remains parked.
-     4. Recheck idle YM2612 work on Sega CD. The synthetic disc added 0.27% on ARM64. Get real Pico and Sega CD media and a retail BIOS for qualification. Use architecture-native GPGX states for ARMv7.
+   - **M14k speed, next (2026-12-19):** see the audio timing entry below. At `05c2cbb`, 76 of 327 titles still took at least as many ARM64 instructions as GPGX in RGB565. Measure on target phones and TVs before drawing device conclusions.
+     1. Profile Virtua Racing on hardware. SVP execution accounted for 53% of the sampled ARM64 instructions. Recheck Sonic Blast, RoboCop 3, Comix Zone, Sonic 2 and Gunstar Heroes in later scenes. Record both paired orders, `FRAME_TIMES=1`, `AV_SYNC=1`, temperature, power and signed-app presentation times.
+     2. The next 12 games exclude both prior samples. Start with Mega Cheril Perils and Return to Genesis (plane drawing, 21–27%) and Gold Rush (68000 scheduler, 27%). For Master System, target Waimanu, Space Hawks and 3D City. Check PSG edges in Space Hawks.
+     3. Check Z80 dispatch and the scanline loop in Garfield, FIFA Soccer 96 and Aerial Assault on Game Gear and Bomb Jack, Yamato and GP World on SG-1000 (35–48% including inlined work). Keep the idle-loop check bus.
+     4. Get real Pico and Sega CD media and a retail BIOS for qualification. Use architecture-native GPGX states for ARMv7.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
    - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
@@ -415,11 +415,11 @@ is marked complete solely on the strength of starter or ABI tests.
 
 ### 2026-12-19 · Audio timing and the next 32 games (M14k)
 
-Compared the core with `5c61bef` (core `a45d021`) and the local GPGX
+Compared `05c2cbb` with `5c61bef` (core `a45d021`) and the local GPGX
 reference `51348f6`. The set includes 50 private titles per cartridge
-system and 127 additional homebrew games. For longer timing checks,
-selected the eight largest ARM64 RGB565 gaps per system outside the
-previous 26-game sample. These 32 include Road Rash II, Streets of Rage 2,
+system and 127 additional homebrew games. The longer timing checks
+cover the eight private titles per system with the largest ARM64
+RGB565 gaps outside the previous 26-game sample. These 32 include Road Rash II, Streets of Rage 2,
 Virtua Racing, Woody Pop, Golden Axe Warrior, Defenders of Oasis,
 Sonic the Hedgehog (Game Gear), Bank Panic and Wonder Boy (SG-1000).
 
@@ -443,10 +443,78 @@ Sonic the Hedgehog (Game Gear), Bank Panic and Wonder Boy (SG-1000).
   without Right. The first changed video and sound callbacks agreed on
   the first frame for all four cartridge systems in both PAL and NTSC.
 
-The first 12-frame window from the frame-1200 states in
-`tests/arm_count.c` used fewer instructions for all 327 games on all
-three architectures against the previous core. The median reductions
-were 2.93% on ARM64, 2.37% on ARMv7 and 2.93% on x86-64.
+#### Per-game performance
+
+The first three columns of instruction changes compare against
+`5c61bef` at frames 1200–1211, using the same QEMU 7.2 counters as in
+the previous entry. All 327 games improved on all three architectures.
+The last comparison uses Android ARM64, Cortex-A53, frames 1212–1247,
+with 12 settling frames and RGB565 requested from both cores. Each core
+loads its own state and may reach a different scene. Negative percentages
+mean fewer instructions. Each percentage is a median across games.
+
+| System | Games | ARM64 vs prior | ARMv7 vs prior | x86-64 vs prior | ARM64 RGB565 vs prior | ARM64 RGB565 vs GPGX | Wins vs GPGX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 112 | −2.03% | −1.58% | −2.62% | −2.06% | −13.08% | 77 |
+| Master System | 115 | −4.70% | −3.13% | −3.42% | −4.62% | −20.69% | 101 |
+| Game Gear | 50 | −3.10% | −2.72% | −2.48% | −3.27% | −20.33% | 35 |
+| SG-1000 | 50 | −5.16% | −5.00% | −4.19% | −4.95% | −14.16% | 38 |
+| All | 327 | −2.92% | −2.37% | −2.93% | −2.97% | −17.97% | 251 |
+
+The 36-frame ARM64 counts improved for every game in both formats.
+In RGB565 the wins against GPGX grew from 216 to 251 of 327, including
+124 to 148 of 200 on the private set. All 32 selected titles improved
+against the prior build (median −3.74%).
+Woody Pop (SMS) and Serizawa Hachidan no Tsumeshogi (SG-1000) moved
+ahead of GPGX. In the default formats, Blastcore used fewer ARM64
+instructions in 265 of 327, with Blastcore in XRGB8888 and GPGX
+in 16-bit video.
+
+#### Host FPS and synchronization
+
+`FMT=rgb565 AV_SYNC=1 PAIR=local-media/gpgx_ref.so target/core_bench target/release/libblastcore.so game.bin 900`
+is the equivalent invocation for the 32 selected games. The other
+295 use 600. Each number specifies both the warmup length and the timed
+length. Both cores receive the same scripted input and alternate running
+first. The table gives medians across games from a repeat on a single
+pinned x86-64 Linux worker, with ARM tests assigned to other CPUs.
+These are uncapped core throughputs on a shared VM. Target rates were
+59.923 or 49.701 FPS. Timing the core excludes display and audio devices.
+
+| System | Wall FPS | GPGX wall FPS | Wall wins | CPU FPS | GPGX CPU FPS | Peak audio offset (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 948 | 979 | 66 | 962 | 1,026 | 0.0182695 |
+| Master System | 3,863 | 2,858 | 96 | 3,847 | 2,852 | 0.0214272 |
+| Game Gear | 3,820 | 3,077 | 39 | 3,851 | 3,078 | 0.0201143 |
+| SG-1000 | 4,472 | 2,911 | 45 | 4,669 | 2,929 | 0.0201143 |
+| All | 2,829 | 2,130 | 246 | 2,881 | 2,191 | 0.0214272 |
+
+- 327 of 327 averaged at least the target frame rate in the repeat.
+  220 beat GPGX on both wall FPS and ARM64 RGB565 instructions.
+  Only six of the 32 selected titles beat GPGX on wall FPS.
+  341 of 205,800 timed calls ran over one frame budget.
+  The first run, overlapping other tests and builds, had 2,865 such
+  calls. Old Towers went from 46 to 876 FPS and Oh Mummy from 59 to
+  822 FPS between runs. Virtua Racing still exceeded its frame budget
+  25 times in 900 timed calls. The VM is sensitive to scheduling.
+- Both 411,600-frame passes delivered a picture, audio and input polling
+  on every frame. Peak cumulative audio error was 0.0214272 ms.
+  Counts and offsets agreed between runs. Eight `AV_SYNC=1` sessions
+  of 18,000 frames each also passed, covering Sonic 2 and Virtua Racing,
+  Sonic Blast and Woody Pop, Sonic Chaos and The Ottifants, Bank Panic
+  and Serizawa Hachidan no Tsumeshogi. The peak offset stayed below
+  0.022 ms and all eight finished within 0.006 ms. Virtua Racing had
+  104 over-budget calls among the final 9,000. Input scripts do not guarantee
+  identical gameplay scenes or progression. The callback clock cannot
+  verify soundtrack content or latency at a speaker.
+- `tests/arm_count.c` with `-DHASH_AV` matched prior host video and sound
+  at frames 1200–1211 in all 327 games on ARM64 (XRGB8888 and RGB565)
+  and ARMv7 (XRGB8888). The 44 RGB565 profiles include inlined work.
+  Pete Sampras Tennis varied by four of 44 million instructions across
+  repeated QEMU block counts. Treat close results as provisional.
+- `bash scripts/check-mobile.sh` passed on Linux and Android with NDK r30,
+  API 24, ARM64, ARMv7 and x86-64. The packaging checks include 16 KiB
+  alignment, library dependencies, exports and non-executable stacks.
 
 #### Checks
 
