@@ -266,6 +266,83 @@ fn a_frame_callback_can_clear_itself() {
 }
 
 #[test]
+fn old_audio_cannot_follow_a_state_load_reset_or_device_stop() {
+    let d = dir("audio-discard");
+    let p = Player::open(&rom(&d, "genesis_smoke.bin", "md"), &d, None).unwrap();
+    p.set_audio_rate(48_000);
+    let state = p.save_state();
+    let seed = || {
+        let mut a = lock(&p.shared.audio);
+        a.queue = VecDeque::from([(1200, -1200); 64]);
+        a.phase = 0.75;
+        a.last_read = Some(Instant::now());
+    };
+    let silent = || {
+        {
+            let a = lock(&p.shared.audio);
+            assert!(a.queue.is_empty());
+            assert_eq!(a.phase, 0.0);
+        }
+        let mut out = [1; 64];
+        assert_eq!(p.read_audio(&mut out), 32);
+        assert_eq!(out, [0; 64]);
+    };
+    seed();
+    assert!(!p.load_state(b"invalid"));
+    p.set_fast_forward(false);
+    let mut out = [0; 8];
+    assert_eq!(p.read_audio(&mut out), 4);
+    assert!(
+        out.as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&pair| pair == [1200, -1200])
+    );
+    assert!(p.load_state(&state));
+    silent();
+    seed();
+    p.reset();
+    silent();
+    seed();
+    p.set_audio_rate(0);
+    assert_eq!(p.read_audio(&mut out), 0);
+    p.set_audio_rate(44_100);
+    assert!(!lock(&p.shared.audio).active());
+    silent();
+
+    // A netplay session ignores both fast-forward and local reset.
+    p.net_relay(true, 2, 0, 1);
+    seed();
+    p.set_fast_forward(true);
+    p.set_fast_forward(false);
+    p.reset();
+    assert!(!p.load_state(&state));
+    let a = lock(&p.shared.audio);
+    assert_eq!(a.phase, 0.75);
+    assert_eq!(a.queue.len(), 64);
+}
+
+#[test]
+fn fast_forward_caps_pending_audio_and_drops_it_on_return() {
+    let d = dir("audio-forward");
+    let p = Player::open(&rom(&d, "sms_smoke.bin", "sms"), &d, None).unwrap();
+    p.set_fast_forward(true);
+    run_threaded(&p, 2);
+    assert!(lock(&p.shared.audio).queue.is_empty(), "device is off");
+    p.set_audio_rate(48_000);
+    run_threaded(&p, 12);
+    {
+        let a = lock(&p.shared.audio);
+        assert_eq!(a.queue.len(), a.target());
+    }
+    p.set_fast_forward(false);
+    assert!(lock(&p.shared.audio).queue.is_empty());
+    run_threaded(&p, 13);
+    let a = lock(&p.shared.audio);
+    assert!(!a.queue.is_empty() && a.queue.len() < a.target());
+}
+
+#[test]
 fn audio_is_resampled_to_device_rate_and_paces_emulation() {
     let d = dir("audio");
     let path = rom(&d, "genesis_smoke.bin", "md");

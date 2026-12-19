@@ -518,6 +518,32 @@ changed frame of the test image and PSG sound. Clock checks alone cannot
 detect an already delayed soundtrack. Measure the signed app on hardware
 to check display queues, audio buffering, underruns and input latency.
 
+### Threaded player audio after changing playback
+
+Use a UTF-8 list with one local game path per line. Paths are relative to
+the working directory. An optional second argument names the system
+directory for firmware. The probe writes no save data.
+
+```sh
+printf '%s\n' tests/roms/genesis_tones.bin >target/player.list
+cargo +stable run --locked --offline --release --features player \
+  --example player_audio -- target/player.list >target/player.tsv
+```
+
+The probe looks for a six-frame clip with sound every 120 frames from
+frame 360 to 1,560. If none is audible, it scans the first 3,600 frames
+in three-frame blocks, first with held buttons and then, if still silent,
+with short taps after boot. The TSV records the chosen frame and clip length. A zero `nonzero_pairs` count means
+the clip was silent and cannot establish whether old sound leaked.
+
+At 44.1 and 48 kHz the probe stops the emulation thread on a frame
+boundary and checks a state load, reset, device stop and restart, and
+return from fast-forward. Each must yield 300 ms of silence while the
+thread is stopped. Replaying the saved clip must then reproduce the
+reference PCM at that rate exactly. A stale sample or replay mismatch
+fails the run. This checks the player queue and resampler. Device
+buffers and display timing still require an app running on the device.
+
 ### Paired timing on an Android test device
 
 Build the optional harness for the phone's ABI. This example uses Linux,

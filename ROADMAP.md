@@ -412,6 +412,50 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Discard old audio at playback transitions (M14k)
+
+The threaded player now queues PCM before publishing the completed frame.
+The machine lock also covers that enqueue so a load cannot be followed
+by an old frame's samples. The producer releases the machine before
+waiting for the audio device. A successful load, reset, guest adoption
+of host state, audio device stop or offline return from fast-forward
+clears the queue and the interpolation offset. A failed load preserves
+sound. Fast-forward and inactive devices keep at most the normal 64 ms
+queue target. Disabled devices collect no samples.
+
+- A local C probe used `smp_set_frame_callback` to pause at frames 1,200,
+  1,500, 1,800 and 2,100 with fast-forward and 48 kHz output. It pulled
+  14,400 stereo pairs after a control stop, a load of the initial save,
+  reset and return to normal speed. Before the fix seven of eight
+  cartridges retained nonzero samples after loading, and six after each
+  of the other two transitions. The last nonzero pair reached 254.729 ms.
+  Afterward all 24 transition pulls contained only zeros. Six of eight
+  control clips had nonzero sound after the change.
+- `cargo +stable run --locked --offline --release --features player --example player_audio -- "$list"`
+  checks the four transitions in `docs/DIAGNOSTICS.md` at both 44.1 and
+  48 kHz. The short scan covered 327 games. Further input scripts searched
+  the 73 silent results and then the remaining 24. Nonzero scenes covered
+  112 Genesis, 97 Master System, 50 Game Gear and 50 SG-1000 games.
+  All 2,616 replays matched exactly, including 2,472 with nonzero samples.
+  None leaked old audio. The other 18 Master System scenes stayed silent
+  and cannot demonstrate removal of queued sound. Five synthetic content
+  paths also passed the release example.
+- `bash scripts/check.sh` passed with 299 default, 371 all-feature and
+  30 libretro library tests, both CLI signatures, the C smoke test,
+  rcheevos and the RetroAchievements client. A cold compile had used 132
+  seconds of the 180-second libretro test limit. `scripts/check-libretro.sh`
+  now builds tests first with `--no-run` and retains the full deadlock
+  timeout for execution. All-target Clippy passed after the additional
+  tap search. The public C headers still match, and
+  `python3 flutter/blastcore/tool/keep_symbols.py --check` passed.
+  The Android audio stub passed 2,000 concurrent error and shutdown
+  trials under AddressSanitizer with leak detection. The mobile packaging
+  and response Python tests passed (four and five tests).
+- **Not run** on a physical device or with the Flutter SDK or Xcode.
+  This fix cannot recall samples already submitted to device buffers.
+  The tests cover the threaded player. A libretro frontend manages its
+  own playback queue.
+
 ### 2026-12-19 · Paired FPS and clock checks at `e89df29` (M14k)
 
 `cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o "$bench"`

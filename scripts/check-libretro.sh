@@ -15,8 +15,10 @@ host=$(rustc +stable -vV | sed -n 's/^host: //p')
 export CARGO_TARGET_DIR="$PWD/target/libretro-check/build"
 out="$PWD/target/libretro-check"
 mkdir -p "$out"
-timeout 180 cargo +stable test --locked --offline \
-    --features libretro --target "$host" --lib libretro::tests
+# A cold build must not use up the callback deadlock watchdog.
+tests=(cargo +stable test --locked --offline --features libretro --target "$host" --lib)
+"${tests[@]}" --no-run
+timeout 180 "${tests[@]}" libretro::tests
 cargo +stable build --locked --offline --features libretro \
     --target "$host" --release --lib
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/libretro_smoke.c \

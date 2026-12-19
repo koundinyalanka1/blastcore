@@ -131,12 +131,39 @@ impl Audio {
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
     }
 
+    /// No sample or interpolation offset can cross a change of timeline.
+    fn discard(&mut self) {
+        self.queue.clear();
+        self.phase = 0.0;
+    }
+
+    fn enqueue(&mut self, samples: &[i16], fast_forward: bool) {
+        if self.out_rate <= 0.0 {
+            return;
+        }
+        self.queue
+            .extend(samples.as_chunks::<2>().0.iter().map(|&[l, r]| (l, r)));
+        // A stopped device or fast-forward must not leave a quarter
+        // second of old sound for the next callback. While pacing, keep
+        // the extra frame that makes the producer wait.
+        let cap = if fast_forward || !self.active() {
+            self.target()
+        } else {
+            self.target() * 4
+        };
+        let excess = self.queue.len().saturating_sub(cap);
+        if excess != 0 {
+            self.queue.drain(..excess);
+            self.phase = 0.0;
+        }
+    }
+
     /// Linear-interpolated resampling with +/-0.5% dynamic rate control.
     fn read(&mut self, out: &mut [i16]) -> usize {
-        self.last_read = Some(Instant::now());
         if self.out_rate <= 0.0 {
             return 0;
         }
+        self.last_read = Some(Instant::now());
         let target = self.target().max(1) as f64;
         let fill = (self.queue.len() as f64 - target) / target;
         let step = self.in_rate / self.out_rate * (1.0 + 0.005 * fill.clamp(-1.0, 1.0) + self.bias);
@@ -189,6 +216,15 @@ struct Shared {
     /// Battery RAM came from a netplay host, so it is not written over this
     /// device's save until a local state replaces it.
     sram_borrowed: AtomicBool,
+}
+
+impl Shared {
+    // Called with the machine locked. The producer enqueues a completed
+    // frame under the same lock, so it cannot post old PCM after a load.
+    fn discard_audio(&self) {
+        lock(&self.audio).discard();
+        self.audio_cv.notify_all();
+    }
 }
 
 struct Net {
@@ -329,8 +365,12 @@ impl Player {
     }
 
     pub fn set_fast_forward(&self, on: bool) {
-        self.shared.fast_forward.store(on, Relaxed);
-        let _a = lock(&self.shared.audio);
+        // Netplay ignores fast-forward, including the transition back.
+        let offline = !self.net_active();
+        let mut audio = lock(&self.shared.audio);
+        if self.shared.fast_forward.swap(on, Relaxed) && !on && offline {
+            audio.discard();
+        }
         self.shared.audio_cv.notify_all();
     }
 
@@ -408,7 +448,13 @@ impl Player {
 
     /// Output rate of the host audio device (0 disables audio pacing).
     pub fn set_audio_rate(&self, rate: u32) {
-        lock(&self.shared.audio).out_rate = rate as f64;
+        let mut audio = lock(&self.shared.audio);
+        audio.out_rate = rate as f64;
+        if rate == 0 {
+            audio.discard();
+            audio.last_read = None;
+            self.shared.audio_cv.notify_all();
+        }
     }
 
     /// Fill interleaved stereo `out` at the device rate; returns frames written.
@@ -488,6 +534,7 @@ impl Player {
         self.with_machine(|m| {
             if !self.net_active() {
                 m.reset();
+                self.shared.discard_audio();
             }
         });
     }
@@ -515,6 +562,7 @@ impl Player {
             if self.net_active() || !m.load_state(guest.unwrap_or(data)) {
                 return false;
             }
+            self.shared.discard_audio();
             self.shared.sram_borrowed.store(guest.is_some(), Relaxed);
             true
         })
@@ -737,6 +785,7 @@ fn net_frame(
     let was_guest = s.adopted_host_state();
     s.poll(m);
     if !was_guest && s.adopted_host_state() {
+        sh.discard_audio();
         sh.sram_borrowed.store(true, Relaxed);
     }
     match s.phase() {
@@ -799,7 +848,7 @@ fn emulate(sh: &Shared) {
         let n = sh.frames.load(Relaxed) + 1;
         let publish = n.is_multiple_of(sh.frameskip.load(Relaxed) as u64 + 1);
         let mut netplay = false;
-        let (audio, w, h) = {
+        let (w, h, ff) = {
             let mut m = lock(&sh.machine);
             m.recycle_audio(std::mem::take(&mut samples));
             let audio = match net_frame(sh, &mut m, &users, ptr, publish) {
@@ -838,7 +887,11 @@ fn emulate(sh: &Shared) {
                 }));
                 IN_FRAME.with(|c| c.set(std::ptr::null()));
             });
-            (audio, w, h)
+            let mut a = lock(&sh.audio);
+            let ff = sh.fast_forward.load(Relaxed) && !netplay;
+            a.enqueue(&audio, ff);
+            samples = audio;
+            (w, h, ff)
         };
         {
             let mut v = lock(&sh.video);
@@ -850,17 +903,11 @@ fn emulate(sh: &Shared) {
             sh.video_cv.notify_all();
         }
         sh.busy_ns.store(start.elapsed().as_nanos() as u64, Relaxed);
-        let ff = sh.fast_forward.load(Relaxed) && !netplay;
-        let mut a = lock(&sh.audio);
-        let cap = a.target() * 4;
-        a.queue
-            .extend(audio.as_chunks::<2>().0.iter().map(|&[l, r]| (l, r)));
-        samples = audio;
-        let excess = a.queue.len().saturating_sub(cap);
-        a.queue.drain(..excess);
         if ff {
             continue;
         }
+        // Never wait for the device while holding the machine lock.
+        let mut a = lock(&sh.audio);
         if a.active() {
             while a.queue.len() > a.target() && a.active() && !quit(sh) {
                 a = sh

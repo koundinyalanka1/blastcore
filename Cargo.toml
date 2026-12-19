@@ -31,3 +31,7 @@ panic = "unwind"
 panic = "unwind"
 
 [dependencies]
+
+[[example]]
+name = "player_audio"
+required-features = ["player"]
