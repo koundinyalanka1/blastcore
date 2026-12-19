@@ -15,6 +15,7 @@
  * TSV of script frame and both durations in ms in place of the summary.
  * AV_SYNC=1 emits TSV clock, throughput and callback checks over both
  * passes with an optional PAIR. Run on a fixed-region game without skips.
+ * AV_ROWS=path records both clocks per timed frame in a new TSV with AV_SYNC.
  * Optional, outside the baseline.
  */
 #include <dlfcn.h>
@@ -142,7 +143,7 @@ struct audit {
     double *cost, *cpu_cost;
 };
 
-static int audit_runs(struct core *cores, unsigned count, int frames) {
+static int audit_runs(struct core *cores, unsigned count, int frames, const char *path) {
     struct audit stats[2] = {0};
     for (unsigned k = 0; k < count; k++) {
         struct av_info av = {0};
@@ -190,6 +191,22 @@ static int audit_runs(struct core *cores, unsigned count, int frames) {
         }
     }
 
+    /* Keep both clocks paired by frame. All logging follows the timed
+     * runs and precedes the independent percentile sorts. */
+    if (path && *path) {
+        FILE *rows = fopen(path, "wx");
+        if (!rows) { perror(path); return 2; }
+        fprintf(rows, "frame\tcore\twall_ms\tcpu_ms\n");
+        for (int i = 0; i < frames; i++)
+            for (unsigned k = 0; k < count; k++)
+                fprintf(rows, "%u\t%u\t%.7f\t%.7f\n", (unsigned)frames + (unsigned)i, k + 1,
+                        stats[k].cost[i], stats[k].cpu_cost[i]);
+        bool failed = ferror(rows);
+        if (fclose(rows) || failed) {
+            fprintf(stderr, "could not write frame costs to %s\n", path);
+            return 2;
+        }
+    }
     int failed = 0;
     puts("core\tframes\ttimed\ttarget_fps\twall_fps\tcpu_fps\tp95_ms\tp99_ms\tover_budget"
          "\tsample_hz\tsamples\tend_ms\tpeak_ms\tmissing_audio\tbad_video\tno_poll"
@@ -286,6 +303,10 @@ int main(int argc, char **argv) {
     const char *pair = getenv("PAIR");
     bool trace = getenv("FRAME_TIMES") && !strcmp(getenv("FRAME_TIMES"), "1");
     bool audit = getenv("AV_SYNC") && !strcmp(getenv("AV_SYNC"), "1");
+    const char *rows = getenv("AV_ROWS");
+    if (!audit && rows && *rows) {
+        fprintf(stderr, "AV_ROWS requires AV_SYNC\n"); return 2;
+    }
     if (audit && trace) { fprintf(stderr, "choose AV_SYNC or FRAME_TIMES\n"); return 2; }
     if (trace && (!pair || !*pair)) {
         fprintf(stderr, "FRAME_TIMES requires PAIR\n");
@@ -304,7 +325,7 @@ int main(int argc, char **argv) {
     if (audit) {
         struct core cores[2] = {c};
         if (pair && *pair) cores[1] = open_core(pair, &game, c.run);
-        return audit_runs(cores, pair && *pair ? 2 : 1, frames);
+        return audit_runs(cores, pair && *pair ? 2 : 1, frames, rows);
     }
     if (pair && *pair) {
         struct core other = open_core(pair, &game, c.run);

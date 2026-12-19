@@ -495,6 +495,23 @@ scheduling can inflate elapsed time. The two clocks have different
 resolution and the CPU measurement includes the inner wall-clock reads,
 so an occasional call can exceed only the CPU budget.
 
+To check whether the same script frames miss their deadlines across
+builds, use `AV_ROWS` with `AV_SYNC=1`. Repeat with the libraries
+swapped to check for an order effect.
+
+```sh
+FMT=rgb565 AV_SYNC=1 AV_ROWS=target/frames.tsv PAIR=target/previous.so \
+  target/core_bench target/release/libblastcore.so rom.bin 9000 \
+  >target/summary.tsv
+```
+
+The extra TSV pairs `wall_ms` and `cpu_ms` for each
+timed call. Frame numbers start at zero on boot, so the example records
+9,000 through 17,999. Core 1 is the positional library and core 2 is
+`PAIR`. The harness writes these rows after timing and keeps the summary
+on standard output. Compare each duration with `1000 / target_fps` from
+the corresponding core. Use a fresh path for each run. An existing file causes an error.
+
 The Rust test
 replays a save with and without a controller press and compares the first
 changed frame of the test image and PSG sound. Clock checks alone cannot

@@ -412,6 +412,81 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Paired FPS and clock checks at `e89df29` (M14k)
+
+`cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o "$bench"`
+and `FMT=rgb565 AV_SYNC=1 PAIR="$peer" taskset -c 2 "$bench" "$primary" "$game" "$frames"`
+compared Blastcore and GPGX `51348f6` in both library orders. The first
+32 cartridges used 900 warmup and 900 timed frames each, the remaining
+295 used 600 and 600. The two cores also alternated which ran first
+on each frame. The table shows median uncapped elapsed FPS across
+games on a shared x86-64 Linux host. A win requires higher FPS in
+both passes. The final column also requires fewer ARM64 instructions
+in the separate 36-frame RGB565 measurement.
+
+| System | Blastcore 1 | GPGX 1 | Blastcore 2 | GPGX 2 | Wins | Wins plus ARM64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 740 | 623 | 692 | 689 | 67/112 | 66/112 |
+| Master System | 3,444 | 2,383 | 3,254 | 2,465 | 96/115 | 95/115 |
+| Game Gear | 3,554 | 2,917 | 2,745 | 2,341 | 39/50 | 34/50 |
+| SG-1000 | 3,113 | 2,394 | 3,609 | 2,394 | 45/50 | 42/50 |
+| All | 2,310 | 1,683 | 2,164 | 1,620 | 247/327 | 237/327 |
+
+Of 327 games, 49 switched winner and 31 lost both passes. On process
+CPU time Blastcore won both passes in 251 games. Rick Dangerous 2,
+Error Rush, Mega Cheril Perils and Waimanu repeatedly lagged on both
+clocks. Master System Sonic Blast (Brazil) led 3,316 to 2,496 and
+4,119 to 3,041 FPS. Cross-session changes in elapsed time can include
+other work on the VM, so only compare the cores within a pair.
+
+Of 205,800 timed calls per build per pass, Blastcore missed 993 then
+1,269 frame deadlines. Of those, 387 then 664 also exceeded the CPU
+budget. Genesis accounted for 766 then 987 elapsed misses. In eight
+separate runs of 9,000 warmup plus 9,000 timed frames, Virtua Racing
+missed 770 deadlines, including 462 also late on CPU time. Genesis
+Sonic 2 missed 130, including 54 also late on CPU time. These are
+real misses in the test environment. Average throughput alone does
+not establish consistent delivery.
+
+All 823,200 paired Blastcore calls and 144,000 extended calls delivered
+picture, audio and input callbacks. Peak cumulative audio clock error
+was 0.0214272 ms. All eight extended runs ended within 0.005364 ms of
+the expected duration. **Not run** on a phone or TV. These checks
+stop at the core callbacks, before host resampling and device output.
+
+`bash scripts/check-mobile.sh` passed Android API 24 on arm64-v8a,
+armeabi-v7a and x86_64 and the host C smoke test. The standalone
+benchmark kit compared against `3e44ccf` includes the three ABI pairs
+and the timing harness. Its SHA-256 manifest verified. iOS **not run**
+because this host lacks Xcode.
+
+#### Rechecking late frames
+
+A separate pair of runs used the two Blastcore revisions and the
+same 9,000 plus 9,000 script. Recording both clocks by frame before
+sorting for percentiles made it possible to compare repeated misses.
+Use `AV_ROWS=target/first.tsv AV_SYNC=1` with the paired command above,
+then reverse the libraries and use a new file. The initial local probe
+sent those same rows to standard error, which also carries GPGX logs.
+The checked-in harness writes a dedicated TSV after timing. A 120-frame
+Genesis tones check with one core and both pair orders reproduced the
+summary FPS, p99 and deadline counts from the individual rows. A missing
+`AV_SYNC` or an occupied path returned 2 and left existing data intact.
+
+| Game | Build | FPS 1 / 2 | Elapsed misses 1 / 2 | CPU misses 1 / 2 | Repeated elapsed / CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Sonic 2 | `3e44ccf` | 287 / 367 | 310 / 217 | 160 / 119 | 9 / 2 |
+| Sonic 2 | `e89df29` | 286 / 375 | 314 / 194 | 162 / 95 | 10 / 5 |
+| Virtua Racing | `3e44ccf` | 183 / 190 | 407 / 388 | 205 / 155 | 14 / 2 |
+| Virtua Racing | `e89df29` | 190 / 192 | 401 / 407 | 175 / 167 | 20 / 1 |
+
+Sonic 2 frames 10,850, 11,356 and 14,782 and Virtua Racing frame
+17,522 exceeded the CPU budget in both new runs and neither old one.
+Picture, input and audio callback counts, sample totals and audio
+clock errors agreed across builds. Miss counts changed direction
+between runs for each game. The results do not show a consistent
+improvement in frame deadlines.
+
 ### 2026-12-19 · ARM palettes, Genesis line timing and YM2413 silence (M14k)
 
 - The little-endian ARMv7 Linux and Android builds read the OS hardware
