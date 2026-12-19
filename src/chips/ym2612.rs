@@ -236,6 +236,10 @@ struct Ch {
     // Derived from the envelopes and registers, never serialized. Tremolo
     // only increases attenuation, so even a keyed channel can be silent.
     levels: [u16; 4],
+    // Held tremolo contribution for this channel and the attenuations
+    // sampled by the four operators. Derived, like levels.
+    am: u16,
+    active_levels: [u16; 4],
     silent: bool,
     running: bool,
     // All four envelope periods are powers of two. Once a tick has
@@ -245,6 +249,22 @@ struct Ch {
 }
 
 impl Ch {
+    fn refresh_am(&mut self, wave: u8) {
+        self.am = u16::from(wave) >> AM_SHIFT[self.ams as usize & 3];
+        self.refresh_active();
+    }
+
+    fn refresh_active(&mut self) {
+        self.active_levels = self.levels;
+        if self.am != 0 {
+            for (level, op) in self.active_levels.iter_mut().zip(&self.ops) {
+                if op.am {
+                    *level += self.am;
+                }
+            }
+        }
+    }
+
     fn refresh_levels(&mut self) {
         self.levels = self.ops.map(|o| o.att + (u16::from(o.tl) << 3));
         if self.ops.iter().any(|o| o.ssg & 8 != 0) {
@@ -254,6 +274,7 @@ impl Ch {
                 }
             }
         }
+        self.refresh_active();
         self.silent = self.levels.iter().all(|&att| att >= 0x340);
         self.running = self.ops.iter().any(|o| o.eg != Eg::Off);
         self.eg_mask = if self.running { 0 } else { u32::MAX };
@@ -306,6 +327,7 @@ pub struct Ym2612 {
     /// increments for unmodulated channels. All are derived, never saved.
     active_incs: [[u32; 4]; 6],
     pm_step: u8,
+    am_wave: u8,
 }
 
 impl Default for Ym2612 {
@@ -347,6 +369,7 @@ impl Ym2612 {
             ssg_on: false,
             active_incs: [[0; 4]; 6],
             pm_step: 0,
+            am_wave: 126,
         };
         y.reset();
         y
@@ -366,6 +389,8 @@ impl Ym2612 {
         self.lfo_freq = 0;
         self.lfo_cnt = 0;
         self.lfo_step = 0;
+        self.am_wave = 126;
+        self.pm_step = 0;
         self.ta = 0;
         self.tb = 0;
         self.ta_cnt = 1024;
@@ -525,6 +550,9 @@ impl Ym2612 {
                     }
                     _ => o.ssg = v & 15,
                 }
+                if r & 0xf0 == 0x60 {
+                    self.ch[c + part * 3].refresh_active();
+                }
                 if matches!(r & 0xf0, 0x40 | 0x90) {
                     self.ch[c + part * 3].refresh_levels();
                 }
@@ -554,6 +582,7 @@ impl Ym2612 {
                         ch.left = v & 0x80 != 0;
                         ch.right = v & 0x40 != 0;
                         ch.ams = (v >> 4) & 3;
+                        ch.refresh_am(self.am_wave);
                         if ch.pms != v & 7 {
                             ch.pms = v & 7;
                             self.freq_stale |= 1 << (c + part * 3);
@@ -834,8 +863,16 @@ impl Ym2612 {
         }
 
         // Hardware AM waveform: 126 -> 0 -> 126 (held at 126 when LFO is off).
-        let s = self.lfo_step as u32;
+        let s = self.lfo_step;
         let am_wave = if s < 64 { (s ^ 63) << 1 } else { (s & 63) << 1 };
+        if self.am_wave != am_wave {
+            self.am_wave = am_wave;
+            for ch in &mut self.ch {
+                if ch.ams != 0 {
+                    ch.refresh_am(am_wave);
+                }
+            }
+        }
         let pm_step = self.lfo_step >> 2;
         if pm_step != self.pm_step {
             self.pm_step = pm_step;
@@ -862,7 +899,7 @@ impl Ym2612 {
                 r += 4;
                 continue;
             } else {
-                self.channel(t, c, am_wave)
+                self.channel(t, c)
             };
             let o = out.clamp(-8192, 8191) >> 5;
             // In each sample's four output cycles, the Model 1 YM2612 drives a
@@ -975,9 +1012,8 @@ impl Ym2612 {
         });
     }
 
-    fn channel(&mut self, t: &Tables, c: usize, am_wave: u32) -> i32 {
+    fn channel(&mut self, t: &Tables, c: usize) -> i32 {
         let ch = &self.ch[c];
-        let am = am_wave >> AM_SHIFT[ch.ams as usize & 3];
 
         // OP1 (slot 0) feedback: NOT shifted by >> 1 in op_calc1.
         let fb = if ch.fb != 0 {
@@ -987,14 +1023,14 @@ impl Ym2612 {
         };
 
         let (out1, mem, out) = match ch.alg {
-            0 => Self::outputs::<0>(t, ch, am, fb),
-            1 => Self::outputs::<1>(t, ch, am, fb),
-            2 => Self::outputs::<2>(t, ch, am, fb),
-            3 => Self::outputs::<3>(t, ch, am, fb),
-            4 => Self::outputs::<4>(t, ch, am, fb),
-            5 => Self::outputs::<5>(t, ch, am, fb),
-            6 => Self::outputs::<6>(t, ch, am, fb),
-            _ => Self::outputs::<7>(t, ch, am, fb),
+            0 => Self::outputs::<0>(t, ch, fb),
+            1 => Self::outputs::<1>(t, ch, fb),
+            2 => Self::outputs::<2>(t, ch, fb),
+            3 => Self::outputs::<3>(t, ch, fb),
+            4 => Self::outputs::<4>(t, ch, fb),
+            5 => Self::outputs::<5>(t, ch, fb),
+            6 => Self::outputs::<6>(t, ch, fb),
+            _ => Self::outputs::<7>(t, ch, fb),
         };
 
         let ch = &mut self.ch[c];
@@ -1003,19 +1039,14 @@ impl Ym2612 {
         out
     }
 
-    /// The operators' outputs of a channel with algorithm `ALG`, tremolo
-    /// `am` and OP1 feedback `fb`: OP1's output, the next MEM value and the
+    /// The operators' outputs of a channel with algorithm `ALG`
+    /// and OP1 feedback `fb`: OP1's output, the next MEM value and the
     /// channel's output.
     #[inline(always)]
-    fn outputs<const ALG: u8>(t: &Tables, ch: &Ch, am: u32, fb: i32) -> (i32, i32, i32) {
+    fn outputs<const ALG: u8>(t: &Tables, ch: &Ch, fb: i32) -> (i32, i32, i32) {
         let eval = |slot: usize, phase_mod: i32, carrier: bool| -> i32 {
-            let o = &ch.ops[slot];
             let phase_out = (ch.phases[slot] >> 10).wrapping_add(phase_mod as u32);
-            let v = Self::op_out_with(
-                t,
-                phase_out,
-                u32::from(ch.levels[slot]) + am * u32::from(o.am),
-            );
+            let v = Self::op_out_with(t, phase_out, u32::from(ch.active_levels[slot]));
             if carrier { v & CARRIER_MASK } else { v }
         };
 
@@ -1383,12 +1414,24 @@ mod tests {
             y.write(part + 1, (r >> 16) as u8);
             // The vibrato step of the sample, which the LFO advances after.
             let pm_step = (y.lfo_step >> 2) as usize & 31;
+            let wave = 2
+                * (if y.lfo_step < 64 {
+                    63 - y.lfo_step
+                } else {
+                    y.lfo_step - 64
+                });
             let phases: [[u32; 4]; 6] = std::array::from_fn(|c| y.ch[c].phases);
             y.clock();
             for c in 0..6 {
                 let ch = &y.ch[c];
                 let mut silent = true;
-                for (o, level) in ch.ops.iter().zip(ch.levels) {
+                for ((o, level), active) in ch.ops.iter().zip(ch.levels).zip(ch.active_levels) {
+                    let am = if o.am {
+                        u16::from(wave) >> AM_SHIFT[ch.ams as usize]
+                    } else {
+                        0
+                    };
+                    assert_eq!(active, level + am);
                     let inverted = o.ssg & 8 != 0 && o.eg.active() && o.ssgn != o.ssg & 4;
                     let att = if inverted {
                         (0x600 - o.att) & 1023

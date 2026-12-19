@@ -447,6 +447,20 @@ FMT=rgb565 CPU_TIME=1 PAIR=target/before.so \
   target/core_bench target/release/libblastcore.so rom.bin 1200
 ```
 
+For isolated spikes, set `FRAME_TIMES=1` with `PAIR` to write a TSV
+after timing ends. The columns give the zero-based controller script
+frame, first library time in milliseconds and second library time in
+milliseconds. A 900-frame warmup produces rows 900 through 1799. Compare
+the same frame across several runs and both library orders to distinguish
+repeatable slow scenes from individual scheduling delays. Swap the two
+time columns when reversing library order. Use the ordinary `DETAIL=1`
+summary as well to see the full tail, including intermittent stalls.
+
+```sh
+FRAME_TIMES=1 CPU_TIME=1 PAIR=target/release/libblastcore.so \
+  target/core_bench target/before.so rom.bin 900 >target/frames.tsv
+```
+
 ### Paired timing on an Android test device
 
 Build the optional harness for the phone's ABI. This example uses Linux,

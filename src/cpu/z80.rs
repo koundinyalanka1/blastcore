@@ -13,6 +13,14 @@ pub trait Z80Bus {
     fn read_arg(&mut self, addr: u16) -> u8 {
         self.read(addr)
     }
+    /// Little-endian operand and data reads, in bus order. A mapper
+    /// may combine them only when both addresses have no side effects.
+    fn read_arg16(&mut self, addr: u16) -> u16 {
+        u16::from_le_bytes([self.read_arg(addr), self.read_arg(addr.wrapping_add(1))])
+    }
+    fn read_data16(&mut self, addr: u16) -> u16 {
+        u16::from_le_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
+    }
     fn write(&mut self, addr: u16, value: u8);
     fn input(&mut self, port: u16) -> u8;
     fn output(&mut self, port: u16, value: u8);
@@ -323,9 +331,9 @@ impl Z80 {
     }
 
     fn fetch16<B: Z80Bus>(&mut self, bus: &mut B) -> u16 {
-        let lo = self.fetch(bus);
-        let hi = self.fetch(bus);
-        u16::from_le_bytes([lo, hi])
+        let value = bus.read_arg16(self.pc);
+        self.pc = self.pc.wrapping_add(2);
+        value
     }
 
     /// A taken `JR` or `DJNZ`, its displacement `d` fetched.
@@ -340,7 +348,7 @@ impl Z80 {
     }
 
     fn read16<B: Z80Bus>(bus: &mut B, a: u16) -> u16 {
-        u16::from_le_bytes([bus.read(a), bus.read(a.wrapping_add(1))])
+        bus.read_data16(a)
     }
 
     fn write16<B: Z80Bus>(bus: &mut B, a: u16, v: u16) {

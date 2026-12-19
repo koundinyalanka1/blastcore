@@ -53,6 +53,32 @@ impl DcBlock {
         (out[0], out[1])
     }
 
+    /// Apply a run of identical samples. Only the first has an input
+    /// delta. Mono with matching histories needs one decay per sample.
+    pub(crate) fn repeat(&mut self, l: i32, r: i32, count: u32, audio: &mut Vec<i16>) {
+        debug_assert!(count > 0);
+        let (a, b) = self.output(l, r);
+        audio.extend_from_slice(&[a, b]);
+        if self.bypass {
+            for _ in 1..count {
+                audio.extend_from_slice(&[a, b]);
+            }
+        } else if self.level[0] == self.level[1] {
+            let mut level = self.level[0];
+            for _ in 1..count {
+                level = level.wrapping_sub(level.wrapping_mul(self.leak) >> 16);
+                let sample = (level >> 16).clamp(-32768, 32767) as i16;
+                audio.extend_from_slice(&[sample, sample]);
+            }
+            self.level = [level; 2];
+        } else {
+            for _ in 1..count {
+                let (a, b) = self.output(l, r);
+                audio.extend_from_slice(&[a, b]);
+            }
+        }
+    }
+
     /// Forget the signal history (power-on and reset).
     pub fn clear(&mut self) {
         self.last = [0; 2];
@@ -112,6 +138,33 @@ mod tests {
         let mut f = DcBlock::new(rate);
         f.bypass = true;
         assert_eq!(f.output(40_000, -5), (32767, -5));
+    }
+
+    #[test]
+    fn repeated_samples_preserve_stereo_and_filter_history() {
+        for bypass in [false, true] {
+            let mut batched = DcBlock::new(44_744);
+            batched.bypass = bypass;
+            let mut scalar = batched;
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            for (l, r, n) in [
+                (5000, 5000, 1),
+                (5000, 5000, 1000),
+                (i32::MIN, i32::MIN, 50),
+                (40000, -40000, 37),
+                (0, 0, 512),
+            ] {
+                batched.repeat(l, r, n, &mut got);
+                for _ in 0..n {
+                    let (a, b) = scalar.output(l, r);
+                    expected.extend_from_slice(&[a, b]);
+                }
+                assert_eq!(got, expected);
+                assert_eq!(batched.last, scalar.last);
+                assert_eq!(batched.level, scalar.level);
+            }
+        }
     }
 
     #[test]

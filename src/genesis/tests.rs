@@ -572,6 +572,36 @@ fn states_round_trip_and_reject_trailing_bytes() {
 }
 
 #[test]
+fn batched_sound_matches_scanline_mixing_at_bus_boundaries() {
+    let mut batch = Genesis::new(SMOKE, None).unwrap();
+    let mut lines = Genesis::new(SMOKE, None).unwrap();
+    for k in 0..317 {
+        for g in [&mut batch, &mut lines] {
+            g.hw.frame_mclk = k * LINE_MCLK;
+            // Include commands just before, at and beyond the line boundary.
+            g.hw.line_cycle = [0, YM_DIV, LINE_MCLK - 1, LINE_MCLK, LINE_MCLK + 31][k as usize % 5];
+            if k % 3 == 0 {
+                g.hw.z80_area_write(0xa0_4000, 0x2b, false);
+                g.hw.z80_area_write(0xa0_4001, 0x80, false);
+                g.hw.z80_area_write(0xa0_4000, 0x2a, false);
+                g.hw.z80_area_write(0xa0_4001, (k * 11) as u8, false);
+            }
+            if k % 5 == 0 {
+                let v = [0x87, 0x03, 0x90, 0xe4, 0xf3, 0x9f][(k / 5) as usize % 6];
+                g.hw.vdp_write(0xc0_0011, v, true, false);
+            }
+        }
+        let t = (k + 1) * LINE_MCLK;
+        lines.mix_audio(t);
+        if ((k + 1) as usize).is_multiple_of(MIX_LINES) || k == 316 {
+            batch.mix_audio(t);
+            assert_eq!(batch.audio, lines.audio);
+            assert!(batch.save_state() == lines.save_state(), "line {k}");
+        }
+    }
+}
+
+#[test]
 fn sound_chips_run_to_each_access() {
     // A DAC stream written twice a line keeps both values, and a YM2612
     // write takes effect at the sample that starts at or after it.

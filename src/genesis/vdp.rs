@@ -1191,11 +1191,37 @@ impl Vdp {
             self.sh_colors[64] = bg;
             self.sh_colors[128] = self.palette[1024 + i];
             let t = layer_tables();
-            for x in 0..w {
-                let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
-                let c = t.sh_merge[(t.sh_bg[pb << 7 | pa] as usize) << 7 | ps] as usize;
-                frame[x] = self.sh_colors[c];
-                tags[x] = t.sh_tag[c];
+            // On 32-bit ARM without guaranteed NEON, a single lookup
+            // pass also wins here. Other builds can vectorize the planes.
+            if cfg!(target_arch = "arm") {
+                for x in 0..w {
+                    let (pa, pb, ps) = (a[x] as usize, b[x] as usize, s[x] as usize);
+                    let c = t.sh_merge[(t.sh_bg[pb << 7 | pa] as usize) << 7 | ps] as usize;
+                    frame[x] = self.sh_colors[c];
+                    tags[x] = t.sh_tag[c];
+                }
+            } else {
+                // Without a sprite either plane's priority bit selects
+                // normal intensity, even on a transparent pixel. Compute
+                // these independently before applying the sprite operators.
+                for x in 0..w {
+                    tags[x] = sh_planes(a[x], b[x]);
+                }
+                for (i, group) in s[..w].as_chunks::<8>().0.iter().enumerate() {
+                    if u64::from_ne_bytes(*group) == 0 {
+                        continue;
+                    }
+                    for (offset, &ps) in group.iter().enumerate() {
+                        let x = i * 8 + offset;
+                        let bg = t.sh_bg[(b[x] as usize) << 7 | a[x] as usize];
+                        tags[x] = t.sh_merge[(bg as usize) << 7 | ps as usize];
+                    }
+                }
+                for (pixel, tag) in frame.iter_mut().zip(tags.iter_mut()) {
+                    let c = *tag as usize;
+                    *pixel = self.sh_colors[c];
+                    *tag = t.sh_tag[c];
+                }
             }
         }
         if blank_left {
@@ -1946,6 +1972,11 @@ fn layer_tables() -> &'static LayerTables {
     &TABLES
 }
 
+#[inline(always)]
+const fn sh_planes(a: u8, b: u8) -> u8 {
+    (over(a, b) & 63) | ((a | b) & 0x40)
+}
+
 /// GPGX `make_lut_bg_ste`: the front plane pixel, with d7 set when either
 /// plane pixel has priority (the background is then not shadowed).
 const fn sh_bg(bx: u8, ax: u8) -> u8 {
@@ -2143,6 +2174,9 @@ mod sh_tests {
                     assert_eq!(top, chain(s, a, b), "s={s:02x} a={a:02x} b={b:02x}");
                 }
                 let bg = sh_bg(s, a);
+                let plain = super::sh_planes(a, s);
+                assert_eq!(plain, sh_merge(bg, 0));
+                assert_eq!(plain ^ 0x40, t.sh_tag[plain as usize]);
                 assert_eq!(t.sh_bg[(s as usize) << 7 | a as usize], bg);
                 for p in 0..0x80u8 {
                     assert_eq!(t.sh_merge[(bg as usize) << 7 | p as usize], sh_merge(bg, p));

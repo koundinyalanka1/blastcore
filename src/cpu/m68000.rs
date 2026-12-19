@@ -712,10 +712,17 @@ impl M68000 {
     /// Whether the next `step` decodes an instruction (rather than taking an
     /// interrupt or idling).
     pub fn next_is_instruction(&self) -> bool {
-        let level = self.ipl & 7;
-        let edge7 = level == 7 && self.ipl_prev != 7;
+        self.can_execute(self.ipl & 7)
+    }
+
+    /// Check the level the scheduler already sampled. IPL zero cannot
+    /// interrupt even if the previous instruction unmasked all levels.
+    #[inline(always)]
+    pub(crate) fn can_execute(&self, level: u8) -> bool {
+        debug_assert_eq!(level, self.ipl & 7);
         !(self.halted | self.trace_pending | self.stopped)
-            && !(level > ((self.sr >> 8) & 7) as u8 || edge7)
+            && (level == 0
+                || (level <= ((self.sr >> 8) & 7) as u8 && (level != 7 || self.ipl_prev == 7)))
     }
 
     /// Whether `step` would only idle for 4 cycles (halted, or stopped with no

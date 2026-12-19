@@ -56,7 +56,7 @@ const STATE_MAGIC_0D: &[u8; 8] = b"SMGEN\x00\x00\x0d";
 const STATE_MAGIC_0C: &[u8; 8] = b"SMGEN\x00\x00\x0c";
 
 /// The YM2612 and the PSG run to each CPU access of either chip, as GPGX's
-/// `fm_update` and `psg_update` do, and to the end of every line. A YM2612
+/// `fm_update` and `psg_update` do, and to each mixing boundary. A YM2612
 /// sample starts every `YM_DIV` and a PSG tick comes every `PSG_DIV` master
 /// clocks, counted from power-on; an access affects the samples and ticks
 /// from its time on. An output sample is mixed once both chips have passed
@@ -77,8 +77,12 @@ struct SoundClock {
     psg_out: VecDeque<(i32, i32)>,
 }
 
-/// Samples a chip can be ahead of the other: a line holds fewer than four.
+/// Samples a chip can be ahead of the other at a frame boundary.
+/// Also fixes the size of the sound queues in a save state.
 const SOUND_QUEUE: usize = 8;
+/// Without CD audio, amortize mixer setup over 16 lines (54–55 samples).
+const MIX_LINES: usize = 16;
+const MIX_CAPACITY: usize = MIX_LINES * 4;
 
 impl SoundClock {
     fn new() -> Self {
@@ -88,8 +92,8 @@ impl SoundClock {
             psg_end: YM_DIV,
             psg_blip: Blip::new(),
             fm_delay: Delay::new(),
-            ym_out: VecDeque::with_capacity(SOUND_QUEUE),
-            psg_out: VecDeque::with_capacity(SOUND_QUEUE),
+            ym_out: VecDeque::with_capacity(MIX_CAPACITY),
+            psg_out: VecDeque::with_capacity(MIX_CAPACITY),
         }
     }
 
@@ -731,8 +735,9 @@ impl Hw {
                 // just past the frame end must not render the next frame's
                 // first sample.
                 if a & 1 != 0 {
-                    self.ym_to(self.ym_time(z80));
-                    self.ym_busy = (self.ym_time(z80).div_ceil(YM_CLK) + 32) * YM_CLK;
+                    let t = self.ym_time(z80);
+                    self.ym_to(t);
+                    self.ym_busy = (t.div_ceil(YM_CLK) + 32) * YM_CLK;
                 }
                 self.ym.write((a & 3) as u8, v)
             }
@@ -1608,7 +1613,7 @@ impl Genesis {
         self.cpu.ipl = ipl;
         loop {
             debug_assert_eq!(ipl, self.hw.vdp.ipl());
-            if !self.cpu.next_is_instruction() {
+            if !self.cpu.can_execute(ipl) {
                 return None;
             }
             #[cfg(feature = "trace")]
@@ -1953,7 +1958,15 @@ impl Genesis {
             if let Some(s) = &mut self.hw.scd {
                 s.end_line(LINE_MCLK);
             }
-            self.mix_audio(self.hw.frame_mclk + LINE_MCLK);
+            // Sound reads, writes and resets always catch up to the bus
+            // time. Only the CD PCM and CD-DA sources need the line's
+            // current output before the next line runs.
+            if self.hw.scd.is_some()
+                || (k + 1).is_multiple_of(MIX_LINES)
+                || k + 1 == usize::from(total)
+            {
+                self.mix_audio(self.hw.frame_mclk + LINE_MCLK);
+            }
         }
         self.hw.vdp.background.end();
         #[cfg(feature = "gpgx-parity")]

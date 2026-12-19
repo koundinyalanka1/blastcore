@@ -1559,6 +1559,48 @@ fn skipped_frames_leave_the_machine_as_drawn_ones() {
 }
 
 #[test]
+fn sega_bank_writes_and_word_reads_match_the_full_decoder() {
+    for board in [Board::Sega, Board::Mapper(Mapper::SegaX), Board::Eeprom] {
+        for kb in [17, 48, 128] {
+            let mut m = with(
+                Model::MasterSystem,
+                &paged_rom(kb),
+                cart(Console::MasterSystem, board),
+            );
+            let h = &mut m.hw;
+            for control in [0, 1, 2, 3, 8, 0x10, 0x18, 0] {
+                h.write(0xfffc, control);
+                for (addr, value) in [
+                    (0xfffd, 7),
+                    (0xfffe, 2),
+                    (0xffff, 3),
+                    (0xffff, 3),
+                    (0xffff, 0xff),
+                    (0xfffe, 0),
+                    (0xfffd, 0),
+                ] {
+                    h.write(addr, value);
+                    assert_eq!(h.rom_map, h.rom_pages());
+                    for page in 0..64 {
+                        assert_eq!(h.read_map[page], h.page_source(page));
+                        for offset in [0, 0x3fe, 0x3ff] {
+                            let a = (page * 1024 + offset) as u16;
+                            let b = a.wrapping_add(1);
+                            let fetch = [h.read_arg(a), h.read_arg(b)];
+                            assert_eq!(h.read_arg16(a), u16::from_le_bytes(fetch));
+                            assert_eq!(h.bus, fetch[1]);
+                            let data = [h.read(a), h.read(b)];
+                            assert_eq!(h.read_data16(a), u16::from_le_bytes(data));
+                            assert_eq!(h.bus, data[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_read_map_matches_a_full_decode() {
     // A different byte at each ROM offset, so a wrong page shows.
     let rom: Vec<u8> = (0..0x4_0000u32)

@@ -11,7 +11,8 @@
  * the video-on pass. CPU_TIME=1 measures process CPU time instead of wall
  * time. FMT=rgb565 requests 16-bit video. PAIR=other.so compares the two
  * video-on passes in alternating order. DETAIL=1 also reports each core's
- * median, p95 and p99 in paired mode.
+ * median, p95 and p99 in paired mode. FRAME_TIMES=1 with PAIR produces a
+ * TSV of script frame and both durations in ms in place of the summary.
  * Optional, outside the baseline.
  */
 #include <dlfcn.h>
@@ -121,7 +122,7 @@ static void controls(unsigned i) {
 /* Alternate which core runs first for each frame, including the warmup.
  * Time only retro_run. Both cores receive the same input, including while
  * timing. The paired mode compares execution cost, not output accuracy. */
-static int compare_runs(struct core a, struct core b, int frames, bool detail) {
+static int compare_runs(struct core a, struct core b, int frames, bool detail, bool trace) {
     struct core cores[2] = {a, b};
     double total[2] = {0};
     double *times = detail ? calloc((size_t)frames, 2 * sizeof *times) : NULL;
@@ -145,6 +146,15 @@ static int compare_runs(struct core a, struct core b, int frames, bool detail) {
         fprintf(stderr, "invalid comparison: skipped frames or missing timing\n");
         free(times);
         return 1;
+    }
+    /* Write after measuring so that output cannot stall the next frame. */
+    if (trace) {
+        puts("frame\tfirst_ms\tsecond_ms");
+        for (int i = 0; i < frames; i++)
+            printf("%u\t%.7f\t%.7f\n", (unsigned)frames + (unsigned)i,
+                   times[i], times[(size_t)frames + i]);
+        free(times);
+        return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
     }
     printf("frames %d  first %.5f ms  second %.5f ms  change %+.2f%%  %s time",
            frames, total[0] * 1e3 / frames, total[1] * 1e3 / frames,
@@ -176,6 +186,12 @@ int main(int argc, char **argv) {
     if (getenv("CPU_TIME") && !strcmp(getenv("CPU_TIME"), "1"))
         bench_clock = CLOCK_PROCESS_CPUTIME_ID;
     bool detail = getenv("DETAIL") && !strcmp(getenv("DETAIL"), "1");
+    const char *pair = getenv("PAIR");
+    bool trace = getenv("FRAME_TIMES") && !strcmp(getenv("FRAME_TIMES"), "1");
+    if (trace && (!pair || !*pair)) {
+        fprintf(stderr, "FRAME_TIMES requires PAIR\n");
+        return 2;
+    }
     FILE *f = fopen(argv[2], "rb");
     if (!f) { perror(argv[2]); return 2; }
     fseek(f, 0, SEEK_END);
@@ -186,10 +202,9 @@ int main(int argc, char **argv) {
     fclose(f);
     struct game_info game = {argv[2], rom, (size_t)len, NULL};
     struct core c = open_core(argv[1], &game, NULL);
-    const char *pair = getenv("PAIR");
     if (pair && *pair) {
         struct core other = open_core(pair, &game, c.run);
-        return compare_runs(c, other, frames, detail);
+        return compare_runs(c, other, frames, detail || trace, trace);
     }
     double *times = detail ? calloc((size_t)frames, sizeof *times) : NULL;
     if (detail && !times) return 2;

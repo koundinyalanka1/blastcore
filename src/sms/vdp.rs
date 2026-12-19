@@ -523,7 +523,7 @@ impl Vdp {
             self.remap_key = Some(key);
         }
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
-        crate::palette::expand(line, &self.last_idx, &self.remap_lut);
+        crate::palette::expand_sms(line, &self.last_idx, &self.remap_lut);
     }
 
     /// The RGB colour of each palette index. Index 0x40 is the backdrop;

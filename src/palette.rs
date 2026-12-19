@@ -2,6 +2,56 @@
 //! indices 0..=63 with its backdrop at 0. The 8-bit VDPs also use 64 for
 //! the backdrop. Entries 0..=63 share their high byte (0xff or 0).
 
+/// The 8-bit systems use only 32 colours, plus index 64 for the
+/// backdrop. Two NEON tables per component suffice for the whole line.
+#[cfg_attr(target_arch = "arm", inline(always))]
+pub(crate) fn expand_sms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256]) {
+    debug_assert!(indices.iter().all(|&x| x < 32 || x == 64));
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        use std::arch::aarch64::*;
+
+        let dst: &mut [u32; 256] = frame.try_into().unwrap();
+        // SAFETY: NEON is enabled. The two interleaved loads read the
+        // first 32 palette entries. Both slices hold 16 complete chunks
+        // and the loads and stores allow unaligned addresses.
+        unsafe {
+            let p = lut.as_ptr();
+            let a = vld4q_u8(p.cast());
+            let b = vld4q_u8(p.add(16).cast());
+            let blue = uint8x16x2_t(a.0, b.0);
+            let green = uint8x16x2_t(a.1, b.1);
+            let red = uint8x16x2_t(a.2, b.2);
+            let [b, g, r, _] = lut[64].to_le_bytes().map(|v| vdupq_n_u8(v));
+            for (out, src) in dst
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(indices.as_chunks::<16>().0)
+            {
+                let x = vld1q_u8(src.as_ptr());
+                let pixels = uint8x16x4_t(
+                    vqtbx2q_u8(b, blue, x),
+                    vqtbx2q_u8(g, green, x),
+                    vqtbx2q_u8(r, red, x),
+                    a.3,
+                );
+                vst4q_u8(out.as_mut_ptr().cast(), pixels);
+            }
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    expand(frame, indices, lut);
+}
+
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "neon",
@@ -89,4 +139,15 @@ fn mega_drive_expansion_needs_only_the_first_64_colours() {
     let mut pixels = [0; 65];
     expand(&mut pixels, &indices, &lut);
     assert_eq!(pixels, indices.map(|i| lut[i as usize]));
+}
+
+#[cfg(test)]
+#[test]
+fn sms_expansion_preserves_every_colour_and_backdrop() {
+    let lut = std::array::from_fn(|i| i as u32 * 0x10001);
+    let indices = std::array::from_fn(|i| if i % 7 == 0 { 64 } else { (i & 31) as u8 });
+    let mut pixels = [0; 258];
+    expand_sms(&mut pixels[1..257], &indices, &lut);
+    assert_eq!(pixels[1..257], indices.map(|x| lut[x as usize]));
+    assert_eq!((pixels[0], pixels[257]), (0, 0));
 }

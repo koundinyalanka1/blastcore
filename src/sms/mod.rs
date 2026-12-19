@@ -207,6 +207,47 @@ impl Hw {
         self.remap();
     }
 
+    /// $FFFC bits 0-1 shift the Sega mapper's 16 KiB page numbers.
+    fn bank16(&self, value: u8) -> usize {
+        let pages = self.rom_kb.div_ceil(16);
+        let shift = match self.mapper {
+            Mapper::Sega if self.ram_ctrl & 3 != 0 => (4 - (self.ram_ctrl as usize & 3)) << 3,
+            _ => 0,
+        };
+        ((value as usize + shift) % pages) << 14
+    }
+
+    /// A Sega bank select changes at most one window. Control writes,
+    /// including EEPROM enable, still rebuild both maps in full.
+    fn select_bank(&mut self, bank: usize) {
+        let start = bank * 16;
+        let offset = self.bank16(self.banks[bank]);
+        // Page 0 stays fixed, so use the second page to detect aliases.
+        if self.rom_map[start + 1] == (offset + 1024) as u32 {
+            return;
+        }
+        let window = &mut self.rom_map[start..start + 16];
+        for (i, page) in window.iter_mut().enumerate() {
+            *page = (offset + (i << 10)) as u32;
+        }
+        if bank == 0 {
+            window[0] = 0;
+        }
+        // In an ordinary ROM window every byte is mapped. Keep the
+        // full per-page decode for patches, RAM overlays and short banks.
+        if self.board == Board::Sega
+            && self.rom_patches.is_empty()
+            && offset + 0x4000 <= self.rom.len()
+            && (bank != 2 || self.ram_ctrl & 8 == 0)
+        {
+            self.read_map[start..start + 16].copy_from_slice(window);
+        } else {
+            for page in start..start + 16 {
+                self.read_map[page] = self.page_source(page);
+            }
+        }
+    }
+
     /// The ROM offset of each 1 KiB page at $0000-$BFFF for the mapper and
     /// its registers, as GPGX's `mapper_reset` maps them.
     fn rom_pages(&self) -> [u32; 48] {
@@ -294,13 +335,7 @@ impl Hw {
             }
             // 16 KiB pages at $0000, $4000 and $8000 from `f1`-`f3`.
             _ => {
-                // The Sega mapper's $FFFC bits 0-1 shift the page numbers.
-                let shift = match self.mapper {
-                    Mapper::Sega if f0 & 3 != 0 => (4 - (f0 as usize & 3)) << 3,
-                    _ => 0,
-                };
-                let pages = kb.div_ceil(16);
-                let bank = |r: u8| ((r as usize % pages + shift) % pages) << 14;
+                let bank = |r| self.bank16(r);
                 put(&mut m, 0, 16, bank(f1));
                 put(&mut m, 16, 16, bank(f2));
                 put(&mut m, 32, 16, bank(f3));
@@ -662,6 +697,14 @@ impl Z80Bus for Hw {
         self.bus
     }
 
+    fn read_arg16(&mut self, addr: u16) -> u16 {
+        self.mapped_word::<true>(addr)
+    }
+
+    fn read_data16(&mut self, addr: u16) -> u16 {
+        self.mapped_word::<false>(addr)
+    }
+
     fn input(&mut self, port: u16) -> u8 {
         self.read_port(port as u8)
     }
@@ -702,6 +745,29 @@ impl Hw {
             self.tablet = self.tablet.map(|(axis, _)| (axis, false));
         }
         v
+    }
+
+    /// A direct page has no device handlers. The last byte read stays
+    /// on the bus. A page crossing can change banks or wrap the address.
+    #[inline(always)]
+    fn mapped_word<const FETCH: bool>(&mut self, addr: u16) -> u16 {
+        let page = self.read_map[usize::from(addr) >> 10];
+        let offset = usize::from(addr & 0x3ff);
+        if page != SLOW_PAGE && offset < 0x3ff {
+            let i = (page & !RAM_PAGE) as usize | offset;
+            let bytes = if page & RAM_PAGE != 0 {
+                &self.ram[..]
+            } else {
+                &self.rom[..]
+            };
+            let word = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+            self.bus = (word >> 8) as u8;
+            word
+        } else if FETCH {
+            u16::from_le_bytes([self.read_arg(addr), self.read_arg(addr.wrapping_add(1))])
+        } else {
+            u16::from_le_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
+        }
     }
 
     /// What a read of `addr` returns, without the read's side effects, and
@@ -790,7 +856,11 @@ impl Hw {
         if !self.slot_empty()
             && let Some(ram) = self.mapper_write(addr, v)
         {
-            self.rebank();
+            if addr >= 0xfffd && matches!(self.mapper, Mapper::Sega | Mapper::SegaX) {
+                self.select_bank(usize::from(addr - 0xfffd));
+            } else {
+                self.rebank();
+            }
             if addr < 0xc000 {
                 return;
             }
@@ -1805,10 +1875,7 @@ impl Sms {
                     let (l, r) = self.psg_blip.advance_flat(repeated as usize);
                     self.treble.advance_flat(repeated as usize);
                     self.fm_delay.advance_silence(repeated as usize);
-                    for _ in 0..repeated {
-                        let (ol, or) = self.hp.output(l, r);
-                        self.audio.extend_from_slice(&[ol, or]);
-                    }
+                    self.hp.repeat(l, r, repeated, &mut self.audio);
                 }
             }
             if self.psg_acc >= edge {
