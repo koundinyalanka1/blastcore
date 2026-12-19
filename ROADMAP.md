@@ -413,6 +413,34 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Input, picture and audio response (M14k)
+
+- Added a Start-button replay to the optional `-DHASH_AV` build of
+  `tests/arm_count.c` and `scripts/check-response.py`. The diagnostic
+  compares a continuous stream of stereo sample pairs and maps the first
+  difference back to a video frame. The count-only build is unchanged.
+  `python3 -I tests/test_response.py` passed four tests, including an
+  unchanged sound split differently across callbacks. The smoke ROM
+  created and restored a state, and the probe rejected an invalid mode
+  and a comparison executable built without hashes.
+- For each of the 327 cartridges, ran
+  `FMT=rgb565 python3 scripts/check-response.py "$current" "$rom" "$state" --compare "$previous"`
+  with the harness linked to `7cbcea2` and `05c2cbb`. Each replay restored
+  frame 1200 and ran 12 settling frames. One held Start for five frames
+  and one left it released. All 90 measured frames in each branch matched
+  across builds for picture hashes, stereo samples and callback lengths.
+  The refreshed counter harness also reproduced 265 ARM64 RGB565 wins
+  against GPGX for `7cbcea2` using the same checks on both cores.
+- Between the two inputs, 154 scenes changed both outputs, 52 changed
+  sound alone, 17 changed picture alone and 104 showed no change. Of the
+  154, 44 changed on the same frame and 90 were within one frame. In
+  Waimanu the first different sample pair was 679 in frame zero and the
+  first different picture was frame one. Virtua Racing changed picture
+  in frame three and audio in frame four. Sonic Blast on Master System
+  changed audio in frame three with no picture change in this window.
+  Game-specific responses can differ by design. Physical input, display
+  and speaker latency and additional scenes were **not run** in this test.
+
 ### 2026-12-19 · Timings and the next twelve cartridge titles (M14k)
 
 At `7cbcea2`, the 327 pairs used `tests/core_bench.c` with

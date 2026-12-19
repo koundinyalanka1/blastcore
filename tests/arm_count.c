@@ -13,6 +13,9 @@
  * XRGB8888 video, as RetroPal asks for; FMT=rgb565 asks for 16-bit video.
  * Compile separately with -DHASH_AV to compare per-frame output across
  * architectures. That build hashes the callbacks instead of counting.
+ * For scripts/check-response.py only, START_PROBE=off|on appends raw
+ * stereo samples to each hash line in the HASH_AV build and either
+ * releases Start or holds it for the first five measured frames.
  * Both modes reject a missing frame or audio batch, including during
  * warmup and settling. Compare counts with the same harness revision.
  * Optional, outside the baseline.
@@ -56,6 +59,10 @@ static bool env(unsigned cmd, void *data) {
 }
 #ifdef HASH_AV
 static uint64_t video_hash, audio_hash;
+/* A fixed-size diagnostic buffer, well above the native sample count
+ * of one PAL or NTSC frame. Never used by the instruction counter. */
+static int16_t pcm[4096][2];
+static bool probe, press_start;
 
 static uint64_t mix(uint64_t hash, uint32_t value) {
     return (hash ^ value) * UINT64_C(1099511628211);
@@ -79,6 +86,16 @@ static void video(const void *d, unsigned w, unsigned h, size_t pitch) {
 #endif
 }
 static void sample(int16_t l, int16_t r) {
+#ifdef HASH_AV
+    if (probe) {
+        if (samples >= sizeof pcm / sizeof pcm[0]) {
+            fprintf(stderr, "unexpected number of samples in Start probe\n");
+            exit(3);
+        }
+        pcm[samples][0] = l;
+        pcm[samples][1] = r;
+    }
+#endif
     samples++;
 #ifdef HASH_AV
     audio_hash = mix(audio_hash, ((uint32_t)(uint16_t)l << 16) | (uint16_t)r);
@@ -112,6 +129,9 @@ static void controls(unsigned i) {
  * Never report that as a fast frame, even if the next frame recovers. */
 static inline void run_frame(long frame) {
     controls((unsigned)frame);
+#ifdef HASH_AV
+    if (probe) pad = (pad & ~(1u << 3)) | (press_start ? 1u << 3 : 0);
+#endif
     drawn = samples = 0;
     retro_run();
     if (drawn != 1 || !samples) {
@@ -123,12 +143,21 @@ static inline void run_frame(long frame) {
 
 #ifdef HASH_AV
 static void arm_count_window(long warm, long frames) {
+    const char *mode = getenv("START_PROBE");
+    probe = mode != NULL;
+    if (probe && strcmp(mode, "off") && strcmp(mode, "on")) {
+        fprintf(stderr, "START_PROBE must be off or on\n");
+        exit(2);
+    }
     for (long i = 0; i < frames; i++) {
+        press_start = probe && i < 5 && !strcmp(mode, "on");
         video_hash = audio_hash = UINT64_C(1469598103934665603);
         run_frame(warm + i);
         printf("%u %u %016llx %016llx\n", drawn, samples,
                (unsigned long long)video_hash, (unsigned long long)audio_hash);
+        if (probe && fwrite(pcm, sizeof pcm[0], samples, stdout) != samples) exit(3);
     }
+    if (fflush(stdout) || ferror(stdout)) exit(3);
 }
 #else
 /* tb_count toggles counting each time this runs. */

@@ -587,6 +587,39 @@ the three runs to check the 16-bit path. For comparisons between cores,
 record the format each core actually supplies. GPGX's libretro build uses
 a 16-bit renderer even when the frontend requests XRGB8888.
 
+### Checking the response to Start
+
+Use the host executable above to measure a game's response to a button
+press. The script creates the state if missing. Reuse a state only with
+the same ROM, warmup length and compatible builds. To check a second
+build, link another copy of the same harness to its library.
+
+```sh
+FMT=rgb565 python3 scripts/check-response.py "$dir/hash-host" "$rom" "$run/state"
+FMT=rgb565 python3 scripts/check-response.py "$dir/hash-host" "$rom" "$run/state" \
+  --compare "$dir/hash-previous" --warm 1200 --settle 12 --frames 90
+```
+
+Both runs restore the same state and settle with the normal controls.
+One replay releases Start throughout the measured window. The other
+holds it for the first five frames. Other inputs stay identical. Frame
+zero is the first measured frame. The script reports the first different
+picture and the first different stereo sample pair, placing that pair in
+the unpressed replay's frame. It compares the shared length of the
+continuous audio streams because a sample can move across a callback
+boundary without changing the sound. The peak absolute and final signed
+differences in cumulative sample counts (released minus pressed) are
+reported separately. An empty field means no change was detected.
+
+With `--compare`, any change between builds in a picture hash, a stereo
+sample or a per-frame sample count for the same inputs fails the check.
+A difference in response times between picture and sound within one
+game can be intentional. Try several scenes and use `AV_SYNC=1` with
+`core_bench` for long-run clock drift. Display and speaker latency need
+measurement on a device.
+
+### Host instruction counts
+
 `ARCH=host` counts this host's instructions instead, with a native build
 under callgrind (`valgrind`, a few frames a second), which suits a check of
 every game after a speed-up: an exact change makes none of them slower. Runs
