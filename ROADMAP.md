@@ -412,6 +412,31 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Check both frame-pacing captures together (M14k)
+
+`python3 scripts/check-frame-pacing.py forward.tsv forward.frames reverse.tsv reverse.frames --require-ahead`
+takes two paired `AV_SYNC=1` summaries and their `AV_ROWS` logs.
+The candidate is core 1 then core 2. Check the series against each
+summary before matching late frames. Report both clocks, require
+candidate callback delivery and equal sample totals across orders,
+and apply the two-sample drift limit to the candidate in both slots.
+With the flag, an elapsed FPS tie or loss in either order also fails.
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'` passed 13
+  tests. Four cover swapped order, a reference with another resampler,
+  loss of the FPS lead, missed candidate audio, excessive drift and
+  malformed logs. Two 120-frame paired runs of the Genesis tones
+  fixture against GPGX also passed the candidate callback checks.
+- Rechecking the 32 paired captures for `58a53e2` reproduced all
+  per-game FPS win counts and repeated deadline counts for both
+  clocks, including 23 games ahead in both elapsed FPS passes.
+- `bash scripts/check.sh` passed (300 default, 373 all-feature and 30
+  libretro library tests, both CLI checks, the C ABI smoke test, all
+  five offline rcheevos maps and the threaded RA client).
+- The raw logs identify core slots and frame numbers. The operator
+  must keep the game and settings fixed and reverse the library order.
+  **Not run** with physical Android or iOS device captures.
+
 ### 2026-12-19 · ARM video composition and colour conversion (M14k)
 
 ARMv7 Linux and Android check the OS capability bit before using

@@ -503,7 +503,26 @@ swapped to check for an order effect.
 FMT=rgb565 AV_SYNC=1 AV_ROWS=target/frames.tsv PAIR=target/previous.so \
   target/core_bench target/release/libblastcore.so rom.bin 9000 \
   >target/summary.tsv
+FMT=rgb565 AV_SYNC=1 AV_ROWS=target/reverse-frames.tsv PAIR=target/release/libblastcore.so \
+  target/core_bench target/previous.so rom.bin 9000 \
+  >target/reverse-summary.tsv
+python3 scripts/check-frame-pacing.py target/summary.tsv target/frames.tsv \
+  target/reverse-summary.tsv target/reverse-frames.tsv --require-ahead
 ```
+
+Use the same game, settings and device throughout. The files do not
+record the game or library identities. Put the candidate first in the
+first capture and second in the other. The checker reads both raw
+summaries and both frame logs. It prints JSON with FPS and missed
+deadlines in capture order, and the frame numbers that ran late
+twice. It checks candidate audio delivery, input polls, video callbacks,
+matching sample totals and the two-sample drift limit across both
+orders. A reference may have a different audio clock. Its checks appear
+separately. Exit status 1 means a failed candidate check. With
+`--require-ahead`, ties and losses in either elapsed FPS comparison
+also return 1. Malformed or inconsistent inputs return 2. Repeating
+a deadline miss identifies a frame to investigate. It does not
+establish the cause of a stall.
 
 The extra TSV pairs `wall_ms` and `cpu_ms` for each
 timed call. Frame numbers start at zero on boot, so the example records
