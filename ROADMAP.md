@@ -412,6 +412,48 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · Paired FPS and late frames at `3e44ccf` (M14k)
+
+Built `tests/core_bench.c` with `cc -std=gnu11 -O2 -Wall -Wextra -Werror`
+and `-ldl`. Ran two passes of `FMT=rgb565 AV_SYNC=1 PAIR=local-media/gpgx_ref.so taskset -c 2`
+with the harness, Blastcore, a local game and the frame count. The
+first half warmed up each game. Both passes alternated which core ran
+first on each frame. The 32 priority games ran for 1,800 frames each
+and the other 295 for 1,200 each, or 205,800 timed frames per core
+per pass. FPS values below are uncapped per-game medians on a shared
+Linux x86-64 VM with other builds running. GPGX was `51348f6`.
+
+| System | FPS 1 | GPGX 1 | FPS 2 | GPGX 2 | Faster twice | Also fewer ARM64 instructions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 1,233 | 1,181 | 1,045 | 949 | 68/112 | 65 |
+| Master System | 4,867 | 3,708 | 4,038 | 2,693 | 100/115 | 97 |
+| Game Gear | 5,416 | 4,212 | 5,149 | 3,871 | 38/50 | 35 |
+| SG-1000 | 4,911 | 3,460 | 4,804 | 3,283 | 48/50 | 45 |
+| All | 4,051 | 2,973 | 2,744 | 2,197 | 254/327 | 242 |
+
+- Blastcore led 271 games in the first pass and 266 in the second.
+  The winner changed in 29. Six games had elapsed p99 above the frame
+  budget in the first pass and seven in the repeat. The first pass had
+  152 late frames. The repeat added CPU timing columns and recorded 298
+  late frames. Of those, 235 also exceeded the CPU budget and 63 did
+  so only by elapsed time. One more exceeded just the CPU budget. The
+  two clocks are sampled separately. Genesis accounted for 195 elapsed
+  misses in the repeat, 150 of which also exceeded the CPU budget.
+- Every Blastcore frame in both passes and eight extended 18,000-frame
+  runs delivered audio, video and an input poll. Peak cumulative clock
+  error was under 0.022 ms. All eight extended runs finished within
+  0.0054 ms of the expected time, with 84 late frames including 48
+  in Virtua Racing and 26 in Sonic 2. This checks sample timing inside
+  the core. Game-specific effects, the device mixer and scanout can
+  introduce their own latency.
+- `bash scripts/check-mobile.sh` passed Android NDK r30 on arm64-v8a,
+  armeabi-v7a and x86_64, plus the host smoke test and 25 exports. The
+  offline Android benchmark kit pairs this revision with `7cbcea2`.
+  Checked the 16 KiB ELF alignment and `sha256sum -c SHA256SUMS` for
+  all three ABIs. The kit excludes games, BIOS files and GPGX.
+  **Not run** on physical devices or iOS (no Xcode), with real Sega
+  CD or Pico media, or through App Store or Play review.
+
 ### 2026-12-19 · Two-cell scrolling, sprite priority and sound (M14k)
 
 - The Genesis row cache now handles two-cell vertical scroll. Each
