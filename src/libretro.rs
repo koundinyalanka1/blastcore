@@ -1050,13 +1050,16 @@ fn convert(
                         // exactly 64 input bytes and 32 output bytes. These
                         // byte loads and stores allow unaligned addresses.
                         unsafe {
-                            // Splitting B/R from G/X first keeps LLVM from
-                            // scalarizing the load of the unused X channel.
-                            let a = vld2q_u8(pixels.as_ptr().cast());
-                            let b = vld2q_u8(pixels.as_ptr().add(8).cast());
-                            let blue = vuzp1q_u8(a.0, b.0);
-                            let red = vuzp2q_u8(a.0, b.0);
-                            let green = vuzp1q_u8(a.1, b.1);
+                            // A single structure load separates all 16 pixels.
+                            // Keep the unused X lane in the load so LLVM cannot
+                            // scalarize a three-channel shuffle.
+                            let (blue, green, red): (uint8x16_t, uint8x16_t, uint8x16_t);
+                            core::arch::asm!(
+                                "ld4 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{src}]",
+                                src = in(reg) pixels.as_ptr(),
+                                lateout("v0") blue, lateout("v1") green, lateout("v2") red, lateout("v3") _,
+                                options(readonly, nostack, preserves_flags),
+                            );
                             let lo = vsriq_n_u8::<3>(vshlq_n_u8::<3>(green), blue);
                             let hi = vsriq_n_u8::<5>(red, green);
                             vst2q_u8(packed.as_mut_ptr(), uint8x16x2_t(lo, hi));

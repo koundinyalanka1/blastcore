@@ -1173,24 +1173,10 @@ impl Vdp {
             self.lut[0] = bg;
             #[cfg(target_arch = "arm")]
             {
-                // The 32-bit ARM build cannot assume NEON. Resolve both
-                // priorities and write the pixel and its redraw tag in one pass.
                 let slot = (line & 1) as usize;
-                if self.obj_count[slot] == 0 && (self.sprite_limit || self.extra_count[slot] == 0) {
-                    // Sprite evaluation still ran for masking and collisions.
-                    // Skip the second lookup when both lists are empty.
-                    for x in 0..w {
-                        let tag = priority_merge(a[x], b[x]) & 63;
-                        tags[x] = tag;
-                        frame[x] = self.lut[tag as usize];
-                    }
-                } else {
-                    for x in 0..w {
-                        let tag = priority_tag(s[x], a[x], b[x]);
-                        tags[x] = tag;
-                        frame[x] = self.lut[tag as usize];
-                    }
-                }
+                let empty =
+                    self.obj_count[slot] == 0 && (self.sprite_limit || self.extra_count[slot] == 0);
+                compose_normal(frame, tags, &self.lut, &a, &b, &s, empty);
             }
             #[cfg(not(target_arch = "arm"))]
             {
@@ -2022,6 +2008,46 @@ const fn opaque_over(front: u8, back: u8) -> u8 {
     if front > (back & 0x40) { front } else { back }
 }
 
+/// Compose a normal-intensity line after sprite evaluation has set the
+/// collision and masking flags. Both paths preserve the HBlank redraw tags.
+#[cfg(target_arch = "arm")]
+#[inline(always)]
+fn compose_normal(
+    frame: &mut [u32],
+    tags: &mut [u8],
+    lut: &[u32; 256],
+    a: &[u8; MAX_W],
+    b: &[u8; MAX_W],
+    sprites: &[u8; MAX_W],
+    empty: bool,
+) {
+    #[cfg(all(
+        target_endian = "little",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    if crate::arm_neon::available() && tags.len().is_multiple_of(16) {
+        // SAFETY: the CPU advertises NEON for this process.
+        unsafe { crate::arm_neon::merge_md(tags, a, b, sprites) };
+        crate::palette::expand(frame, tags, lut);
+        return;
+    }
+    // Scalar cores benefit from a single pass and no second lookup
+    // on rows with no sprites.
+    if empty {
+        for x in 0..tags.len() {
+            let tag = priority_merge(a[x], b[x]) & 63;
+            tags[x] = tag;
+            frame[x] = lut[tag as usize];
+        }
+    } else {
+        for x in 0..tags.len() {
+            let tag = priority_tag(sprites[x], a[x], b[x]);
+            tags[x] = tag;
+            frame[x] = lut[tag as usize];
+        }
+    }
+}
+
 /// Each 7-bit layer pixel carries priority, palette and colour. The
 /// result uses the same encoding, so both merges share one 16 KiB table.
 #[cfg(any(target_arch = "arm", test))]
@@ -2036,7 +2062,10 @@ fn priority_merge(a: u8, b: u8) -> u8 {
         }
         table
     };
-    PRIORITY[(a as usize) << 7 | b as usize]
+    // Only seven bits identify a layer pixel. Mask the upper index
+    // explicitly so scalar ARM does not branch on every table lookup.
+    debug_assert!(a < 128 && b < 128);
+    PRIORITY[usize::from(a & 127) << 7 | usize::from(b)]
 }
 
 #[cfg(any(target_arch = "arm", test))]
@@ -2267,6 +2296,37 @@ mod sh_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "arm")]
+    #[test]
+    fn normal_lines_match_every_plane_and_sprite_priority() {
+        let lut = std::array::from_fn(|i| 0xff00_0000 | (i as u32 * 0x10307));
+        let mut output = [0; super::MAX_W + 2];
+        let mut tags = [255; super::MAX_W + 2];
+        for w in [256, 320] {
+            for offset in (0..128 * 128 * 128).step_by(w) {
+                let a = std::array::from_fn(|i| ((offset + i) >> 7 & 127) as u8);
+                let b = std::array::from_fn(|i| ((offset + i) >> 14 & 127) as u8);
+                let sprites = std::array::from_fn(|i| ((offset + i) & 127) as u8);
+                super::compose_normal(
+                    &mut output[1..=w],
+                    &mut tags[1..=w],
+                    &lut,
+                    &a,
+                    &b,
+                    &sprites,
+                    false,
+                );
+                for i in 0..w {
+                    let tag = over(sprites[i], over(a[i], b[i])) & 63;
+                    assert_eq!(tags[i + 1], tag);
+                    assert_eq!(output[i + 1], lut[tag as usize]);
+                }
+                assert_eq!((output[0], output[w + 1]), (0, 0));
+                assert_eq!((tags[0], tags[w + 1]), (255, 255));
             }
         }
     }

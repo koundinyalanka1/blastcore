@@ -412,6 +412,124 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-19 · ARM video composition and colour conversion (M14k)
+
+ARMv7 Linux and Android check the OS capability bit before using
+NEON. For normal Genesis lines, merge the two background planes and
+sprites in groups of 16, keeping the priority rules, transparency
+and HBlank redraw indices. Sprite evaluation and collision detection
+still run. Compare VRAM snapshots in blocks, including when alignment
+differs. The scalar ARMv7 path uses groups of words. AArch64 RGB565
+conversion deinterleaves 16 pixels with one LD4. The scalar tail,
+display timing, sound generation and public interfaces are unchanged.
+
+- `BASE=a84f4ec HASH_STATE=1 STATE_EVERY=37 JOBS=1 bash scripts/check-exact.sh "$list" 600`
+  matched all 327 games on x86-64. The tested build and the final
+  renderer produced identical x86-64 libretro code and read-only data.
+  Synthetic Pico and Sega CD also matched for 600 frames with
+  `REWIND=150,330`.
+- A static ARMv7 Linux test build under `qemu-arm -cpu cortex-a7`
+  and `-cpu cortex-a7,neon=off` passed five focused tests per CPU,
+  including all 2,097,152 priority combinations and 20,480 individual
+  byte mutations in differently aligned VRAM pages. An isolated
+  AArch64 build of `convert` under `qemu-aarch64 -cpu cortex-a53`
+  matched scalar RGB565 for every 24-bit colour, unaligned rows and
+  all 16 tail lengths (16,900,096 pixels).
+- A local frame hash variant of `tests/arm_count.c` restored each
+  game's state at frame 1,200 and checked 12 consecutive frames of
+  video and PCM against the previous x86-64 build. Both pixel formats
+  matched on ARMv7 with and without NEON and on AArch64, covering
+  23,544 frame comparisons. Both ARMv7 paths also matched the two
+  synthetic fixtures and used fewer instructions on both.
+
+The instruction counts use the local QEMU plugin at the same frame
+markers as `scripts/arm-count.sh`. Each percentage below compares
+with the libretro build at `e89df29`. The 12-frame XRGB8888 pass
+started just after restore. The 36-frame RGB565 pass followed 12
+settling frames. The ARMv7 RGB565 subset ran from power-on through
+frame 1,212 without a state load. The last column counts games using
+fewer instructions than GPGX `51348f6` on the same workload.
+
+| CPU and output | Lower than previous | Median change | Ahead of GPGX |
+| --- | ---: | ---: | ---: |
+| ARMv7 NEON XRGB8888 | 327/327 | −3.440% | — |
+| ARMv7 scalar XRGB8888 | 327/327 | −2.250% | — |
+| ARMv7 NEON RGB565 | 50/50 | −3.457% | 17/50 |
+| AArch64 RGB565 | 327/327 | −1.053% | 287/327 |
+
+ARMv7 RGB565 improved by a median 13.759% over 18 Genesis games.
+Ristar and Game Gear Micro Machines 2 crossed ahead. Sonic Blast
+(Brazil) used 26.143% fewer instructions than GPGX. Sonic 2 still
+used 5.418% more and Virtua Racing 0.542% more. AArch64 RGB565
+improved from 282 wins to 287, including 90/112 Genesis, 110/115
+Master System, 41/50 Game Gear and 46/50 SG-1000.
+
+A local copy of RetroPal `6305ce6`'s `native/test/test_blastcore.c`
+also recorded frame counts and PCM timing on Linux. At least one
+input script affected video or RAM for every game. All 327 matched
+the original 90-frame video, audio and RAM hashes on rewind and
+file restoration. The first scripts found nonzero audio in 195 games.
+Alternate start times and movement scripts found 114 more, for 309.
+The other 18 Master System games remained silent in the sampled
+scenes. Peak sample-clock error across these replays was 0.024811 ms
+or less. Silence cannot establish audible sync.
+
+The 12-frame XRGB8888 counts have sub-frame run-to-run variation.
+Two x86-64 measurements with identical library code and read-only
+data differed by −130 to +298 instructions per entire window.
+Repeated AArch64 measurements with identical code differed by −44
+to +40. The renderer had one delta outside that range, +48 on
+Dating Sim. Three paired reruns gave −40, +4 and zero. There is no
+measured XRGB8888 speed claim on these two targets. QEMU instruction counts are a proxy for CPU work. The host
+FPS checks use elapsed time separately. Callgrind was **not run**
+because Valgrind was unavailable.
+
+A fresh set of 32 games excluded the earlier 50 and the following
+32. For each cartridge system take four games whose FPS winner
+changed with library order, then four more with high CPU deadline
+miss counts or p99 frame times. Repeat
+`FMT=rgb565 AV_SYNC=1 AV_ROWS="$new_file" PAIR="$peer" taskset -c 2 "$bench" "$primary" "$game" 1200`
+with the library and game orders reversed. Each core ran 1,200
+warmup and 1,200 measured frames per game and order. These are
+median uncapped FPS on shared x86-64 Linux. A win requires higher
+elapsed FPS in both passes.
+
+| System | Blastcore 1 | GPGX 1 | Blastcore 2 | GPGX 2 | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 568 | 513 | 514 | 507 | 4/8 |
+| Master System | 2,228 | 1,671 | 1,990 | 1,274 | 5/8 |
+| Game Gear | 3,137 | 2,604 | 3,785 | 2,851 | 7/8 |
+| SG-1000 | 3,393 | 2,130 | 3,148 | 2,055 | 7/8 |
+| All | 2,183 | 1,705 | 2,264 | 1,494 | 23/32 |
+
+Seven games switched winners. Battletoads in Battlemaniacs and
+Zippy Race lost both passes. Blastcore had higher process CPU FPS
+in both orders in 27 games. All 153,600 Blastcore calls delivered
+audio, video and input polls. Peak audio clock error stayed within
+0.021428 ms. Over 76,800 timed frames Blastcore missed 455 elapsed
+deadlines and GPGX 527. Five same-frame misses repeated in Blastcore
+and three in GPGX. On process CPU time the totals were 170 and 202
+with one and zero repeated misses, respectively.
+
+Replayed all five repeated Blastcore misses from a save 12 frames
+earlier. Video and samples matched uninterrupted playback on x86-64
+and both ARM architectures, including ARMv7 with NEON disabled.
+ARM64 instructions fell 0.36–0.59% and ARMv7 NEON 3.10–16.90% on
+those frames. Rambo III frame 1,596 was the one repeated CPU miss.
+These comparisons do not identify the cause of elapsed-time stalls.
+
+`bash scripts/check.sh` passed 300 default, 373 all-feature and 30
+libretro library tests, both CLI signatures, the C smoke test,
+offline rcheevos and the RetroAchievements client. Release Clippy
+with `--features libretro --lib --tests -- -D warnings` passed on
+both Android ARM targets. `bash scripts/check-mobile.sh` passed
+arm64-v8a, armeabi-v7a, x86_64 and host packaging checks. This
+remains an interpreter build with the same 25 exported symbols.
+
+**Not run** on a physical low-tier device, with actual Pico or Sega
+CD games, or on iOS (Xcode unavailable). Device playback latency
+and storefront review remain unverified.
+
 ### 2026-12-19 · Pace the player at the source clock (M14k)
 
 The producer waits once its 64 ms target is exceeded. It enqueues

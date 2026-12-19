@@ -1,3 +1,5 @@
+use crate::genesis::vdp::MAX_W;
+
 // Some ARMv7 phones and TVs lack NEON. Keep the ordinary VFPv3-D16
 // build and select the optional vector loop only when the OS allows it.
 pub fn available() -> bool {
@@ -88,4 +90,93 @@ pub unsafe fn expand_sms(dst: &mut [u32; 256], indices: &[u8; 256], lut: &[u32; 
             options(nostack),
         );
     }
+}
+
+/// Resolve 16 Mega Drive pixels at once. The caller has checked that
+/// the CPU supports NEON. Each byte has priority in bit 6, palette in
+/// bits 4–5 and a colour nibble. Colour zero is transparent.
+pub unsafe fn merge_md(tags: &mut [u8], a: &[u8; MAX_W], b: &[u8; MAX_W], s: &[u8; MAX_W]) {
+    assert!(tags.len() <= MAX_W && tags.len().is_multiple_of(16));
+    if tags.is_empty() {
+        return;
+    }
+    // SAFETY: the length checks above cover all loads and stores. No
+    // row is accessed past the end of either H32 or H40 display.
+    unsafe {
+        core::arch::asm!(
+            ".fpu neon",
+            "vmov.i8 q6, #15",
+            "vmov.i8 q7, #64",
+            "2:",
+            "vld1.8 {{d0,d1}}, [{a}]!",
+            "vld1.8 {{d2,d3}}, [{b}]!",
+            "vld1.8 {{d4,d5}}, [{s}]!",
+            "vtst.8 q3, q0, q6",
+            "vtst.8 q4, q1, q6",
+            "vtst.8 q5, q2, q6",
+            "vand q0, q0, q3",
+            "vand q1, q1, q4",
+            "vand q2, q2, q5",
+            // An opaque pixel wins against a lower or equal priority.
+            "vand q3, q1, q7",
+            "vcgt.u8 q3, q0, q3",
+            "vbsl q3, q0, q1",
+            "vand q4, q3, q7",
+            "vcgt.u8 q4, q2, q4",
+            "vbsl q4, q2, q3",
+            "vbic q4, q4, q7",
+            "vst1.8 {{d8,d9}}, [{dst}]!",
+            "subs {count}, {count}, #1",
+            "bne 2b",
+            a = inout(reg) a.as_ptr() => _,
+            b = inout(reg) b.as_ptr() => _,
+            s = inout(reg) s.as_ptr() => _,
+            dst = inout(reg) tags.as_mut_ptr() => _,
+            count = inout(reg) (tags.len() / 16) => _,
+            out("d0") _, out("d1") _, out("d2") _, out("d3") _,
+            out("d4") _, out("d5") _, out("d6") _, out("d7") _,
+            out("d8") _, out("d9") _, out("d10") _, out("d11") _,
+            out("d12") _, out("d13") _, out("d14") _, out("d15") _,
+            options(nostack),
+        );
+    }
+}
+
+/// All differences between the page and the snapshot are significant.
+/// Unlike memcmp, we never need to find or order the first mismatch.
+#[inline(always)]
+pub unsafe fn different<const N: usize>(page: &[u8; N], old: &[u8; N]) -> bool {
+    const {
+        assert!(N != 0 && N.is_multiple_of(32));
+    }
+    let bits: u32;
+    // SAFETY: the caller checked NEON support. The loads accept byte
+    // alignment and read exactly N bytes from each array.
+    unsafe {
+        core::arch::asm!(
+            ".fpu neon",
+            "veor q4, q4, q4",
+            "2:",
+            "vld1.8 {{d0-d3}}, [{a}]!",
+            "vld1.8 {{d4-d7}}, [{b}]!",
+            "veor q0, q0, q2",
+            "veor q1, q1, q3",
+            "vorr q0, q0, q1",
+            "vorr q4, q4, q0",
+            "subs {count}, {count}, #1",
+            "bne 2b",
+            "vorr d0, d8, d9",
+            "vpmax.u8 d0, d0, d0",
+            "vmov.32 {bits}, d0[0]",
+            a = inout(reg) page.as_ptr() => _,
+            b = inout(reg) old.as_ptr() => _,
+            count = inout(reg) (N / 32) => _,
+            bits = lateout(reg) bits,
+            out("d0") _, out("d1") _, out("d2") _, out("d3") _,
+            out("d4") _, out("d5") _, out("d6") _, out("d7") _,
+            out("d8") _, out("d9") _,
+            options(nostack, readonly, pure),
+        );
+    }
+    bits != 0
 }

@@ -39,6 +39,38 @@ impl<K, const W: usize, const PAGE: usize> Clone for Background<K, W, PAGE> {
     }
 }
 
+/// On 32-bit ARM a general memcmp can compare one byte at a
+/// time when VRAM and the snapshot have different alignments.
+#[inline(always)]
+fn different<const N: usize>(page: &[u8; N], old: &[u8; N]) -> bool {
+    #[cfg(all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    if N != 0 && N.is_multiple_of(64) {
+        if crate::arm_neon::available() {
+            // SAFETY: the CPU advertises NEON and both pages hold
+            // a positive multiple of 64 bytes.
+            return unsafe { crate::arm_neon::different(page, old) };
+        }
+        // Scalar ARM cores still benefit from testing several words
+        // at once. Inspect every byte, even on misaligned pages.
+        let blocks = page.as_chunks::<64>().0.iter().zip(old.as_chunks::<64>().0);
+        for (a, b) in blocks {
+            let mut bits = 0;
+            for (&x, &y) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+                bits |= u32::from_ne_bytes(x) ^ u32::from_ne_bytes(y);
+            }
+            if bits != 0 {
+                return true;
+            }
+        }
+        return false;
+    }
+    old != page
+}
+
 impl<K: Eq + Copy + Default, const W: usize, const PAGE: usize> Background<K, W, PAGE> {
     pub fn begin(&mut self, vram: &[u8], rows: usize) {
         let (pages, rest) = vram.as_chunks::<PAGE>();
@@ -56,7 +88,7 @@ impl<K: Eq + Copy + Default, const W: usize, const PAGE: usize> Background<K, W,
         } else {
             let mut dirty = 0u64;
             for (i, (old, current)) in self.snapshot.iter_mut().zip(pages).enumerate() {
-                if old != current {
+                if different(current, old) {
                     *old = *current;
                     dirty |= 1 << i;
                 }
@@ -99,5 +131,28 @@ impl<K: Eq + Copy + Default, const W: usize, const PAGE: usize> Background<K, W,
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn check<const N: usize>() {
+        let mut data = [0; 1040];
+        for offset in 0..16 {
+            let a = std::array::from_fn(|i| i.wrapping_mul(29) as u8);
+            let b: &mut [u8; N] = (&mut data[offset..offset + N]).try_into().unwrap();
+            *b = a;
+            assert!(!super::different(&a, b));
+            for i in 0..N {
+                b[i] ^= 1 << (i % 8);
+                assert!(super::different(&a, b));
+                b[i] = a[i];
+            }
+        }
+    }
+    #[test]
+    fn vram_compare_finds_changes_at_every_offset() {
+        check::<256>();
+        check::<1024>();
     }
 }
