@@ -61,6 +61,12 @@ class Sweep(unittest.TestCase):
             trace.write_text("frame\tcore\n", encoding="utf-8")
         self.capture("--resume", status=2)
 
+    def test_invalid_device_selection_cannot_start_a_host_sweep(self):
+        self.capture("--adb", "", status=2)
+        self.capture("--android-cpu", "0", status=2)
+        self.capture("--adb", "unit-test-device", "--android-cpu", "-1", status=2)
+        self.assertFalse(self.output.exists())
+
     def test_android_pair_runs_the_benchmark_and_cleans_up(self):
         # Substitute only ADB. Use the two real host libraries, benchmark
         # and trace audit. No physical device or external media are needed.

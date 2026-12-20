@@ -238,6 +238,8 @@ def main():
     parser.add_argument("--adb", metavar="SERIAL", help="run Android binaries on this ADB device")
     parser.add_argument("--android-cpu", type=int, metavar="N", help="pin both cores to CPU N")
     args = parser.parse_args()
+    if args.adb is not None and not args.adb.strip():
+        parser.error("--adb requires a nonempty device serial")
     if args.android_cpu is not None and (not args.adb or not 0 <= args.android_cpu < 64):
         parser.error("--android-cpu requires --adb and a CPU number in 0..63")
     for name in ("candidate", "reference", "bench"):
