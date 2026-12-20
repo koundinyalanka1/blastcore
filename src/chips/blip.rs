@@ -143,6 +143,19 @@ impl Blip {
         };
         let (dl0, dl1) = split(dl);
         let (dr0, dr1) = split(dr);
+        #[cfg(all(
+            target_arch = "arm",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if crate::arm_neon::available() {
+            let a = h0.try_into().unwrap();
+            let b = h1.try_into().unwrap();
+            // SAFETY: the OS advertises NEON. The array types bound
+            // both 32-tap rows, the stereo buffer and the four gains.
+            unsafe { crate::arm_neon::add_impulse(&mut self.buf, a, b, &[dl0, dl1, dr0, dr1]) };
+            return;
+        }
         let tap =
             |d0: i32, d1: i32, a: i32, b: i32| d0.wrapping_mul(a).wrapping_add(d1.wrapping_mul(b));
         // Unroll four taps at a time on 32-bit ARM for scalar multiplies.
@@ -284,11 +297,13 @@ mod tests {
         for phase in 0..PHASES {
             for pos in 0..WIDTH {
                 let mu = [0, 1, 127, 255][(phase + pos) & 3];
-                let delta = match (phase + pos) % 5 {
+                let delta = match (phase + pos) % 7 {
                     0 => [4200, 4200],
                     1 => [-4200, 0],
                     2 => [0, 8191],
                     3 => [-379, 443],
+                    4 => [i32::MIN, i32::MIN],
+                    5 => [i32::MAX, -1],
                     _ => [i32::MAX, i32::MIN],
                 };
                 let fine = (phase << SUB_SHIFT) + mu;

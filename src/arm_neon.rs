@@ -45,6 +45,37 @@ pub unsafe fn pack<'a>(row: &'a [u32], dst: &'a mut [u8]) -> (&'a [u32], &'a mut
     (rest, tail)
 }
 
+/// Add the two interpolated PSG impulse rows to 32 stereo samples.
+/// The caller checks NEON support. The four scalar coefficients are
+/// left A, left B, right A and right B, in that order.
+#[unsafe(naked)]
+pub unsafe extern "C" fn add_impulse(
+    _dst: &mut [[i32; 2]; 32],
+    _a: &[i32; 32],
+    _b: &[i32; 32],
+    _delta: &[i32; 4],
+) {
+    // AAPCS32 passes the four pointers in r0..r3. The 32-bit integer
+    // multiply-adds wrap exactly like the scalar taps. Each group reads
+    // four coefficients per row and updates four stereo pairs in place.
+    // Only caller-saved registers are used. No extra alignment is needed.
+    core::arch::naked_asm!(
+        ".fpu neon",
+        "vld1.32 {{d0,d1}}, [r3]",
+        ".rept 8",
+        "vld1.32 {{d2,d3}}, [r1]!",
+        "vld1.32 {{d4,d5}}, [r2]!",
+        "vld2.32 {{d16-d19}}, [r0]",
+        "vmla.i32 q8, q1, d0[0]",
+        "vmla.i32 q9, q1, d1[0]",
+        "vmla.i32 q8, q2, d0[1]",
+        "vmla.i32 q9, q2, d1[1]",
+        "vst2.32 {{d16-d19}}, [r0]!",
+        ".endr",
+        "bx lr",
+    );
+}
+
 /// Scalar ARMv7 palette lookup. Process eight byte indices at a
 /// time, using two groups of four independent word loads. No NEON
 /// capability is required.
