@@ -412,6 +412,29 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-20 · Exact 16-bit video and audio checks (M14k)
+
+`tests/core_hash.c` used to accept the first pixel format offered by the
+core. An exact comparison with `FMT=rgb565` could therefore exercise
+XRGB8888. The harness now negotiates the requested format, rejects an
+invalid selection or pitch and optionally converts XRGB8888 to a 16-bit
+reference image before hashing. `scripts/check-exact.sh` keys its cache
+on both `FMT` and `HASH_AS`.
+
+- [CI for `ff851a6`](https://github.com/koundinyalanka1/blastcore/actions/runs/50599223311)
+  ran `bash scripts/check.sh` on Linux and macOS. Both passed. The
+  libretro check compared 12 frames per format on the authored Genesis,
+  Master System, Game Gear, SG-1000, Pico and Sega CD fixtures. RGB565
+  and 0RGB1555 matched the independently packed XRGB8888 frames.
+  Audio, exposed RAM and full state hashes matched through
+  `STATE_EVERY=5 REWIND=4,9`. The invalid format check passed.
+- `bash scripts/check-mobile.sh android host` on Linux and
+  `bash scripts/check-mobile.sh ios host` on macOS passed for this
+  revision. The emulator and packaged core code are unchanged.
+- `FMT=rgb565 HASH_STATE=1 STATE_EVERY=37 bash scripts/check-exact.sh roms.list 600`
+  over the local cartridge set was **not run** with this harness.
+  Physical device timing and speaker latency were **not run**.
+
 ### 2026-12-20 · Cartridge performance retest queue (M14k)
 
 These measurements come from the 19 December local trial Q100, based
