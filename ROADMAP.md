@@ -412,6 +412,64 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-20 · Resumable FPS and audio sweeps (M14k)
+
+`scripts/sweep-frame-pacing.py` measures each cartridge with both
+library orders. It stores both summaries and frame logs together only
+after checking both captures. On `--resume`, the run settings, paths
+and content digests select the pair and the checker reads the traces
+again. `--require-ahead` requires two elapsed wins and passing audio,
+video and input checks for both cores on every game. `AV_SYNC=1` now
+requires each library to accept the requested pixel format.
+
+- [Verification run](https://github.com/koundinyalanka1/blastcore/actions/runs/50600065303)
+  of `bash scripts/check.sh` passed on Linux and macOS, including
+  `python3 tests/test_frame_pacing.py` (seven tests) and
+  `python3 tests/test_frame_sweep.py` (two tests). The sweep tests
+  ran separate copies of the same core on authored Genesis and Game
+  Gear images, with 330 warmup and 330 timed frames per order. They
+  checked partial recovery, reuse of a complete pair, rejection of
+  a damaged trace, separate pixel formats and invalidation after a
+  same-length cartridge replacement. These runs check the harness
+  and provide no speed comparison with GPGX.
+- The new runner against the local 327-game set and physical phone
+  timing were **not run**. Use the command in `docs/DIAGNOSTICS.md`
+  on the 32-game queue first. The earlier FPS table below used the
+  original paired captures.
+
+### 2026-12-20 · Genesis timing experiments awaiting game measurements (M14k)
+
+These two changes are on the verification branch. Neither is part of
+the published emulator or the 327-game measurements below.
+
+- [`e9d9675`](https://github.com/koundinyalanka1/blastcore/commit/e9d9675e6c0772a0a4768f3622136f12e486dea9)
+  bounds a wait loop by the earlier of the scheduler target and
+  the next refresh plus the final branch duration. The scheduler can
+  then divide once. A two-instruction pass short enough to fit one
+  refresh period with a stall uses the exact fetch that stalled.
+  [CI](https://github.com/koundinyalanka1/blastcore/actions/runs/50599568532)
+  passed `bash scripts/check.sh` on Linux and macOS, including
+  2,720 new boundary cases, the randomized comparison with individual
+  instructions, and the whole-frame test with loop skipping disabled.
+- [`e2e1b80`](https://github.com/koundinyalanka1/blastcore/commit/e2e1b8083036eada3b8ac69cf3c2ff077f8e0094)
+  adds batching between YM2612 accesses with all envelopes off and
+  timers, LFO, CSM key activity and SSG-EG inactive. It refreshes
+  pending register changes before testing SSG-EG. The ordinary sample
+  path supplies the level, including DAC panning and ladder offsets.
+  [CI](https://github.com/koundinyalanka1/blastcore/actions/runs/50599781158)
+  passed `bash scripts/check.sh` on both hosts with 313 default,
+  386 all-feature and 30 libretro library tests. Across 84 cases the
+  batched output matched 174,480 individual clocks, serialized state
+  and 64 more clocks per case after key-on. A Z80 DAC write one master
+  clock before, on or after a sample edge selected the expected first
+  changed sample. Both experiments passed the Android and iOS
+  packaging and Flutter checks.
+- Real-game `scripts/check-exact.sh`, paired FPS, ARM instruction
+  counts and device playback were **not run** for these candidates.
+  Compare each against its parent before accepting either. In
+  particular, check the cost of the audio guard in games with active
+  FM music and repeat Sonic 2 frame 2,295 on an isolated CPU.
+
 ### 2026-12-20 · Exact 16-bit video and audio checks (M14k)
 
 `tests/core_hash.c` used to accept the first pixel format offered by the
