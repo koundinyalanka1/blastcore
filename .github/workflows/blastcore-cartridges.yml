@@ -8,7 +8,7 @@ permissions:
 env:
   FMT: rgb565
   BASELINE: 47f8573fdfec93b8f0f8da4ac9dadba5035ed0f8
-  FM: e2e1b8083036eada3b8ac69cf3c2ff077f8e0094
+  PSG: 4787f8864fe268f11ecb571d4a9bbe3a40ef86e8
   LCD: fb7bcaa38e7a58c0ea98715dac06a79719b84915
 jobs:
   exact:
@@ -23,7 +23,7 @@ jobs:
           git init -q blastcore
           cd blastcore
           git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$BASELINE" "$LCD" "$FM"
+          git fetch --no-tags --depth=1 origin "$BASELINE" "$LCD" "$PSG"
           git checkout --quiet --detach "$BASELINE"
           bash scripts/setup-local-media.sh gpgx roms
           cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o core_bench
@@ -36,19 +36,23 @@ jobs:
         run: |
           set -euo pipefail
           export HASH_STATE=1 STATE_EVERY=37 JOBS=3
-          git checkout --quiet --detach "$LCD"
-          BASE=$FM bash scripts/check-exact.sh all.list 600
-          cp target/exact/new.so lcd.so
-          BASE=$BASELINE bash scripts/check-exact.sh all.list 600
-          cp target/exact/base-${BASELINE:0:12}.so before.so
+          git checkout --quiet --detach "$PSG"
+          BASE=$LCD bash scripts/check-exact.sh all.list 1200
+          cp target/exact/new.so psg.so
+          cp target/exact/base-${LCD:0:12}.so before.so
+          grep -E '/sms/' all.list > sms.list
+          grep -E '/spacehawks.sms
       - name: Full paired throughput and audio checks
         working-directory: ${{ runner.temp }}/blastcore
         run: |
           set -euo pipefail
           for peer in before.so local-media/gpgx_ref.so; do
-            echo "Comparing lcd.so with $peer"
-            python3 sweep-frame-pacing.py lcd.so "$peer" all.list pairs \
+            echo "Comparing psg.so with $peer"
+            python3 sweep-frame-pacing.py psg.so "$peer" sms.list pairs \
               --bench ./core_bench --frames 1200 --resume
+            echo "Comparing psg.so with $peer for the extended run"
+            python3 sweep-frame-pacing.py psg.so "$peer" loss.list extended \
+              --bench ./core_bench --frames 6000 --resume
           done
   profile:
     runs-on: ubuntu-24.04
@@ -64,158 +68,30 @@ jobs:
           git init -q blastcore
           cd blastcore
           git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$LCD"
+          git fetch --no-tags --depth=1 origin "$PSG" "$LCD"
           git checkout --quiet --detach "$LCD"
           bash scripts/setup-local-media.sh roms
-          cargo +stable rustc --locked --offline --release --lib --features libretro --crate-type staticlib
-          cc -std=gnu11 -O2 tests/arm_count.c target/release/libblastcore.a -lm -ldl -lpthread -o profile
-          for rom in local-media/roms/{sms/spacehawks.sms,md/gravitypig.bin,md/errorrush.bin,md/rickdangerous2.bin,md/vilq.bin}; do
-            echo "PROFILE $rom"
-            state="$rom.state"
-            ./profile "$rom" 1200 "$state"
-            valgrind --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file=cost \
-              ./profile "$rom" 1200 "$state" 36 12
-            callgrind_annotate --auto=no --threshold=99 cost | sed -n '1,45p'
-          done
-  arm:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - name: Build the instruction counter and AArch64 test programs
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -qy gcc-aarch64-linux-gnu libc6-dev-arm64-cross ninja-build \
-            python3-venv python3-setuptools libglib2.0-dev libpixman-1-dev libffi-dev
-          curl -fsSL --retry 3 https://download.qemu.org/qemu-8.1.1.tar.xz -o qemu-8.1.1.tar.xz
-          echo "37ce2ef5e500fb752f681117c68b45118303ea49a7e26bd54080ced54fab7def  qemu-8.1.1.tar.xz" | sha256sum -c -
-          tar xf qemu-8.1.1.tar.xz
-          mkdir meter-build
-          (
-            cd meter-build
-            ../qemu-8.1.1/configure --target-list=aarch64-linux-user --enable-plugins \
-              --disable-docs --disable-werror --disable-tools --disable-guest-agent
-            ninja -j"$(nproc)" qemu-aarch64 > build.log || { tail -60 build.log; exit 1; }
-            ./qemu-aarch64 --version
-            ./qemu-aarch64 -help | grep -- '-plugin'
-          )
-          echo "$PWD/meter-build" >> "$GITHUB_PATH"
-          export PATH="$PWD/meter-build:$PATH"
-          rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-gnu
-          git init -q blastcore
-          cd blastcore
-          git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$BASELINE" "$FM" "$LCD"
-          git checkout --quiet --detach "$BASELINE"
-          cp ../qemu-8.1.1/include/qemu/qemu-plugin.h .
-          cat > meter.c <<'C'
-          #include "qemu-plugin.h"
-          #include <stdio.h>
-          #include <stdlib.h>
-          
-          QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
-          static uint64_t address, executed, begin, measured;
-          static unsigned calls;
-          static void marker(unsigned cpu, void *p) {
-              if (++calls == 1) begin = executed;
-              if (calls == 2) measured = executed - begin;
-          }
-          static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
-              if (qemu_plugin_tb_vaddr(tb) == address)
-                  qemu_plugin_register_vcpu_tb_exec_cb(tb, marker, QEMU_PLUGIN_CB_NO_REGS, NULL);
-              qemu_plugin_register_vcpu_tb_exec_inline(tb, QEMU_PLUGIN_INLINE_ADD_U64,
-                                                     &executed, qemu_plugin_tb_n_insns(tb));
-          }
-          static void done(qemu_plugin_id_t id, void *p) {
-              if (calls == 2 && measured > 0)
-                  printf("count=%" PRIu64 "\n", measured);
-              else
-                  fprintf(stderr, "invalid marker count %u\n", calls);
-          }
-          QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
-                                                    int argc, char **argv) {
-              if (argc != 1 || !(address = strtoull(argv[0], NULL, 16))) return -1;
-              qemu_plugin_register_vcpu_tb_trans_cb(id, translate);
-              qemu_plugin_register_atexit_cb(id, done, NULL);
-              return 0;
-          }
-          C
-          cc -std=gnu11 -O2 -fPIC -shared meter.c -o meter.so
-          bash scripts/setup-local-media.sh gpgx
-          cc -O2 -o warm-gpgx tests/arm_count.c "$PWD/local-media/gpgx_ref.so" -ldl -lm
-          make -C local-media/gpgx -f Makefile.libretro clean > clean.log
-          # A standalone harness needs the VFS objects a static frontend normally supplies.
-          cat > local-media/gpgx/bench.mk <<'MK'
-          .RECIPEPREFIX := >
-          reference.a: $(OBJECTS)
-          >aarch64-linux-gnu-ar rcs $@ $^
-          MK
-          make -j2 -C local-media/gpgx -f Makefile.libretro -f bench.mk reference.a \
-            CC=aarch64-linux-gnu-gcc > build-ref.log
-          aarch64-linux-gnu-gcc -O2 -static -o arm-gpgx tests/arm_count.c local-media/gpgx/reference.a -lm -lpthread -ldl
-          for rev in "$BASELINE" "$FM" "$LCD"; do
+          for rev in "$LCD" "$PSG"; do
             git worktree add --detach "../$rev" "$rev"
             cargo +stable rustc --locked --offline --release --lib --features libretro \
-              --target aarch64-unknown-linux-gnu --manifest-path "../$rev/Cargo.toml" \
-              --target-dir "../build-$rev" --crate-type staticlib
-            lib="../build-$rev/aarch64-unknown-linux-gnu/release/libblastcore.a"
-            aarch64-linux-gnu-gcc -O2 -static -o "arm-$rev" tests/arm_count.c "$lib" -lm -lpthread -ldl
-            aarch64-linux-gnu-gcc -O2 -static -DHASH_AV -o "av-$rev" tests/arm_count.c "$lib" -lm -lpthread -ldl
+              --manifest-path "../$rev/Cargo.toml" --target-dir "../build-$rev" --crate-type staticlib
+            cc -std=gnu11 -O2 tests/arm_count.c "../build-$rev/release/libblastcore.a" -lm -ldl -lpthread -o "profile-$rev"
           done
-          cargo +stable rustc --locked --offline --release --lib --features libretro --crate-type staticlib
-          cc -O2 -DHASH_AV -o warm-base tests/arm_count.c target/release/libblastcore.a -lm -lpthread -ldl
-          for rev in "$BASELINE" "$FM" "$LCD" gpgx; do
-            aarch64-linux-gnu-nm "arm-$rev" | awk '$3=="arm_count_mark"{print $1}' > "mark-$rev"
-            test "$(wc -l < "mark-$rev")" -eq 1
-          done
-      - name: Index the pinned homebrew sets
-        working-directory: ${{ runner.temp }}/blastcore
-        run: |
-          set -euo pipefail
-          bash scripts/setup-local-media.sh roms
-          python3 - <<'PY'
-          from pathlib import Path
-          paths = sorted(p for p in Path("local-media/roms").glob("*/*") if p.is_file())
-          if len(paths) != 127:
-              raise SystemExit("unexpected homebrew count")
-          indexed = []
-          for i,p in enumerate(paths,200):
-              link = Path(f"case{i:03}{p.suffix}")
-              link.symlink_to(p.resolve())
-              indexed.append(link.name)
-          pilot = [34,56,14,59,46,42,121,125,3]
-          for name,ids in [("pilot",pilot),("all",range(len(paths)))]:
-              Path(name+".list").write_text("".join(indexed[i]+"\n" for i in ids))
-          PY
-      - name: Compare RGB565 and PCM, then count the same 36 frames for every build
-        working-directory: ${{ runner.temp }}/blastcore
-        run: |
-          set -euo pipefail
           cat > run-case <<'SH'
           set -euo pipefail
           rom=$1
-          ./warm-base "$rom" 1200 "$rom.state"
-          ./warm-base "$rom" 1200 "$rom.state" 36 12 > "$rom.expected"
-          test "$(wc -l < "$rom.expected")" -eq 36
-          ./warm-gpgx "$rom" 1200 "$rom.gx"
+          state="$rom.state"
+          "./profile-$LCD" "$rom" 1200 "$state"
           counts=()
-          for rev in "$BASELINE" "$FM" "$LCD" gpgx; do
-            if [ "$rev" = gpgx ]; then
-              state=$rom.gx
-            else
-              state=$rom.state
-              qemu-aarch64 -cpu cortex-a53 "./av-$rev" "$rom" 1200 "$state" 36 12 > "$rom.av"
-              cmp "$rom.expected" "$rom.av"
+          for rev in "$LCD" "$PSG"; do
+            valgrind --quiet --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file="$rom.cost" \
+              "./profile-$rev" "$rom" 1200 "$state" 36 12
+            counts+=("$(awk '/^totals:/{print $2}' "$rom.cost")")
+            if [[ $rom == */spacehawks.sms ]]; then
+              echo "PROFILE $rev"
+              callgrind_annotate --auto=no --threshold=99 "$rom.cost" | sed -n '1,40p'
             fi
-            mark=$(cat "mark-$rev")
-            val=$(qemu-aarch64 -cpu cortex-a53 -plugin "./meter.so,$mark" \
-              "./arm-$rev" "$rom" 1200 "$state" 36 12 | sed -n 's/^count=//p')
-            [[ "$val" =~ ^[0-9]+$ && "$val" -gt 100000 ]]
-            counts+=("$val")
           done
-          echo "MEASURE $rom ${counts[*]}" | tee "$rom.result"
+          echo "WORK $rom ${counts[*]}"
           SH
-          head -1 pilot.list | xargs -n1 bash run-case
-          cat pilot.list all.list | awk '!seen[$0]++ && NR>1' | xargs -P 2 -n1 bash run-case
-          test "$(cat case*.result | wc -l)" -eq 127
+          find local-media/roms/sms -name '*.sms' | xargs -d '\n' -P 3 -n 1 bash run-case
