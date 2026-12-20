@@ -8,8 +8,8 @@ permissions:
 env:
   FMT: rgb565
   BASELINE: 47f8573fdfec93b8f0f8da4ac9dadba5035ed0f8
-  IDLE: e9d9675e6c0772a0a4768f3622136f12e486dea9
   FM: e2e1b8083036eada3b8ac69cf3c2ff077f8e0094
+  LCD: fb7bcaa38e7a58c0ea98715dac06a79719b84915
 jobs:
   exact:
     runs-on: ubuntu-24.04
@@ -23,7 +23,7 @@ jobs:
           git init -q blastcore
           cd blastcore
           git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$BASELINE" "$IDLE" "$FM"
+          git fetch --no-tags --depth=1 origin "$BASELINE" "$LCD" "$FM"
           git checkout --quiet --detach "$BASELINE"
           bash scripts/setup-local-media.sh gpgx roms
           cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o core_bench
@@ -36,26 +36,47 @@ jobs:
         run: |
           set -euo pipefail
           export HASH_STATE=1 STATE_EVERY=37 JOBS=3
-          git checkout --quiet --detach "$IDLE"
+          git checkout --quiet --detach "$LCD"
+          BASE=$FM bash scripts/check-exact.sh all.list 600
+          cp target/exact/new.so lcd.so
           BASE=$BASELINE bash scripts/check-exact.sh all.list 600
           cp target/exact/base-${BASELINE:0:12}.so before.so
-          cp target/exact/new.so idle.so
-          git checkout --quiet --detach "$FM"
-          BASE=$IDLE bash scripts/check-exact.sh all.list 600
-          cp target/exact/new.so fm.so
-      - name: Paired throughput and sample pacing
+      - name: Full paired throughput and audio checks
         working-directory: ${{ runner.temp }}/blastcore
         run: |
           set -euo pipefail
-          for pair in "idle.so before.so" "fm.so idle.so" "fm.so local-media/gpgx_ref.so"; do
-            read -r core peer <<< "$pair"
-            echo "Comparing $core with $peer"
-            python3 sweep-frame-pacing.py "$core" "$peer" pilot.list pairs \
+          for peer in before.so local-media/gpgx_ref.so; do
+            echo "Comparing lcd.so with $peer"
+            python3 sweep-frame-pacing.py lcd.so "$peer" all.list pairs \
               --bench ./core_bench --frames 1200 --resume
           done
-          echo "All homebrew against GPGX"
-          python3 sweep-frame-pacing.py fm.so local-media/gpgx_ref.so all.list pairs \
-            --bench ./core_bench --frames 1200 --resume
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Profile the remaining losses in the same scripted window
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy valgrind
+          rustup toolchain install stable --profile minimal
+          git init -q blastcore
+          cd blastcore
+          git remote add origin https://github.com/koundinyalanka1/blastcore.git
+          git fetch --no-tags --depth=1 origin "$LCD"
+          git checkout --quiet --detach "$LCD"
+          bash scripts/setup-local-media.sh roms
+          cargo +stable rustc --locked --offline --release --lib --features libretro --crate-type staticlib
+          cc -std=gnu11 -O2 tests/arm_count.c target/release/libblastcore.a -lm -ldl -lpthread -o profile
+          for rom in local-media/roms/{sms/spacehawks.sms,md/gravitypig.bin,md/errorrush.bin,md/rickdangerous2.bin,md/vilq.bin}; do
+            echo "PROFILE $rom"
+            state="$rom.state"
+            ./profile "$rom" 1200 "$state"
+            valgrind --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file=cost \
+              ./profile "$rom" 1200 "$state" 36 12
+            callgrind_annotate --auto=no --threshold=99 cost | sed -n '1,45p'
+          done
   arm:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -85,7 +106,7 @@ jobs:
           git init -q blastcore
           cd blastcore
           git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$BASELINE" "$IDLE" "$FM"
+          git fetch --no-tags --depth=1 origin "$BASELINE" "$FM" "$LCD"
           git checkout --quiet --detach "$BASELINE"
           cp ../qemu-8.1.1/include/qemu/qemu-plugin.h .
           cat > meter.c <<'C'
@@ -124,10 +145,16 @@ jobs:
           bash scripts/setup-local-media.sh gpgx
           cc -O2 -o warm-gpgx tests/arm_count.c "$PWD/local-media/gpgx_ref.so" -ldl -lm
           make -C local-media/gpgx -f Makefile.libretro clean > clean.log
-          make -j2 -C local-media/gpgx -f Makefile.libretro STATIC_LINKING=1 \
-            TARGET=reference.a CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar > build-ref.log
+          # A standalone harness needs the VFS objects a static frontend normally supplies.
+          cat > local-media/gpgx/bench.mk <<'MK'
+          .RECIPEPREFIX := >
+          reference.a: $(OBJECTS)
+          >aarch64-linux-gnu-ar rcs $@ $^
+          MK
+          make -j2 -C local-media/gpgx -f Makefile.libretro -f bench.mk reference.a \
+            CC=aarch64-linux-gnu-gcc > build-ref.log
           aarch64-linux-gnu-gcc -O2 -static -o arm-gpgx tests/arm_count.c local-media/gpgx/reference.a -lm -lpthread -ldl
-          for rev in "$BASELINE" "$IDLE" "$FM"; do
+          for rev in "$BASELINE" "$FM" "$LCD"; do
             git worktree add --detach "../$rev" "$rev"
             cargo +stable rustc --locked --offline --release --lib --features libretro \
               --target aarch64-unknown-linux-gnu --manifest-path "../$rev/Cargo.toml" \
@@ -138,7 +165,7 @@ jobs:
           done
           cargo +stable rustc --locked --offline --release --lib --features libretro --crate-type staticlib
           cc -O2 -DHASH_AV -o warm-base tests/arm_count.c target/release/libblastcore.a -lm -lpthread -ldl
-          for rev in "$BASELINE" "$IDLE" "$FM" gpgx; do
+          for rev in "$BASELINE" "$FM" "$LCD" gpgx; do
             aarch64-linux-gnu-nm "arm-$rev" | awk '$3=="arm_count_mark"{print $1}' > "mark-$rev"
             test "$(wc -l < "mark-$rev")" -eq 1
           done
@@ -173,7 +200,7 @@ jobs:
           test "$(wc -l < "$rom.expected")" -eq 36
           ./warm-gpgx "$rom" 1200 "$rom.gx"
           counts=()
-          for rev in "$BASELINE" "$IDLE" "$FM" gpgx; do
+          for rev in "$BASELINE" "$FM" "$LCD" gpgx; do
             if [ "$rev" = gpgx ]; then
               state=$rom.gx
             else
