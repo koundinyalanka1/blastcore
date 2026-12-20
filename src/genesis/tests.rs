@@ -1637,6 +1637,34 @@ fn only_a_ym2612_data_write_brings_the_chip_up_to_date() {
 }
 
 #[test]
+fn mixer_keeps_unpaired_samples_in_order_at_either_clock_boundary() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    g.hw.snd = SoundClock::new();
+    g.audio.clear();
+    let mut single = Genesis::new(SMOKE, None).unwrap();
+    single.hw.snd = SoundClock::new();
+    single.audio.clear();
+    for (fm, psg) in [(0, 3), (5, 0), (216, 218), (219, 217), (0, 2)] {
+        let samples = |n: i32| (0..n).map(|i| (i * 37, -i * 3));
+        g.hw.snd.ym_out.extend(samples(fm));
+        g.hw.snd.psg_out.extend(samples(psg));
+        g.mix_audio(0);
+        for v in samples(fm) {
+            single.hw.snd.ym_out.push(v);
+            single.mix_audio(0);
+        }
+        for v in samples(psg) {
+            single.hw.snd.psg_out.push(v);
+            single.mix_audio(0);
+        }
+        assert_eq!(g.audio, single.audio);
+        assert_eq!(g.hw.snd.ym_out, single.hw.snd.ym_out);
+        assert_eq!(g.hw.snd.psg_out, single.hw.snd.psg_out);
+        assert!(g.save_state() == single.save_state());
+    }
+}
+
+#[test]
 fn dac_writes_split_constant_samples_at_the_exact_master_clock() {
     let edge = 16 * YM_DIV;
     for (time, before) in [(edge - 1, 16), (edge, 16), (edge + 1, 17)] {
