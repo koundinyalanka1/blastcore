@@ -1280,6 +1280,8 @@ pub struct Sms {
     sample_cyc: u32,
     fm_sum: i32,
     psg_blip: Blip,
+    // Derived only from the input levels, so these rows need no save data.
+    mono_steps: [blip::MonoSteps; 2],
     fm_delay: Delay,
     /// GPGX's treble response for the PSG; only its delay when `hp` is
     /// bypassed.
@@ -1517,6 +1519,7 @@ impl Sms {
             sample_cyc: 0,
             fm_sum: 0,
             psg_blip: Blip::new(),
+            mono_steps: Default::default(),
             fm_delay: Delay::new(),
             treble: Treble::new(),
             fm_treble: Treble::new(),
@@ -1809,13 +1812,19 @@ impl Sms {
 
     fn clock_audio(&mut self, cycles: u32) {
         if self.hw.fm_enabled {
-            self.mix::<true>(cycles);
+            self.mix::<true, false>(cycles);
+            return;
+        }
+        if cycles >= SAMPLE_CYCLES && self.hw.psg.stereo == 0xff && self.hw.psg.every_tick() {
+            // No register write can intervene during this call. An audible
+            // counter that reloads to one will expire on every tick.
+            self.mix::<false, true>(cycles);
         } else {
-            self.mix::<false>(cycles);
+            self.mix::<false, false>(cycles);
         }
     }
 
-    fn mix<const FM: bool>(&mut self, mut cycles: u32) {
+    fn mix<const FM: bool, const DENSE: bool>(&mut self, mut cycles: u32) {
         if self.psg_acc >= 16 {
             self.psg_acc -= 16;
             self.hw.psg.tick();
@@ -1823,7 +1832,11 @@ impl Sms {
         }
         // Samples and FM ticks cannot change the PSG counters. Keep the
         // next audible edge until the tick that actually reaches it.
-        let mut edge = 16 * self.hw.psg.next_edge();
+        let mut edge = if DENSE {
+            16
+        } else {
+            16 * self.hw.psg.next_edge()
+        };
         while cycles > 0 {
             let to_psg = edge - self.psg_acc;
             let to_sample = SAMPLE_CYCLES - self.sample_cyc;
@@ -1908,10 +1921,24 @@ impl Sms {
             }
             if self.psg_acc >= edge {
                 self.psg_acc -= edge;
-                self.hw.psg.through_edge(edge / 16);
-                self.push_psg();
-                if cycles > 0 {
-                    edge = 16 * self.hw.psg.next_edge();
+                // At sample phase zero we can consume this tick plus
+                // four more if no sound write or sample intervenes.
+                if DENSE && self.sample_cyc == 0 && cycles >= 64 {
+                    let mut levels = [0; 5];
+                    for level in &mut levels {
+                        self.hw.psg.tick();
+                        *level = psg::to_mix(self.hw.psg.output().0);
+                    }
+                    self.psg_blip.mono_steps(levels, &mut self.mono_steps);
+                    cycles -= 64;
+                    self.sample_cyc = 64;
+                    // The same channel continues to expire every tick.
+                } else {
+                    self.hw.psg.through_edge(edge / 16);
+                    self.push_psg();
+                    if !DENSE && cycles > 0 {
+                        edge = 16 * self.hw.psg.next_edge();
+                    }
                 }
             }
         }

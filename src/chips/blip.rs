@@ -95,6 +95,16 @@ pub struct Blip {
     last: [i32; 2],
 }
 
+/// Contribution of five equally spaced mono changes in one sample.
+/// The initial level and all five endpoints determine the entire row,
+/// independently of the integrator, ring position and pending impulses.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MonoSteps {
+    start: [i32; 2],
+    levels: [i32; 5],
+    taps: [[[i32; 2]; WIDTH]; 2],
+}
+
 impl Default for Blip {
     fn default() -> Self {
         Self::new()
@@ -172,6 +182,33 @@ impl Blip {
                 }
             }
         }
+    }
+
+    /// The SMS has exactly five PSG ticks per sample. Periods zero
+    /// and one often alternate between just two rows for a whole frame.
+    pub(crate) fn mono_steps(&mut self, levels: [i32; 5], rows: &mut [MonoSteps; 2]) {
+        let row = &mut rows[usize::from(levels[0] < levels[1])];
+        if row.start != self.last || row.levels != levels {
+            let mut impulse = Self {
+                last: self.last,
+                ..Self::new()
+            };
+            for (i, level) in levels.into_iter().enumerate() {
+                impulse.set(level, level, i as u32, 5);
+            }
+            row.start = self.last;
+            row.levels = levels;
+            row.taps = [impulse.buf; 2];
+        }
+        // Add the rotated row once. Modular addition permits regrouping
+        // even with pending stereo impulses from a loaded state.
+        let start = WIDTH - self.pos;
+        let taps = &row.taps.as_flattened()[start..start + WIDTH];
+        for (slot, tap) in self.buf.iter_mut().zip(taps) {
+            slot[0] = slot[0].wrapping_add(tap[0]);
+            slot[1] = slot[1].wrapping_add(tap[1]);
+        }
+        self.last = [levels[4]; 2];
     }
 
     /// Consume and return the next band-limited stereo sample.
