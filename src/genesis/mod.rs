@@ -23,7 +23,6 @@ use crate::scd::Scd;
 use crate::state::{StateReader, StateWriter};
 use cart::Cart;
 use io::{Gun, Io, button};
-use std::collections::VecDeque;
 use vdp::{LINE_MCLK, Vdp};
 
 pub const NTSC_MCLK: u32 = 53_693_175;
@@ -72,9 +71,10 @@ struct SoundClock {
     psg_blip: Blip,
     /// Delays FM output by `blip::DELAY` samples so it stays phase-aligned with `psg_blip`.
     fm_delay: Delay,
-    /// Samples of each chip waiting for the other's.
-    ym_out: VecDeque<(i32, i32)>,
-    psg_out: VecDeque<(i32, i32)>,
+    /// Contiguous sample blocks. Each mix consumes the shared prefix
+    /// and keeps only the samples by which one chip leads the other.
+    ym_out: Vec<(i32, i32)>,
+    psg_out: Vec<(i32, i32)>,
 }
 
 /// Samples a chip can be ahead of the other at a frame boundary.
@@ -92,8 +92,8 @@ impl SoundClock {
             psg_end: YM_DIV,
             psg_blip: Blip::new(),
             fm_delay: Delay::new(),
-            ym_out: VecDeque::with_capacity(MIX_CAPACITY),
-            psg_out: VecDeque::with_capacity(MIX_CAPACITY),
+            ym_out: Vec::with_capacity(MIX_CAPACITY),
+            psg_out: Vec::with_capacity(MIX_CAPACITY),
         }
     }
 
@@ -106,7 +106,7 @@ impl SoundClock {
         if self.ym_next >= end + YM_DIV {
             let k = (self.ym_next - end) / YM_DIV;
             for _ in 0..k {
-                self.ym_out.pop_back();
+                self.ym_out.pop();
             }
             self.ym_next -= k * YM_DIV;
         }
@@ -144,7 +144,7 @@ impl SoundClock {
             for i in 0..SOUND_QUEUE {
                 let v = (r.i32(), r.i32());
                 if i < n {
-                    q.push_back(v);
+                    q.push(v);
                 }
             }
         }
@@ -164,7 +164,7 @@ impl SoundClock {
             for i in 0..SOUND_QUEUE {
                 let v = (r.i32(), r.i32());
                 if i < n {
-                    q.push_back(v);
+                    q.push(v);
                 }
             }
         }
@@ -335,21 +335,25 @@ impl Hw {
     /// Run the YM2612 to frame master clock `t`: every sample that starts
     /// before it (GPGX `fm_update`).
     fn ym_to(&mut self, t: u32) {
-        let span = t.saturating_sub(self.snd.ym_next);
-        if span > 3 * YM_DIV {
-            let samples = span.div_ceil(YM_DIV);
-            if let Some(level) = self.ym.constant_span(samples) {
-                let out = &mut self.snd.ym_out;
-                out.resize(out.len() + samples as usize, level);
-                self.snd.ym_next += samples * YM_DIV;
-                return;
-            }
+        let snd = &mut self.snd;
+        if snd.ym_next >= t {
+            return;
         }
-        while self.snd.ym_next < t {
-            let s = self.ym.clock();
-            self.snd.ym_out.push_back(s);
-            self.snd.ym_next += YM_DIV;
+        let span = t - snd.ym_next;
+        if span <= YM_DIV {
+            snd.ym_out.push(self.ym.clock());
+            snd.ym_next += YM_DIV;
+            return;
         }
+        let count = span.div_ceil(YM_DIV);
+        if count >= 4
+            && let Some(level) = self.ym.constant_span(count)
+        {
+            snd.ym_out.resize(snd.ym_out.len() + count as usize, level);
+        } else {
+            snd.ym_out.extend((0..count).map(|_| self.ym.clock()));
+        }
+        snd.ym_next += count * YM_DIV;
     }
 
     /// Run the PSG to frame master clock `t`: every tick before it (GPGX
@@ -368,7 +372,7 @@ impl Hw {
         if edge >= t && t.saturating_sub(s.psg_end) >= (blip::WIDTH as u32 + 8) * YM_DIV {
             let n = 1 + (t - s.psg_end) / YM_DIV;
             for _ in 0..blip::WIDTH {
-                s.psg_out.push_back(s.psg_blip.step());
+                s.psg_out.push(s.psg_blip.step());
             }
             let flat = n as usize - blip::WIDTH;
             let level = s.psg_blip.advance_flat(flat);
@@ -377,7 +381,7 @@ impl Hw {
         }
         loop {
             if s.psg_end <= edge && s.psg_end <= t {
-                s.psg_out.push_back(s.psg_blip.step());
+                s.psg_out.push(s.psg_blip.step());
                 s.psg_end += YM_DIV;
             } else if edge < t && edge < s.psg_end {
                 let frac = YM_DIV.saturating_sub(s.psg_end - edge);
@@ -2026,9 +2030,9 @@ impl Genesis {
         // damaged save state cannot panic a debug build.
         let add = |(a, b): (i32, i32), (c, d): (i32, i32)| (a.wrapping_add(c), b.wrapping_add(d));
         let snd = &mut self.hw.snd;
-        while !snd.ym_out.is_empty() && !snd.psg_out.is_empty() {
-            let (fl, fr) = snd.ym_out.pop_front().unwrap_or_default();
-            let psg = snd.psg_out.pop_front().unwrap_or_default();
+        let n = snd.ym_out.len().min(snd.psg_out.len());
+        let samples = snd.ym_out.drain(..n).zip(snd.psg_out.drain(..n));
+        for ((fl, fr), psg) in samples {
             // GPGX's levels, measured: 32 per YM2612 DAC step, 4,200 per PSG
             // channel at full volume (ROADMAP, 2026-12-04 audio entry).
             let fm = snd
