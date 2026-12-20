@@ -89,7 +89,10 @@ fn kernel() -> &'static [[i32; 2 * WIDTH]; PHASES + 1] {
 
 #[derive(Clone, Debug)]
 pub struct Blip {
-    buf: [[i32; 2]; WIDTH],
+    // Keep the right channel as a difference from the left until
+    // consumption. A mono transition then updates just one impulse row.
+    left: [i32; WIDTH],
+    difference: [i32; WIDTH],
     pos: usize,
     acc: [i32; 2],
     last: [i32; 2],
@@ -104,7 +107,8 @@ impl Default for Blip {
 impl Blip {
     pub fn new() -> Self {
         Self {
-            buf: [[0; 2]; WIDTH],
+            left: [0; WIDTH],
+            difference: [0; WIDTH],
             pos: 0,
             acc: [0; 2],
             last: [0; 2],
@@ -143,50 +147,40 @@ impl Blip {
         };
         let (dl0, dl1) = split(dl);
         let (dr0, dr1) = split(dr);
-        let tap =
-            |d0: i32, d1: i32, a: i32, b: i32| d0.wrapping_mul(a).wrapping_add(d1.wrapping_mul(b));
-        // Unroll four taps at a time on 32-bit ARM for scalar multiplies.
-        // Elsewhere leave the entire row available to the vectorizer.
-        const GROUP: usize = if cfg!(target_arch = "arm") { 4 } else { WIDTH };
-        let groups = self
-            .buf
-            .as_chunks_mut::<GROUP>()
-            .0
-            .iter_mut()
-            .zip(h0.as_chunks::<GROUP>().0)
-            .zip(h1.as_chunks::<GROUP>().0);
-        if dl == dr {
-            // A mono step needs only one tap for both sides.
-            for ((slots, a), b) in groups {
-                for i in 0..GROUP {
-                    let v = tap(dl0, dl1, a[i], b[i]);
-                    slots[i][0] = slots[i][0].wrapping_add(v);
-                    slots[i][1] = slots[i][1].wrapping_add(v);
-                }
+        let add = |row: &mut [i32; WIDTH], d0: i32, d1: i32| {
+            for i in 0..WIDTH {
+                let v = d0.wrapping_mul(h0[i]).wrapping_add(d1.wrapping_mul(h1[i]));
+                row[i] = row[i].wrapping_add(v);
             }
-        } else {
-            for ((slots, a), b) in groups {
-                for i in 0..GROUP {
-                    slots[i][0] = slots[i][0].wrapping_add(tap(dl0, dl1, a[i], b[i]));
-                    slots[i][1] = slots[i][1].wrapping_add(tap(dr0, dr1, a[i], b[i]));
-                }
-            }
+        };
+        if dl != 0 {
+            add(&mut self.left, dl0, dl1);
+        }
+        if dl != dr {
+            // Subtract the split values separately. The fixed-point
+            // interpolation rounds, so splitting dr - dl would differ.
+            add(
+                &mut self.difference,
+                dr0.wrapping_sub(dl0),
+                dr1.wrapping_sub(dl1),
+            );
         }
     }
 
     /// Consume and return the next band-limited stereo sample.
     pub fn step(&mut self) -> (i32, i32) {
-        let s = self.buf[self.pos];
-        self.buf[self.pos] = [0, 0];
+        let l = std::mem::take(&mut self.left[self.pos]);
+        let r = l.wrapping_add(std::mem::take(&mut self.difference[self.pos]));
         self.pos = (self.pos + 1) & (WIDTH - 1);
-        self.acc[0] = self.acc[0].wrapping_add(s[0]);
-        self.acc[1] = self.acc[1].wrapping_add(s[1]);
+        self.acc[0] = self.acc[0].wrapping_add(l);
+        self.acc[1] = self.acc[1].wrapping_add(r);
         self.level()
     }
 
     /// Consume a constant run once all pending impulses have drained.
     pub(crate) fn advance_flat(&mut self, n: usize) -> (i32, i32) {
-        debug_assert_eq!(self.buf, [[0, 0]; WIDTH]);
+        debug_assert_eq!(self.left, [0; WIDTH]);
+        debug_assert_eq!(self.difference, [0; WIDTH]);
         self.pos = (self.pos + n) & (WIDTH - 1);
         self.level()
     }
@@ -201,9 +195,10 @@ impl Blip {
         for v in [self.acc[0], self.acc[1], self.last[0], self.last[1]] {
             w.i32(v);
         }
-        for pair in &self.buf {
-            w.i32(pair[0]);
-            w.i32(pair[1]);
+        // Save the original interleaved left and right channels.
+        for (&l, &d) in self.left.iter().zip(&self.difference) {
+            w.i32(l);
+            w.i32(l.wrapping_add(d));
         }
     }
 
@@ -211,8 +206,9 @@ impl Blip {
         self.pos = (r.u8() as usize) & (WIDTH - 1);
         self.acc = [r.i32(), r.i32()];
         self.last = [r.i32(), r.i32()];
-        for pair in &mut self.buf {
-            *pair = [r.i32(), r.i32()];
+        for (l, d) in self.left.iter_mut().zip(&mut self.difference) {
+            *l = r.i32();
+            *d = r.i32().wrapping_sub(*l);
         }
     }
 }
@@ -284,11 +280,13 @@ mod tests {
         for phase in 0..PHASES {
             for pos in 0..WIDTH {
                 let mu = [0, 1, 127, 255][(phase + pos) & 3];
-                let delta = match (phase + pos) % 5 {
+                let delta = match (phase + pos) % 7 {
                     0 => [4200, 4200],
                     1 => [-4200, 0],
                     2 => [0, 8191],
                     3 => [-379, 443],
+                    4 => [i32::MIN, i32::MIN],
+                    5 => [i32::MAX, -1],
                     _ => [i32::MAX, i32::MIN],
                 };
                 let fine = (phase << SUB_SHIFT) + mu;
@@ -304,7 +302,14 @@ mod tests {
                     }
                 }
                 b.set(last[0], last[1], fine as u32, FINE as u32);
-                assert_eq!(b.buf, expected, "phase {phase}, position {pos}");
+                let mut w = StateWriter::new();
+                b.save(&mut w);
+                let mut r = StateReader::new(&w.buf);
+                assert_eq!(r.u8() as usize, pos);
+                assert_eq!([r.i32(), r.i32()], b.acc);
+                assert_eq!([r.i32(), r.i32()], last);
+                let actual: [[i32; 2]; WIDTH] = std::array::from_fn(|_| [r.i32(), r.i32()]);
+                assert_eq!(actual, expected, "phase {phase}, position {pos}");
                 b.step();
                 expected[pos] = [0, 0];
             }
