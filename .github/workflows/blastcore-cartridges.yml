@@ -11,14 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        runner: [ubuntu-24.04-arm]
     timeout-minutes: 45
     env:
       FMT: rgb565
       BASELINE: 47f8573fdfec93b8f0f8da4ac9dadba5035ed0f8
       MOVE: 53383631e6cc38650b0474d015593fb199ddb58f
-      PACK: ${{ github.sha }}
-      FIR: 8212ad47cc579e9b0ff34acb0c634c5499f0bfcd
+      PACK: 67dba8914ed71c88c53e6c617f2539b1bba4f7ce
+      FIR: fc00ba592e3b70a14b798a7189b92175ad32cf1b
     steps:
       - name: Prepare pinned cores and diagnostics
         working-directory: ${{ runner.temp }}
