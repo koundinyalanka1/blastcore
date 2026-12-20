@@ -28,13 +28,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__ANDROID__) && defined(__arm__)
+#if defined(__ANDROID__) && (defined(__arm__) || defined(__aarch64__))
 /* Static Bionic checks PT_TLS before main. Some NDK releases leave it at
  * 8-byte alignment. Reserve eight pointer slots of alignment for the ARM
  * thread control block even at API levels where C uses emulated TLS.
  * Retain this one-byte zero-fill section under linker garbage collection. */
 __asm__(".pushsection .tbss.arm_count,\"awTR\",%nobits\n"
+#if defined(__aarch64__)
+        ".balign 64\n"
+#else
         ".balign 32\n"
+#endif
         ".zero 1\n"
         ".popsection\n");
 #endif
