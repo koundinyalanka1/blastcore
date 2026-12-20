@@ -157,10 +157,9 @@ pub(crate) fn expand_sms<const W: usize>(frame: &mut [u32], indices: &[u8; W], l
         target_endian = "little",
         any(target_os = "linux", target_os = "android")
     ))]
-    if W == 256 && crate::arm_neon::available() {
-        let src = indices.as_slice().try_into().unwrap();
+    if crate::arm_neon::available() {
         // SAFETY: the CPU advertises NEON for this process.
-        unsafe { crate::arm_neon::expand_sms(frame.try_into().unwrap(), src, lut) };
+        unsafe { crate::arm_neon::expand_sms(frame.try_into().unwrap(), indices, lut) };
         return;
     }
     #[cfg(all(
