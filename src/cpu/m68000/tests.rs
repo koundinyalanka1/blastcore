@@ -415,7 +415,10 @@ fn absolute_byte_moves_keep_bus_order_flags_and_upper_register_bits() {
             writes8: Vec::new(),
         };
         let words = [
-            0x13fc, 0x0180, 0x12a1, 0x0003, // MOVE.B #$80,$A10003
+            0x13fc,
+            0x0180,
+            0x12a1,
+            0x0003, // MOVE.B #$80,$A10003
             0x1039u16 | (reg << 9),
             0x34a1,
             0x0005,
