@@ -325,6 +325,35 @@ impl M68kBus for WriteLogBus {
 }
 
 #[test]
+fn tst_widths_preserve_x_and_tas_still_writes() {
+    let mut bus = WriteLogBus::new();
+    for op in 0x4a00u16..=0x4abf {
+        let (mode, reg) = (op >> 3 & 7, op & 7);
+        let want = if mode == 1 || (mode == 7 && reg >= 2) {
+            34
+        } else {
+            4 + M68000::ea_time(mode, reg, op >= 0x4a80)
+        };
+        assert_eq!(base_cycles(op), want, "TST {op:04x}");
+    }
+    for (op, flags, value) in [
+        (0x4a03, Z, 0x0000_8000),
+        (0x4a43, N, 0x0000_8000),
+        (0x4a83, 0, 0x0000_8000),
+        (0x4ac3, Z, 0x0000_8080),
+    ] {
+        bus.put16(0x1000, op);
+        let mut cpu = M68000::new();
+        cpu.pc = 0x1000;
+        cpu.set_sr(0x271f);
+        cpu.d[3] = 0x0000_8000;
+        assert_eq!(cpu.step(&mut bus), 4);
+        assert_eq!(cpu.sr(), 0x2710 | flags);
+        assert_eq!(cpu.d[3], value);
+    }
+}
+
+#[test]
 fn dbcc_checks_all_conditions_and_only_decrements_the_low_word() {
     let mut bus = WriteLogBus::new();
     bus.put16(0x1002, 0xfffa);

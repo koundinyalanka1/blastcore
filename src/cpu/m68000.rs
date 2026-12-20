@@ -906,7 +906,9 @@ impl M68000 {
             0x4 => match op {
                 0x4e71 => Ok(()),
                 _ if op & 0x1c0 == 0x1c0 => self.op_lea(bus, mode, reg, rx),
-                0x4a00..=0x4abf => self.op_tst(bus, mode, reg, 1 << ((op >> 6) & 3)),
+                0x4a00..=0x4a3f => self.op_tst::<B, 1>(bus, mode, reg),
+                0x4a40..=0x4a7f => self.op_tst::<B, 2>(bus, mode, reg),
+                0x4a80..=0x4abf => self.op_tst::<B, 4>(bus, mode, reg),
                 _ => self.group4(bus, op, mode, reg, rx),
             },
             0x5 if op & 0xf8 == 0xc8 => self.dbcc(bus, op, reg),
@@ -1518,25 +1520,23 @@ impl M68000 {
                     self.movem(bus, op, mode, reg, false)
                 }
             },
-            0xa => {
-                if size == 3 {
-                    if mode == 1 || !Self::alterable(mode, reg) {
-                        return self.illegal(bus);
-                    }
-                    let dst = self.ea(bus, mode, reg, 1)?;
-                    let v = self.read_op(bus, dst, 1)?;
-                    self.set_nz_keep_x(v, 1);
-                    if mode == 0 {
-                        self.write_op(bus, dst, 1, v | 0x80)?;
-                    } else {
-                        self.cycles += 6 + Self::ea_time(mode, reg, false);
-                        if bus.tas_writeback() {
-                            self.write_op(bus, dst, 1, v | 0x80)?;
-                        }
-                    }
-                    return Ok(());
+            // The main decoder handles TST. Only TAS has size bits 11.
+            0xa if size == 3 => {
+                if mode == 1 || !Self::alterable(mode, reg) {
+                    return self.illegal(bus);
                 }
-                self.op_tst(bus, mode, reg, size_bits(size).unwrap())
+                let dst = self.ea(bus, mode, reg, 1)?;
+                let v = self.read_op(bus, dst, 1)?;
+                self.set_nz_keep_x(v, 1);
+                if mode == 0 {
+                    self.write_op(bus, dst, 1, v | 0x80)?;
+                } else {
+                    self.cycles += 6 + Self::ea_time(mode, reg, false);
+                    if bus.tas_writeback() {
+                        self.write_op(bus, dst, 1, v | 0x80)?;
+                    }
+                }
+                Ok(())
             }
             0xc if size >= 2 => self.movem(bus, op, mode, reg, true),
             _ => self.illegal(bus),
@@ -1557,16 +1557,17 @@ impl M68000 {
         Ok(())
     }
 
-    /// TST of `sz` bytes (1, 2 or 4) at `mode` and `reg`.
+    /// Specialize TST by width so the read, mask and sign test share
+    /// a constant size. A failed read still precedes the cycle charge.
     #[inline(never)]
-    fn op_tst<B: M68kBus>(&mut self, bus: &mut B, mode: u16, reg: u16, sz: u32) -> R<()> {
+    fn op_tst<B: M68kBus, const SIZE: u32>(&mut self, bus: &mut B, mode: u16, reg: u16) -> R<()> {
         if mode == 1 || !Self::alterable(mode, reg) {
             return self.illegal(bus);
         }
-        let src = self.ea_inline(bus, mode, reg, sz)?;
-        let v = self.read_op(bus, src, sz)?;
-        self.cycles += Self::ea_time(mode, reg, sz == 4);
-        self.set_nz_keep_x(v, sz);
+        let src = self.ea_inline(bus, mode, reg, SIZE)?;
+        let v = self.read_op(bus, src, SIZE)?;
+        self.cycles += Self::ea_time(mode, reg, SIZE == 4);
+        self.set_nz_keep_x(v, SIZE);
         Ok(())
     }
 
