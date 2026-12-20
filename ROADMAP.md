@@ -412,6 +412,105 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-20 · Device frame checks and the 327-cartridge rerun (M14k)
+
+Recheck main `8ad4ae7` with both library orders and the same frame and
+sample checks used for `7ead7d2`. The host results depend on CPU and
+workload. The Android figures below count instructions on a guest CPU.
+
+#### Native host timings
+
+Use `FMT=rgb565 python3 scripts/sweep-frame-pacing.py <library> local-media/gpgx_ref.so all.list pairs --bench ./core_bench --frames 1200 --resume`.
+On Linux Neoverse-N2, each column shows median uncapped FPS across
+games. Each rate combines both orders after 1,200 warmup frames per
+order. The final column counts games with less elapsed time in both
+orders. Process CPU time gave the same winners.
+
+| System | Main FPS | GPGX FPS | Both orders |
+| --- | ---: | ---: | ---: |
+| Genesis | 3,524.7 | 2,637.6 | 109/112 |
+| Game Gear | 14,083.0 | 9,122.2 | 50/50 |
+| Master System | 13,368.7 | 7,962.2 | 115/115 |
+| SG-1000 | 13,847.0 | 8,125.0 | 50/50 |
+| All cartridges | 11,829.1 | 6,783.5 | 324/327 |
+
+The three Genesis losses were Error Rush (3,724 vs 3,977), Rick
+Dangerous 2 (3,144 vs 3,218) and Virtua Worm 2 (3,535 vs 3,553).
+Master System Sonic Blast reached 13,369 vs 6,828. On an AMD EPYC
+9V74, repeat the same command on a 22-game priority list. Main won
+both orders on 20, including Sonic Blast (11,617 vs 6,227). It lost
+on Gravity Pig (3,313 vs 3,403) and Space Hawks (4,401 vs 5,228).
+Both games won on the N2.
+
+The N2 and EPYC runs covered 784,800 and 52,800 timed frames per
+core. Main missed zero deadlines on either clock. Both libraries
+passed the per-frame audio and video delivery checks, with a maximum
+audio clock error of 0.0214272 ms on main. These checks measure core
+callbacks. They cannot detect latency in a phone's display or speakers.
+
+#### Android and additional experiments
+
+For Android ARM64, use the API 24 NDK harness described below, with
+1,200 warmup, 12 settling and 36 measured frames per game. On
+`qemu-aarch64 -cpu cortex-a53` main beat GPGX on instruction count
+on 315/327 cartridges. There were 107/112 Genesis, 45/50 Game Gear,
+114/115 Master System and 49/50 SG-1000 wins. In addition to the
+five Genesis gaps recorded below, the losses were The Ottifants,
+Ren & Stimpy, Sonic 2, Defenders of Oasis, Space Harrier, Space Hawks
+and Bank Panic.
+
+- On the same Android run, packing the YM2612 stereo sum in `8f5f91a`
+  lowered work on 112/112 Genesis games (median −0.636%). Five
+  unrelated 8-bit runs added 4 to 8 instructions over 36 frames.
+  With the 12-frame x86-64 Callgrind check, Genesis improved by a
+  median 0.254%, with 215 unchanged. Specializing 68000 TST in
+  `4295421` increased work relative to `8f5f91a` on 43 Genesis
+  games on Android and 31 on x86-64. Keep the TST change separate.
+- On both native hosts, the two experimental builds matched main
+  under `HASH_STATE=1 STATE_EVERY=37 ./core_hash <library> <rom> 600`
+  in RGB565 on all 327 and XRGB8888 on 112 Genesis games. Six
+  6,000-frame checks and the Pico and Sega CD rewind fixtures also
+  matched. The TST build passed 261,894 state and cycle cases plus
+  55,606 address errors. The maximum tone difference for both
+  experiments was 0.17 dB. Use the vector and tone commands below.
+- The mapper and LCD build `ba57b25` beat GPGX on 214/215 Android
+  8-bit counts, missing Bank Panic by 1.90%. It also increased work
+  against main on 22 Android and 16 x86-64 games. Keep it separate.
+  All 215 matched in RGB565 and XRGB8888, including a further 50
+  Game Gear replays each with the extended view and LCD filter.
+- On Android ARMv7 from boot, the NEON impulse loop in `6e44d30`
+  saved instructions on 53/62 games against main with the other
+  nine unchanged. All measured pictures and PCM matched the host.
+  Baku Baku Animal went from 1,574,005 to 1,254,038 instructions
+  per frame against 1,263,169 for GPGX. The five `chips::blip::tests`
+  passed on `qemu-arm -cpu cortex-a7` and on
+  `-cpu cortex-a7,neon=off,vfp-d32=off`, checking the advertised
+  hardware capability first. Disabling NEON alone was an invalid
+  QEMU configuration.
+
+#### Measuring a connected Android device
+
+The [device instructions](docs/DIAGNOSTICS.md#paired-measurements-on-an-android-device)
+use `--adb SERIAL` and optional `--android-cpu N` on the existing paired
+sweep. Verify each transfer, preserve the extension, run both orders,
+pull both audio and timing traces and clean up the temporary directory.
+The resume identity includes the OS build, model, ABI, CPU selection
+and a digest of the serial. The benchmark is a separate shell executable.
+No app, packaged core, runtime download or ROM distribution changes.
+
+- [Checks for `71f683a`](https://github.com/koundinyalanka1/blastcore/actions/runs/50616818246)
+  passed `bash scripts/check.sh` on Linux and macOS. The Python sweep
+  tests substitute the ADB transport, run the host benchmark in both
+  orders and check verified transfers, cache identity, corrupt transfers,
+  invalid device selection and cleanup.
+- `bash scripts/check-mobile.sh android` used NDK 30.0.16248370 to
+  build the benchmark for API 24
+  arm64-v8a, armeabi-v7a and x86_64 and check the core libraries.
+  The iOS packaging and both Flutter checks also passed.
+- **Not run** on a physical Android or iOS device. Device FPS, Android
+  shell permissions and affinity, thermals, sustained battery use,
+  end-to-end audio latency and store review remain unverified.
+
 ### 2026-12-20 · 68000 timing, YM2612 clocks and sample queues (M14k)
 
 Starting at `1e7a922`, [`67acf52`](https://github.com/koundinyalanka1/blastcore/commit/67acf520292ef47c04d8c1280ac03780873d8325)
