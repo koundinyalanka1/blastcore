@@ -1872,7 +1872,10 @@ fn plain_runs_account_for_each_instruction_on_every_exit() {
         // The refresh advances the bus clock only.
         assert_eq!(g.prev_start, 70);
         assert_eq!(g.cpu.opcode(), last[0]);
-        assert_eq!(g.cpu.total_cycles, base + 8 + u64::from(g.cpu.inst_cycles()));
+        assert_eq!(
+            g.cpu.total_cycles,
+            base + 8 + u64::from(g.cpu.inst_cycles())
+        );
     }
 }
 
