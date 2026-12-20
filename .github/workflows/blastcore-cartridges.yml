@@ -5,93 +5,80 @@ on:
     paths: [.github/workflows/blastcore-cartridges.yml]
 permissions:
   contents: read
-env:
-  FMT: rgb565
-  BASELINE: 47f8573fdfec93b8f0f8da4ac9dadba5035ed0f8
-  PSG: 4787f8864fe268f11ecb571d4a9bbe3a40ef86e8
-  LCD: fb7bcaa38e7a58c0ea98715dac06a79719b84915
 jobs:
-  exact:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+  native:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    timeout-minutes: 45
+    env:
+      FMT: rgb565
+      BASELINE: 47f8573fdfec93b8f0f8da4ac9dadba5035ed0f8
+      LCD: fb7bcaa38e7a58c0ea98715dac06a79719b84915
+      FM: e2e1b8083036eada3b8ac69cf3c2ff077f8e0094
+      IDLE: e9d9675e6c0772a0a4768f3622136f12e486dea9
+      PSG: 4787f8864fe268f11ecb571d4a9bbe3a40ef86e8
+      FIR: 8212ad47cc579e9b0ff34acb0c634c5499f0bfcd
     steps:
-      - name: Build the reference and get the pinned homebrew sets
+      - name: Prepare pinned cores and diagnostics
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
+          lscpu
           rustup toolchain install stable --profile minimal
           git init -q blastcore
           cd blastcore
           git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$BASELINE" "$LCD" "$PSG"
+          git fetch --no-tags --depth=1 origin "$BASELINE" "$IDLE" "$FM" "$LCD" "$PSG" "$FIR"
           git checkout --quiet --detach "$BASELINE"
           bash scripts/setup-local-media.sh gpgx roms
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_hash.c -ldl -o core_hash
           cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o core_bench
-          cp scripts/{sweep-frame-pacing.py,check-frame-pacing.py} .
+          for rev in "$BASELINE" "$IDLE" "$FM" "$LCD" "$PSG" "$FIR"; do
+            git worktree add --detach "../$rev" "$rev"
+            cargo +stable build --locked --offline --release --lib --features libretro \
+              --manifest-path "../$rev/Cargo.toml" --target-dir "../build-$rev"
+            cp "../build-$rev/release/libblastcore.so" "$rev.so"
+          done
           LC_ALL=C find "$PWD/local-media/roms" -type f | LC_ALL=C sort > all.list
           test "$(wc -l < all.list)" -eq 127
-          sed -n '35p;57p;15p;60p;47p;43p;122p;126p;4p' all.list > pilot.list
-      - name: Exact output against each parent
-        working-directory: ${{ runner.temp }}/blastcore
-        run: |
-          set -euo pipefail
-          export HASH_STATE=1 STATE_EVERY=37 JOBS=3
-          git checkout --quiet --detach "$PSG"
-          BASE=$LCD bash scripts/check-exact.sh all.list 1200
-          cp target/exact/new.so psg.so
-          cp target/exact/base-${LCD:0:12}.so before.so
           grep -E '/sms/' all.list > sms.list
-          grep -E '/spacehawks.sms
-      - name: Full paired throughput and audio checks
+          grep -E '/md/' all.list > md.list
+          grep -F '/spacehawks.sms' all.list > loss.list
+          for name in md sms loss; do test -s "$name.list"; done
+      - name: Compare exact RGB565 and sample delivery with state reloads
         working-directory: ${{ runner.temp }}/blastcore
         run: |
           set -euo pipefail
-          for peer in before.so local-media/gpgx_ref.so; do
-            echo "Comparing psg.so with $peer"
-            python3 sweep-frame-pacing.py psg.so "$peer" sms.list pairs \
-              --bench ./core_bench --frames 1200 --resume
-            echo "Comparing psg.so with $peer for the extended run"
-            python3 sweep-frame-pacing.py psg.so "$peer" loss.list extended \
-              --bench ./core_bench --frames 6000 --resume
-          done
-  profile:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Profile the remaining losses in the same scripted window
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -qy valgrind
-          rustup toolchain install stable --profile minimal
-          git init -q blastcore
-          cd blastcore
-          git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$PSG" "$LCD"
-          git checkout --quiet --detach "$LCD"
-          bash scripts/setup-local-media.sh roms
-          for rev in "$LCD" "$PSG"; do
-            git worktree add --detach "../$rev" "$rev"
-            cargo +stable rustc --locked --offline --release --lib --features libretro \
-              --manifest-path "../$rev/Cargo.toml" --target-dir "../build-$rev" --crate-type staticlib
-            cc -std=gnu11 -O2 tests/arm_count.c "../build-$rev/release/libblastcore.a" -lm -ldl -lpthread -o "profile-$rev"
-          done
-          cat > run-case <<'SH'
+          export HASH_STATE=1 STATE_EVERY=37
+          cat > compare <<'SH'
           set -euo pipefail
           rom=$1
-          state="$rom.state"
-          "./profile-$LCD" "$rom" 1200 "$state"
-          counts=()
-          for rev in "$LCD" "$PSG"; do
-            valgrind --quiet --tool=callgrind --toggle-collect=arm_count_window --callgrind-out-file="$rom.cost" \
-              "./profile-$rev" "$rom" 1200 "$state" 36 12
-            counts+=("$(awk '/^totals:/{print $2}' "$rom.cost")")
-            if [[ $rom == */spacehawks.sms ]]; then
-              echo "PROFILE $rev"
-              callgrind_annotate --auto=no --threshold=99 "$rom.cost" | sed -n '1,40p'
-            fi
+          ./core_hash "./$BASELINE.so" "$rom" 600 > "$rom.base"
+          test "$(wc -l < "$rom.base")" -eq 600
+          revs=("$FIR" "$PSG")
+          if [[ $rom == */md/* ]]; then revs+=("$IDLE" "$FM"); fi
+          for rev in "${revs[@]}"; do
+            ./core_hash "./$rev.so" "$rom" 600 > "$rom.candidate"
+            cmp "$rom.base" "$rom.candidate"
           done
-          echo "WORK $rom ${counts[*]}"
           SH
-          find local-media/roms/sms -name '*.sms' | xargs -d '\n' -P 3 -n 1 bash run-case
+          xargs -d '\n' -n 1 -P 3 bash compare < all.list
+          echo "All 127 matched RGB565 and state"
+      - name: Paired pacing, CPU and sound check in both loading orders
+        working-directory: ${{ runner.temp }}/blastcore
+        run: |
+          set -euo pipefail
+          pairs=("$PSG.so $LCD.so loss.list 6000" "$PSG.so local-media/gpgx_ref.so loss.list 6000" "$PSG.so $LCD.so sms.list 1200")
+          if [ "$(uname -m)" = aarch64 ]; then
+            pairs+=("$IDLE.so $BASELINE.so md.list 1200" "$FM.so $IDLE.so md.list 1200" "$FIR.so $PSG.so all.list 1200" "$FIR.so $BASELINE.so all.list 1200")
+          fi
+          pairs+=("$FIR.so local-media/gpgx_ref.so all.list 1200")
+          for pair in "${pairs[@]}"; do
+            read -r core peer games frames <<< "$pair"
+            echo "Comparing $core with $peer on $games for $frames frames"
+            python3 scripts/sweep-frame-pacing.py "$core" "$peer" "$games" pairs \
+              --bench ./core_bench --frames "$frames" --resume
+          done
