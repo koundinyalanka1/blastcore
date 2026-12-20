@@ -57,4 +57,11 @@ done
         echo "16-bit video, audio, RAM and states matched for $rom"
     done
 )
+# A second copy of the same core exercises both benchmark orders without
+# needing a reference emulator. No CI timing threshold depends on host load.
+if command -v python3 >/dev/null; then
+    cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o "$out/core_bench"
+    python3 tests/test_frame_pacing.py
+    timeout 120 python3 tests/test_frame_sweep.py
+fi
 echo "Core artifacts: target/libretro-check/"
