@@ -250,7 +250,9 @@ struct Ch {
     pms: u8,
     ops: [Op; 4],
     // Kept together like the four increments, so the sample loop can
-    // advance a whole channel with one vector add and mask.
+    // advance a whole channel with one vector add. Only the low 20
+    // bits are hardware state. The sine lookup selects bits 10..19
+    // after modulation and save() discards the extra carry bits.
     phases: [u32; 4],
     fb_out: [i32; 2],
     mem_value: i32,
@@ -923,7 +925,7 @@ impl Ym2612 {
             ch.fb_out = [0; 2];
             ch.mem_value = 0;
             for (phase, inc) in ch.phases.iter_mut().zip(self.active_incs[c]) {
-                *phase = phase.wrapping_add(inc.wrapping_mul(remaining)) & 0xfffff;
+                *phase = phase.wrapping_add(inc.wrapping_mul(remaining));
             }
         }
         let elapsed = u32::from(self.eg_div) + remaining;
@@ -983,7 +985,7 @@ impl Ym2612 {
             }
             let incs = self.active_incs[c];
             for (phase, inc) in self.ch[c].phases.iter_mut().zip(incs) {
-                *phase = (*phase + inc) & 0xfffff;
+                *phase = phase.wrapping_add(inc);
             }
         }
 
@@ -1231,7 +1233,7 @@ impl Ym2612 {
             w.i32(c.fb_out[1]);
             w.i32(c.mem_value);
             for (o, phase) in c.ops.iter().zip(c.phases) {
-                w.u32(phase);
+                w.u32(phase & 0xfffff);
                 w.u16(o.att);
                 w.u8(o.eg as u8);
                 w.u8(o.ssgn);
@@ -1528,9 +1530,9 @@ mod tests {
                     // The phase moved on by that increment, from 0 after an
                     // SSG-EG loop, and is 0 after a CSM key-on.
                     let inc = if dac { 0 } else { inc };
-                    let phase = y.ch[c].phases[slot];
+                    let phase = y.ch[c].phases[slot] & 0xfffff;
                     assert!(
-                        phase == (phases[c][slot] + inc) & 0xfffff
+                        phase == phases[c][slot].wrapping_add(inc) & 0xfffff
                             || phase == inc
                             || (c == 2 && phase == 0),
                         "channel {c} slot {slot}: phase {phase:#x} from {:#x} by {inc:#x}",
@@ -1568,6 +1570,34 @@ mod tests {
         y.write(1, 0x24);
         y.write(0, 0xa0);
         y.write(1, 0x3a);
+    }
+
+    #[test]
+    fn phase_carries_change_neither_audio_nor_saved_state() {
+        for alg in 0..8 {
+            let mut y = Ym2612::new();
+            setup_sine(&mut y);
+            y.write(0, 0xb0);
+            y.write(1, 0x38 | alg);
+            y.write(0, 0x28);
+            y.write(1, 0xf0);
+            y.ch[0].phases = [u32::MAX, 0xfff0_0134, 0x800f_ffff, 0x0123_4567];
+            let mut masked = y.clone();
+            for _ in 0..512 {
+                for phase in &mut masked.ch[0].phases {
+                    *phase &= 0xfffff;
+                }
+                assert_eq!(y.clock(), masked.clock());
+            }
+            for phase in &mut masked.ch[0].phases {
+                *phase &= 0xfffff;
+            }
+            let mut a = StateWriter::new();
+            let mut b = StateWriter::new();
+            y.save(&mut a);
+            masked.save(&mut b);
+            assert_eq!(a.buf, b.buf);
+        }
     }
 
     #[test]
