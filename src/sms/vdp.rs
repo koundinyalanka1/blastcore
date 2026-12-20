@@ -647,7 +647,8 @@ impl Vdp {
         if _mode4 && self.lcd_only {
             // Keep the full stride so screen-space input and the frontend
             // use the same origin as the full picture.
-            crate::palette::expand(&mut line[48..208], &self.last_idx[48..208], &self.remap_lut);
+            let pixels = self.last_idx[48..208].try_into().unwrap();
+            crate::palette::expand_sms::<160>(&mut line[48..208], pixels, &self.remap_lut);
             return;
         }
         #[cfg(all(
@@ -743,6 +744,14 @@ impl Vdp {
             self.last_idx.fill(0x40);
             return;
         }
+        if skip && (self.status & 0x20 != 0 || self.obj_count[y & 1] < 2) {
+            // A single sprite cannot collide with itself. Additional
+            // sprites drawn past the hardware limit never set the flag.
+            if (y as u16) + 1 < self.height {
+                self.parse_sprites(y as i32);
+            }
+            return;
+        }
         let tall = self.height > 192;
         let name = if tall {
             ((r[2] as usize & 0x0c) << 10) | 0x700
@@ -787,7 +796,9 @@ impl Vdp {
             // Store unshifted tiles. A fine scroll only changes the
             // destination. Locked columns also depend on unscrolled Y.
             let mut key = self.background_key();
-            key[6] = (hscroll >> 3) as u8;
+            // The coarse scroll is at most 32. Tag partial rows so
+            // switching back to the extended view always fills the margins.
+            key[6] = (hscroll >> 3) as u8 | (u8::from(self.lcd_only) << 7);
             let index = if r[0] & 0x80 == 0 {
                 key[7] = 0;
                 row
@@ -808,7 +819,12 @@ impl Vdp {
                 bg.copy_from_slice(cached);
             } else {
                 let mut pages = 0u64;
-                for column in 0..32 {
+                // LCD pixels 48..208 can see columns 6..26 and the
+                // right edge of column 5 after a fine scroll. Sprites
+                // still scan the full line below for collision timing.
+                let columns = if self.lcd_only { 5..26 } else { 0..32 };
+                col_idx += columns.start;
+                for column in columns {
                     if column == 24 && r[0] & 0x80 != 0 {
                         row = y;
                     }
@@ -1519,6 +1535,36 @@ mod sprite_limit_tests {
             lcd.lcd_only = false;
             lcd.render_line(0);
             assert_ne!(lcd.frame[0], u32::MAX);
+        }
+    }
+
+    #[test]
+    fn lcd_tiles_match_full_rows_when_scrolling_and_switching_views() {
+        let mut v = Vdp::new(Kind::Gg, false);
+        v.regs[1] = 0x40;
+        v.regs[2] = 0xff;
+        v.regs[5] = 0x7f;
+        v.vscroll = 27;
+        for (i, b) in v.vram.iter_mut().enumerate() {
+            *b = (i as u32).wrapping_mul(0x9e37_79b9).to_be_bytes()[0];
+        }
+        v.vram[0x3f00] = 0xd0;
+        v.background.begin(&v.vram, 256);
+        for mode in [0x04, 0x84] {
+            v.regs[0] = mode;
+            for scroll in 0..=255 {
+                v.regs[8] = scroll;
+                let mut full = v.clone();
+                full.background.end();
+                full.lcd_only = false;
+                full.render_line(45);
+                for cropped in [true, true, false] {
+                    v.lcd_only = cropped;
+                    v.render_line(45);
+                    let area = if cropped { 48..208 } else { 0..256 };
+                    assert_eq!(&v.last_idx[area.clone()], &full.last_idx[area]);
+                }
+            }
         }
     }
 
