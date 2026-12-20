@@ -16,7 +16,7 @@ fn rgb565_conversion_handles_padded_rows_and_partial_vectors() {
         .map(|i| i.wrapping_mul(0x9e37_79b9))
         .collect();
     let stride = stride as usize;
-    for w in [1, 15, 16, 17, 31, 32, 160, 256, 319, 320] {
+    for w in [1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 160, 256, 319, 320] {
         let pitch = convert(&frame, stride, w, 3, FORMAT_RGB565, &mut packed);
         assert_eq!(pitch, w * 2);
         assert_eq!(packed.len(), pitch * 3);
