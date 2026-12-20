@@ -1637,6 +1637,32 @@ fn only_a_ym2612_data_write_brings_the_chip_up_to_date() {
 }
 
 #[test]
+fn dac_writes_split_constant_samples_at_the_exact_master_clock() {
+    let edge = 16 * YM_DIV;
+    for (time, before) in [(edge - 1, 16), (edge, 16), (edge + 1, 17)] {
+        let mut g = Genesis::new(SMOKE, None).unwrap();
+        let hw = &mut g.hw;
+        hw.frame_mclk = 0;
+        hw.snd.ym_next = 0;
+        hw.snd.ym_out.clear();
+        hw.ym.write(0, 0x2b);
+        hw.ym.write(1, 0x80);
+        hw.z80_instr = 0x4000;
+        hw.z80_cycle = time;
+        ZBus(hw).write(0x4000, 0x2a);
+        ZBus(hw).write(0x4001, 0x81);
+        assert_eq!(hw.snd.ym_out.len(), before);
+        hw.ym_to(32 * YM_DIV);
+        assert_eq!(hw.snd.ym_next, 32 * YM_DIV);
+        assert_eq!(hw.snd.ym_out.len(), 32);
+        for (i, &sample) in hw.snd.ym_out.iter().enumerate() {
+            let level = if i < before { 24 } else { 26 };
+            assert_eq!(sample, (level, level), "write at {time}, sample {i}");
+        }
+    }
+}
+
+#[test]
 fn z80_waits_for_a_dma_at_its_access_and_repeats_after_the_wait() {
     // LDIR from the 68000 bank during a 68000-memory DMA (Vectorman's sound
     // driver): the read waits from its access time (the 16 table cycles) for

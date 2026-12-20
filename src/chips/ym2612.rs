@@ -875,6 +875,48 @@ impl Ym2612 {
         }
     }
 
+    /// Advance through a run of identical samples between register accesses.
+    /// All envelopes must be off. An inaudible but running operator can
+    /// still change phase or level. Timers and modulation use normal clocks.
+    pub(crate) fn constant_span(&mut self, samples: u32) -> Option<(i32, i32)> {
+        if samples < 2 || self.mode & 3 != 0 || self.key_csm != 0 || self.lfo_on {
+            return None;
+        }
+        if self.ch.iter().any(|ch| ch.running || !ch.silent) {
+            return None;
+        }
+        // A write to an SSG-EG register can precede the first clock.
+        if self.freq_stale != 0 {
+            self.refresh_freq();
+        }
+        if self.ssg_on {
+            return None;
+        }
+
+        // One real sample applies pending modulation and DAC panning.
+        // A second silent sample drains the last feedback tap. The DAC
+        // holds its channel's feedback, MEM and phases for the whole run.
+        let level = self.clock();
+        let remaining = samples - 1;
+        let channels = if self.dac_on { 5 } else { 6 };
+        for c in 0..channels {
+            let ch = &mut self.ch[c];
+            ch.fb_out = [0; 2];
+            ch.mem_value = 0;
+            for (phase, inc) in ch.phases.iter_mut().zip(self.active_incs[c]) {
+                *phase = phase.wrapping_add(inc.wrapping_mul(remaining)) & 0xfffff;
+            }
+        }
+        let elapsed = u32::from(self.eg_div) + remaining;
+        self.eg_div = (elapsed % 3) as u8;
+        self.eg_cnt += elapsed / 3;
+        if self.eg_cnt >= 4096 {
+            // The envelope counter visits zero only at reset.
+            self.eg_cnt = (self.eg_cnt - 1) % 4095 + 1;
+        }
+        Some(level)
+    }
+
     /// Generate one output sample (rate = clock / 144). Returns the sum of the
     /// channels' 9-bit DAC levels, including the discrete YM2612's crossover
     /// ("ladder") offsets.
@@ -1547,6 +1589,69 @@ mod tests {
         y.write(1, 0);
         assert!(!y.ch[0].silent);
         assert!((0..128).any(|_| y.clock() != (24, 24)));
+    }
+
+    #[test]
+    fn constant_spans_match_each_clock_and_the_next_key_on() {
+        for (div, count) in [(0, 0), (1, 4094), (2, 4095)] {
+            for samples in [2, 3, 4, 19, 889, 1068, 12555] {
+                for dac in [None, Some(0), Some(128), Some(255)] {
+                    let mut y = Ym2612::new();
+                    setup_sine(&mut y);
+                    y.eg_cnt = count;
+                    y.eg_div = div;
+                    for ch in &mut y.ch {
+                        ch.phases = [0xfffff; 4];
+                        ch.fb_out = [123, -456];
+                        ch.mem_value = 78;
+                    }
+                    for (reg, value) in [(0xa6, 0x24), (0xa2, 0x3a), (0xb6, 0x80)] {
+                        y.write(2, reg);
+                        y.write(3, value);
+                    }
+                    if let Some(value) = dac {
+                        y.write(0, 0x2a);
+                        y.write(1, value);
+                        y.write(0, 0x2b);
+                        y.write(1, 0x80);
+                    }
+                    let mut slow = y.clone();
+                    let level = y.constant_span(samples).unwrap();
+                    for _ in 0..samples {
+                        assert_eq!(slow.clock(), level);
+                    }
+                    let mut a = StateWriter::new();
+                    let mut b = StateWriter::new();
+                    y.save(&mut a);
+                    slow.save(&mut b);
+                    assert_eq!(a.buf, b.buf);
+                    for chip in [&mut y, &mut slow] {
+                        chip.write(0, 0x2b);
+                        chip.write(1, 0);
+                        chip.write(0, 0x28);
+                        chip.write(1, 0xf0);
+                    }
+                    for _ in 0..64 {
+                        assert_eq!(y.clock(), slow.clock());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_spans_stop_for_timers_modulation_and_active_envelopes() {
+        for (reg, value) in [(0x27, 1), (0x27, 2), (0x22, 8), (0x90, 8), (0x28, 0xf0)] {
+            let mut y = Ym2612::new();
+            y.clock();
+            y.write(0, reg);
+            y.write(1, value);
+            let mut slow = y.clone();
+            assert_eq!(y.constant_span(32), None);
+            for _ in 0..32 {
+                assert_eq!(y.clock(), slow.clock());
+            }
+        }
     }
 
     #[test]
