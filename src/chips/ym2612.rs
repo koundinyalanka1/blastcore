@@ -182,6 +182,27 @@ const LFO_PERIOD: [u8; 8] = [108, 77, 71, 67, 62, 44, 8, 5];
 const AM_SHIFT: [u8; 4] = [8, 3, 1, 0];
 const CARRIER_MASK: i32 = !0x1f;
 
+// Accumulate L + 65536 * R. Six 9-bit DAC values with ladder offsets
+// fit comfortably in a signed halfword on each side.
+const BOTH: i32 = 1 + (1 << 16);
+
+#[inline(always)]
+fn ladder(out: i32, pan: i32) -> i32 {
+    let o = out.clamp(-8192, 8191) >> 5;
+    // The discrete chip always drives +4 or -4 on both sides. On
+    // enabled sides the total is o + 4 for o >= 0 and o - 3 otherwise.
+    let negative = i32::from(o < 0);
+    (4 - 8 * negative) * BOTH + (o + negative) * pan
+}
+
+#[inline(always)]
+fn stereo(sum: i32) -> (i32, i32) {
+    // Subtract the signed low half before shifting. A negative left
+    // sample borrowed one from the high half of the packed sum.
+    let left = i32::from(sum as i16);
+    (left, (sum - left) >> 16)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Eg {
     Attack = 0,
@@ -223,13 +244,15 @@ struct Ch {
     block: u8,
     alg: u8,
     fb: u8,
-    left: bool,
-    right: bool,
+    /// Left gain in bit 0 and right gain in bit 16, from register B4.
+    pan: i32,
     ams: u8,
     pms: u8,
     ops: [Op; 4],
     // Kept together like the four increments, so the sample loop can
-    // advance a whole channel with one vector add and mask.
+    // advance a whole channel with one vector add. Only the low 20
+    // bits are hardware state. The sine lookup selects bits 10..19
+    // after modulation and save() discards the extra carry bits.
     phases: [u32; 4],
     fb_out: [i32; 2],
     mem_value: i32,
@@ -407,8 +430,7 @@ impl Ym2612 {
         self.regs[0][0x2a] = 0x80;
         for c in self.ch.iter_mut() {
             *c = Ch {
-                left: true,
-                right: true,
+                pan: BOTH,
                 ..Ch::default()
             };
             for o in c.ops.iter_mut() {
@@ -582,8 +604,7 @@ impl Ym2612 {
                         ch.alg = v & 7;
                     }
                     0xb4 => {
-                        ch.left = v & 0x80 != 0;
-                        ch.right = v & 0x40 != 0;
+                        ch.pan = i32::from(v >> 7) | (i32::from(v >> 6 & 1) << 16);
                         ch.ams = (v >> 4) & 3;
                         ch.refresh_am(self.am_wave);
                         if ch.pms != v & 7 {
@@ -904,7 +925,7 @@ impl Ym2612 {
             ch.fb_out = [0; 2];
             ch.mem_value = 0;
             for (phase, inc) in ch.phases.iter_mut().zip(self.active_incs[c]) {
-                *phase = phase.wrapping_add(inc.wrapping_mul(remaining)) & 0xfffff;
+                *phase = phase.wrapping_add(inc.wrapping_mul(remaining));
             }
         }
         let elapsed = u32::from(self.eg_div) + remaining;
@@ -936,7 +957,7 @@ impl Ym2612 {
 
         // 2. Compute channel outputs (and advance operator phases).
         let t = tables();
-        let (mut l, mut r) = (0, 0);
+        let mut sum = 0;
         for c in 0..6 {
             let out = if c == 5 && self.dac_on {
                 ((self.dac as i32) - 128) << 6
@@ -946,22 +967,12 @@ impl Ym2612 {
                 let ch = &mut self.ch[c];
                 ch.fb_out = [ch.fb_out[1], 0];
                 ch.mem_value = 0;
-                l += 4;
-                r += 4;
+                sum += 4 * BOTH;
                 continue;
             } else {
                 self.channel(t, c)
             };
-            let o = out.clamp(-8192, 8191) >> 5;
-            // In each sample's four output cycles, the Model 1 YM2612 drives a
-            // channel's 9-bit value plus 1 once and the value's sign three
-            // times. So a value v sounds as v + 4 when v >= 0 and v - 3 when
-            // negative, and a side the channel is not panned to still carries
-            // +4 or -4. GPGX's default YM2612 (MAME, discrete) measures the
-            // same (ROADMAP, 2026-12-04 audio entry).
-            let (on, off) = if o >= 0 { (o + 4, 4) } else { (o - 3, -4) };
-            l += if self.ch[c].left { on } else { off };
-            r += if self.ch[c].right { on } else { off };
+            sum += ladder(out, self.ch[c].pan);
         }
 
         // Then the operators' phases advance, after every output (LFO PM at
@@ -974,7 +985,7 @@ impl Ym2612 {
             }
             let incs = self.active_incs[c];
             for (phase, inc) in self.ch[c].phases.iter_mut().zip(incs) {
-                *phase = (*phase + inc) & 0xfffff;
+                *phase = phase.wrapping_add(inc);
             }
         }
 
@@ -1009,7 +1020,7 @@ impl Ym2612 {
             self.key_csm = 0;
         }
 
-        (l, r)
+        stereo(sum)
     }
 
     /// Works out again the phase increments, key codes and envelope rates
@@ -1222,7 +1233,7 @@ impl Ym2612 {
             w.i32(c.fb_out[1]);
             w.i32(c.mem_value);
             for (o, phase) in c.ops.iter().zip(c.phases) {
-                w.u32(phase);
+                w.u32(phase & 0xfffff);
                 w.u16(o.att);
                 w.u8(o.eg as u8);
                 w.u8(o.ssgn);
@@ -1519,9 +1530,9 @@ mod tests {
                     // The phase moved on by that increment, from 0 after an
                     // SSG-EG loop, and is 0 after a CSM key-on.
                     let inc = if dac { 0 } else { inc };
-                    let phase = y.ch[c].phases[slot];
+                    let phase = y.ch[c].phases[slot] & 0xfffff;
                     assert!(
-                        phase == (phases[c][slot] + inc) & 0xfffff
+                        phase == phases[c][slot].wrapping_add(inc) & 0xfffff
                             || phase == inc
                             || (c == 2 && phase == 0),
                         "channel {c} slot {slot}: phase {phase:#x} from {:#x} by {inc:#x}",
@@ -1559,6 +1570,34 @@ mod tests {
         y.write(1, 0x24);
         y.write(0, 0xa0);
         y.write(1, 0x3a);
+    }
+
+    #[test]
+    fn phase_carries_change_neither_audio_nor_saved_state() {
+        for alg in 0..8 {
+            let mut y = Ym2612::new();
+            setup_sine(&mut y);
+            y.write(0, 0xb0);
+            y.write(1, 0x38 | alg);
+            y.write(0, 0x28);
+            y.write(1, 0xf0);
+            y.ch[0].phases = [u32::MAX, 0xfff0_0134, 0x800f_ffff, 0x0123_4567];
+            let mut masked = y.clone();
+            for _ in 0..512 {
+                for phase in &mut masked.ch[0].phases {
+                    *phase &= 0xfffff;
+                }
+                assert_eq!(y.clock(), masked.clock());
+            }
+            for phase in &mut masked.ch[0].phases {
+                *phase &= 0xfffff;
+            }
+            let mut a = StateWriter::new();
+            let mut b = StateWriter::new();
+            y.save(&mut a);
+            masked.save(&mut b);
+            assert_eq!(a.buf, b.buf);
+        }
     }
 
     #[test]
@@ -1697,6 +1736,26 @@ mod tests {
         y.write(0, 0x27);
         y.write(1, 0x15);
         assert_eq!(y.status() & 1, 0);
+    }
+
+    #[test]
+    fn packed_ladder_matches_independent_sides_and_signed_sums() {
+        let mut y = Ym2612::new();
+        for bits in 0..4 {
+            y.write(2, 0xb6);
+            y.write(3, bits << 6);
+            let pan = y.ch[5].pan;
+            for out in -8193i32..=8192 {
+                let o = out.clamp(-8192, 8191) >> 5;
+                let (on, off) = if o >= 0 { (o + 4, 4) } else { (o - 3, -4) };
+                let l = if bits & 2 != 0 { on } else { off };
+                let r = if bits & 1 != 0 { on } else { off };
+                let value = ladder(out, pan);
+                assert_eq!(stereo(value), (l, r));
+                assert_eq!(stereo(6 * value), (6 * l, 6 * r));
+                assert_eq!(stereo(5 * value + 4 * BOTH), (5 * l + 4, 5 * r + 4));
+            }
+        }
     }
 
     #[test]
