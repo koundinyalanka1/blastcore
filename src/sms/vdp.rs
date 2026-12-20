@@ -161,6 +161,8 @@ pub struct Vdp {
     /// sprites are still parsed and checked for collisions, so the status
     /// flags are those of a drawn frame. Not saved.
     pub skip_render: bool,
+    /// The frontend requests only the native Game Gear LCD. Never saved.
+    pub(crate) lcd_only: bool,
     /// Sprites past the hardware limit, kept only when `sprite_limit` is off.
     extra: [Vec<[u8; 4]>; 2],
     spr_ovr: bool,
@@ -255,6 +257,7 @@ impl Vdp {
             obj_count: [0; 2],
             sprite_limit: true,
             skip_render: false,
+            lcd_only: false,
             extra: [Vec::new(), Vec::new()],
             spr_ovr: false,
             spr_col: 0,
@@ -587,7 +590,13 @@ impl Vdp {
     pub(super) fn render_scheduled_line(&mut self, y: usize) {
         let mode4 = self.mode4();
         if mode4 {
-            self.mode4_line(y);
+            // Outside the LCD, retain sprite evaluation and collision timing.
+            // The background is never read by either operation.
+            if self.outside_lcd(y) {
+                self.mode4_line(y, true);
+                return;
+            }
+            self.mode4_line(y, self.skip_render);
         } else {
             self.tms_line(y);
         }
@@ -599,10 +608,17 @@ impl Vdp {
         }
     }
 
+    fn outside_lcd(&self, y: usize) -> bool {
+        self.lcd_only && y.wrapping_sub((self.height as usize - 144) / 2) >= 144
+    }
+
     /// Re-translate the cached palette indices of line `y` into RGB (GPGX `remap_line`).
     pub fn remap_line(&mut self, y: usize) {
         if !self.skip_render {
             let mode4 = self.mode4();
+            if mode4 && self.outside_lcd(y) {
+                return;
+            }
             self.refresh_palette(mode4);
             self.expand_line(y, mode4);
         }
@@ -628,6 +644,13 @@ impl Vdp {
 
     fn expand_line(&mut self, y: usize, _mode4: bool) {
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
+        if _mode4 && self.lcd_only {
+            // Keep the full stride so screen-space input and the frontend
+            // use the same origin as the full picture.
+            let pixels = self.last_idx[48..208].try_into().unwrap();
+            crate::palette::expand_sms::<160>(&mut line[48..208], pixels, &self.remap_lut);
+            return;
+        }
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -710,7 +733,7 @@ impl Vdp {
         ]
     }
 
-    fn mode4_line(&mut self, y: usize) {
+    fn mode4_line(&mut self, y: usize, skip: bool) {
         let r = self.regs;
         // As in GPGX, the overflow flag found while parsing the previous
         // line is applied here, and sprites are parsed even with the display
@@ -719,6 +742,14 @@ impl Vdp {
         if r[1] & 0x40 == 0 {
             self.parse_sprites(y as i32);
             self.last_idx.fill(0x40);
+            return;
+        }
+        if skip && (self.status & 0x20 != 0 || self.obj_count[y & 1] < 2) {
+            // A single sprite cannot collide with itself. Additional
+            // sprites drawn past the hardware limit never set the flag.
+            if (y as u16) + 1 < self.height {
+                self.parse_sprites(y as i32);
+            }
             return;
         }
         let tall = self.height > 192;
@@ -761,11 +792,13 @@ impl Vdp {
         // Bound the 14-bit address space once for all tile and sprite reads.
         let vram = &self.vram[..0x4000];
         // A skipped frame needs no background: sprites collide only with sprites.
-        if !self.skip_render {
+        if !skip {
             // Store unshifted tiles. A fine scroll only changes the
             // destination. Locked columns also depend on unscrolled Y.
             let mut key = self.background_key();
-            key[6] = (hscroll >> 3) as u8;
+            // The coarse scroll is at most 32. Tag partial rows so
+            // switching back to the extended view always fills the margins.
+            key[6] = (hscroll >> 3) as u8 | (u8::from(self.lcd_only) << 7);
             let index = if r[0] & 0x80 == 0 {
                 key[7] = 0;
                 row
@@ -786,7 +819,12 @@ impl Vdp {
                 bg.copy_from_slice(cached);
             } else {
                 let mut pages = 0u64;
-                for column in 0..32 {
+                // LCD pixels 48..208 can see columns 6..26 and the
+                // right edge of column 5 after a fine scroll. Sprites
+                // still scan the full line below for collision timing.
+                let columns = if self.lcd_only { 5..26 } else { 0..32 };
+                col_idx += columns.start;
+                for column in columns {
                     if column == 24 && r[0] & 0x80 != 0 {
                         row = y;
                     }
@@ -831,7 +869,7 @@ impl Vdp {
         let mut collision_x = None;
         // A skipped frame decodes sprites only to find the first collision,
         // which the sprites past the hardware limit never cause.
-        let decode = match (self.skip_render, self.status & 0x20 != 0) {
+        let decode = match (skip, self.status & 0x20 != 0) {
             (false, _) => usize::MAX,
             (true, false) => hardware,
             (true, true) => 0,
@@ -858,6 +896,26 @@ impl Vdp {
             if pixels == 0 {
                 continue;
             }
+            let mut collide = |sx: usize| {
+                // Extra sprites never raise the flag. The first pair in
+                // table order wins in parity mode, otherwise use beam order.
+                if k < hardware && self.status & 0x20 == 0 {
+                    collision_x = Some(match collision_x {
+                        Some(first) if cfg!(feature = "gpgx-parity") => first,
+                        Some(first) => sx.min(first),
+                        None => sx,
+                    });
+                }
+            };
+            if zoom == 0 && (0..=248).contains(&x) {
+                let x = x as usize;
+                let dst = (&mut idx[x..x + 8]).try_into().unwrap();
+                let hits = blend_sprite(dst, pixels);
+                if hits != 0 {
+                    collide(x + hits.trailing_zeros() as usize / 8);
+                }
+                continue;
+            }
             let pixels = pixels.to_le_bytes();
             for px in 0..(8 << zoom) {
                 let sx = x + px as i32;
@@ -871,16 +929,7 @@ impl Vdp {
                 }
                 let dst = &mut idx[sx];
                 if *dst & SPRITE != 0 {
-                    // Sprites past the hardware limit never set the collision flag.
-                    if k < hardware && self.status & 0x20 == 0 {
-                        // Table order controls priority. The status flag
-                        // becomes visible in beam order, from left to right.
-                        collision_x = Some(match collision_x {
-                            Some(first) if cfg!(feature = "gpgx-parity") => first,
-                            Some(first) => sx.min(first),
-                            None => sx,
-                        });
-                    }
+                    collide(sx);
                     continue;
                 }
                 // An opaque priority tile hides a sprite but does not
@@ -1375,9 +1424,52 @@ fn row_pixels(planes: [u8; 4]) -> u64 {
         | SPREAD[planes[3] as usize] << 3
 }
 
+/// Blend an unclipped Mode 4 sprite in eight byte lanes. Return bit 7
+/// of each lane where two opaque sprite pixels overlap, including hits
+/// behind a priority background tile. The low byte is the leftmost pixel.
+#[inline(always)]
+fn blend_sprite(dst: &mut [u8; 8], pixels: u64) -> u64 {
+    let old = u64::from_le_bytes(*dst);
+    // Adding 15 to a four-bit colour sets bit 4 exactly for nonzero
+    // colours. Each sum fits in a byte, even next to a transparent lane.
+    let colours = BYTE_ONES * 15;
+    let opaque = |v: u64| (((v & colours) + colours) & (BYTE_ONES * 16)) << 3;
+    let cover = opaque(pixels);
+    let priority = (old << 2) & opaque(old);
+    let write = (cover & !(old | priority)) >> 7;
+    let mask = write * 255;
+    let result = (old & !mask) | ((pixels | (BYTE_ONES * 16)) & mask) | cover;
+    *dst = result.to_le_bytes();
+    old & cover
+}
+
 #[cfg(test)]
 mod sprite_limit_tests {
     use super::*;
+
+    #[test]
+    fn sprite_lanes_match_scalar_priority_and_collision_rules() {
+        for attr in 0..=255u8 {
+            for colour in 0..16u8 {
+                let mut dst = std::array::from_fn(|i| attr.wrapping_add(i as u8 * 31));
+                let src = std::array::from_fn(|i| (colour + i as u8 * 5) & 15);
+                let mut expected = dst;
+                let mut hits = [0; 8];
+                for ((d, hit), c) in expected.iter_mut().zip(&mut hits).zip(src) {
+                    if c != 0 {
+                        *hit = *d & 0x80;
+                        if *hit == 0 && (*d & 0x20 == 0 || *d & 15 == 0) {
+                            *d = 16 | c;
+                        }
+                        *d |= 0x80;
+                    }
+                }
+                let collisions = blend_sprite(&mut dst, u64::from_le_bytes(src));
+                assert_eq!(hits, collisions.to_le_bytes());
+                assert_eq!(dst, expected);
+            }
+        }
+    }
 
     #[test]
     fn tms_row_and_sprite_masks_match_individual_pixels() {
@@ -1463,6 +1555,71 @@ mod sprite_limit_tests {
         v.parse_sprites(-1);
         v.render_line(0);
         v
+    }
+
+    #[test]
+    fn game_gear_lcd_preserves_visible_pixels_and_hidden_sprite_collisions() {
+        for height in [192, 224, 240] {
+            let mut full = sprite_row(false, false, &[4, 4, 82, 82], false);
+            full.kind = Kind::Gg;
+            full.height = height;
+            full.read_status();
+            full.frame.fill(u32::MAX);
+            let mut lcd = full.clone();
+            lcd.lcd_only = true;
+            let (left, top, w, h) = lcd.view();
+            for y in 0..height as usize {
+                for v in [&mut full, &mut lcd] {
+                    v.render_line(y);
+                    v.cram[0] = (y as u16 * 37) & 0xfff;
+                    v.remap_line(y);
+                }
+                assert_eq!(lcd.status, full.status);
+                assert_eq!(lcd.spr_col, full.spr_col);
+                if y == 0 {
+                    assert_ne!(lcd.status & 0x20, 0);
+                }
+                for x in 0..256 {
+                    let at = y * MAX_W + x;
+                    let visible = (top..top + h).contains(&y) && (left..left + w).contains(&x);
+                    let expected = if visible { full.frame[at] } else { u32::MAX };
+                    assert_eq!(lcd.frame[at], expected, "height={height} x={x} y={y}");
+                }
+            }
+            lcd.lcd_only = false;
+            lcd.render_line(0);
+            assert_ne!(lcd.frame[0], u32::MAX);
+        }
+    }
+
+    #[test]
+    fn lcd_tiles_match_full_rows_when_scrolling_and_switching_views() {
+        let mut v = Vdp::new(Kind::Gg, false);
+        v.regs[1] = 0x40;
+        v.regs[2] = 0xff;
+        v.regs[5] = 0x7f;
+        v.vscroll = 27;
+        for (i, b) in v.vram.iter_mut().enumerate() {
+            *b = (i as u32).wrapping_mul(0x9e37_79b9).to_be_bytes()[0];
+        }
+        v.vram[0x3f00] = 0xd0;
+        v.background.begin(&v.vram, 256);
+        for mode in [0x04, 0x84] {
+            v.regs[0] = mode;
+            for scroll in 0..=255 {
+                v.regs[8] = scroll;
+                let mut full = v.clone();
+                full.background.end();
+                full.lcd_only = false;
+                full.render_line(45);
+                for cropped in [true, true, false] {
+                    v.lcd_only = cropped;
+                    v.render_line(45);
+                    let area = if cropped { 48..208 } else { 0..256 };
+                    assert_eq!(&v.last_idx[area.clone()], &full.last_idx[area]);
+                }
+            }
+        }
     }
 
     #[test]
