@@ -1660,6 +1660,36 @@ fn sega_bank_writes_and_word_reads_match_the_full_decoder() {
 }
 
 #[test]
+fn bank_zero_mirrors_through_negative_offsets_and_keeps_the_boot_page() {
+    let rom: Vec<_> = (0..0x1_0000u32)
+        .map(|a| ((a >> 10) ^ (a * 7)) as u8)
+        .collect();
+    let mut m = with(
+        Model::MasterSystem,
+        &rom,
+        cart(Console::MasterSystem, Board::Sega),
+    );
+    let h = &mut m.hw;
+    h.write(0xfffd, 3);
+    h.write(0xfffe, 0);
+    h.write(0xffff, 0);
+    for addr in 0..0xc000u16 {
+        let i = match addr {
+            0..0x400 => addr,
+            0x400..0x4000 => addr + 0xc000,
+            _ => addr & 0x3fff,
+        };
+        assert_eq!(h.read_op(addr), rom[usize::from(i)]);
+        assert_eq!(h.read(addr), rom[usize::from(i)]);
+    }
+    for addr in [0x3ff, 0x3fff, 0x7fff, 0xbfff, 0xffff] {
+        let pair = [h.read_arg(addr), h.read_arg(addr.wrapping_add(1))];
+        assert_eq!(h.read_arg16(addr), u16::from_le_bytes(pair));
+        assert_eq!(h.bus, pair[1]);
+    }
+}
+
+#[test]
 fn the_read_map_matches_a_full_decode() {
     // A different byte at each ROM offset, so a wrong page shows.
     let rom: Vec<u8> = (0..0x4_0000u32)

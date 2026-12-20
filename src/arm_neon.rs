@@ -123,10 +123,11 @@ pub fn scalar_line(dst: &mut [u32; 256], indices: &[u8; 256], lut: &[u32; 256]) 
 /// Mode 4 uses 32 normal colours and index 64 for the backdrop.
 /// The caller has checked NEON support. All palette entries share
 /// the same high byte.
-pub unsafe fn expand_sms(dst: &mut [u32; 256], indices: &[u8; 256], lut: &[u32; 256]) {
-    // SAFETY: NEON is available. Both scanline arrays have 256
-    // elements and the palette holds 32 entries and the backdrop.
-    unsafe { mode4_line(dst.as_mut_ptr(), indices.as_ptr(), lut.as_ptr(), &lut[64]) }
+pub unsafe fn expand_sms<const W: usize>(dst: &mut [u32; W], indices: &[u8; W], lut: &[u32; 256]) {
+    const { assert!(W == 160 || W == 256) };
+    // SAFETY: NEON is available. Both arrays hold W / 16 full groups.
+    // The palette has the 32 colours and a separate backdrop entry.
+    unsafe { mode4_line::<W>(dst.as_mut_ptr(), indices.as_ptr(), lut.as_ptr(), &lut[64]) }
 }
 
 // AAPCS32 passes all four pointers in r0..r3. Keep the extended NEON
@@ -134,7 +135,7 @@ pub unsafe fn expand_sms(dst: &mut [u32; 256], indices: &[u8; 256], lut: &[u32; 
 // the default D16 build. Both routines clobber only caller-saved
 // registers, preserve d8..d15 and leave the stack untouched.
 #[unsafe(naked)]
-unsafe extern "C" fn mode4_line(
+unsafe extern "C" fn mode4_line<const W: usize>(
     _dst: *mut u32,
     _idx: *const u8,
     _pal: *const u32,
@@ -150,7 +151,7 @@ unsafe extern "C" fn mode4_line(
         "vld4.8 {{d25,d27,d29,d31}}, [r2]",
         "vswp q9, q12",
         "vswp q11, q14",
-        "mov r12, #16",
+        "mov r12, #{groups}",
         "2:",
         "vld1.8 {{d28,d29}}, [r1]!",
         // VTBX preserves the backdrop for out-of-range indices.
@@ -167,6 +168,7 @@ unsafe extern "C" fn mode4_line(
         "subs r12, r12, #1",
         "bne 2b",
         "bx lr",
+        groups = const W / 16,
     );
 }
 

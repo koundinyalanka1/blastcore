@@ -43,8 +43,9 @@ const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0d";
 
 const GG_IO_RESET: [u8; 6] = [0x00, 0x7f, 0xff, 0x00, 0xff, 0x00];
 
-/// A `read_map` entry reading system RAM; without it, the cartridge ROM.
-const RAM_PAGE: u32 = 1 << 31;
+/// Direct ROM pages hold a 1 KiB aligned offset relative to the Z80
+/// address. Both special entries are odd, even for a negative ROM offset.
+const RAM_PAGE: u32 = 1;
 /// A `read_map` entry whose reads `Hw::peek_slow` decodes.
 const SLOW_PAGE: u32 = u32::MAX;
 /// A `rom_map` entry for a page no ROM answers: it reads $FF.
@@ -240,7 +241,13 @@ impl Hw {
             && offset + 0x4000 <= self.rom.len()
             && (bank != 2 || self.ram_ctrl & 8 == 0)
         {
-            self.read_map[start..start + 16].copy_from_slice(window);
+            // Every page in the bank has the same displacement from
+            // the Z80 address, except the permanently fixed first page.
+            let delta = (offset as u32).wrapping_sub((start << 10) as u32);
+            self.read_map[start..start + 16].fill(delta);
+            if bank == 0 {
+                self.read_map[0] = 0;
+            }
         } else {
             for page in start..start + 16 {
                 self.read_map[page] = self.page_source(page);
@@ -413,9 +420,9 @@ impl Hw {
         }
     }
 
-    /// Where every read in the 1 KiB page `p` comes from: an offset into
-    /// `rom`, or with `RAM_PAGE` into `ram`, the same for all 1,024
-    /// addresses; or `SLOW_PAGE` where `peek_slow` must decode each read.
+    /// A direct ROM entry adds to the entire address with wrapping
+    /// arithmetic. RAM_PAGE uses the console mirror mask. SLOW_PAGE
+    /// keeps each read in the device decoder.
     fn page_source(&self, p: usize) -> u32 {
         let addr = (p << 10) as u16;
         let decoded = self.board_ram(addr).is_some()
@@ -429,7 +436,7 @@ impl Hw {
             if self.ram_regs() && self.ram_ctrl & 0x10 != 0 {
                 return SLOW_PAGE;
             }
-            return RAM_PAGE | ((p << 10) & self.ram_mask) as u32;
+            return RAM_PAGE;
         }
         let cart_ram = (addr >= 0x8000 && self.ram_regs() && self.ram_ctrl & 8 != 0)
             || (addr >= 0xa000 && self.mapper == Mapper::Codemasters && self.banks[1] & 0x80 != 0);
@@ -438,7 +445,10 @@ impl Hw {
         }
         // Pages past the ROM's end (and `NO_ROM`) read $FF there.
         match self.rom_map[p] {
-            o if (o as usize).saturating_add(0x400) <= self.rom.len() => o,
+            o if (o as usize).saturating_add(0x400) <= self.rom.len() => {
+                debug_assert_eq!(o & 0x3ff, 0);
+                o.wrapping_sub(u32::from(addr))
+            }
             _ => SLOW_PAGE,
         }
     }
@@ -779,11 +789,11 @@ impl Hw {
                 u16::from_le_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
             };
         }
-        let bytes = if page < RAM_PAGE {
-            let i = page as usize | offset;
+        let bytes = if page & 1 == 0 {
+            let i = page.wrapping_add(u32::from(addr)) as usize;
             &self.rom[i..i + 2]
         } else {
-            let i = (page & !RAM_PAGE) as usize | offset;
+            let i = usize::from(addr) & self.ram_mask;
             &self.ram[i..i + 2]
         };
         let word = u16::from_le_bytes(bytes.try_into().unwrap());
@@ -796,11 +806,10 @@ impl Hw {
     #[inline(always)]
     fn peek_mem(&self, addr: u16, fetching: bool) -> (u8, bool) {
         let page = self.read_map[addr as usize >> 10];
-        let offset = addr as usize & 0x3ff;
-        if page < RAM_PAGE {
-            (self.rom[page as usize | offset], false)
-        } else if page != SLOW_PAGE {
-            (self.ram[(page & !RAM_PAGE) as usize | offset], false)
+        if page & 1 == 0 {
+            (self.rom[page.wrapping_add(u32::from(addr)) as usize], false)
+        } else if page == RAM_PAGE {
+            (self.ram[usize::from(addr) & self.ram_mask], false)
         } else {
             self.peek_slow(addr, fetching)
         }

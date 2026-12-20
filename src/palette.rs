@@ -150,7 +150,7 @@ fn tms_palettes_match_the_shared_sprite_and_tile_colours() {
 /// The 8-bit systems use only 32 colours, plus index 64 for the
 /// backdrop. Two NEON tables per component suffice for the whole line.
 #[cfg_attr(target_arch = "arm", inline(always))]
-pub(crate) fn expand_sms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256]) {
+pub(crate) fn expand_sms<const W: usize>(frame: &mut [u32], indices: &[u8; W], lut: &[u32; 256]) {
     debug_assert!(indices.iter().all(|&x| x < 32 || x == 64));
     #[cfg(all(
         target_arch = "arm",
@@ -170,9 +170,10 @@ pub(crate) fn expand_sms(frame: &mut [u32], indices: &[u8; 256], lut: &[u32; 256
     {
         use std::arch::aarch64::*;
 
-        let dst: &mut [u32; 256] = frame.try_into().unwrap();
+        let dst: &mut [u32; W] = frame.try_into().unwrap();
+        assert_eq!(W % 16, 0);
         // SAFETY: NEON is enabled. The two interleaved loads read the
-        // first 32 palette entries. Both slices hold 16 complete chunks
+        // first 32 palette entries. Both slices hold W / 16 complete chunks
         // and the loads and stores allow unaligned addresses.
         unsafe {
             let p = lut.as_ptr();
@@ -311,7 +312,12 @@ fn sms_expansion_preserves_every_colour_and_backdrop() {
     let lut = std::array::from_fn(|i| i as u32 * 0x10001);
     let indices = std::array::from_fn(|i| if i % 7 == 0 { 64 } else { (i & 31) as u8 });
     let mut pixels = [0; 258];
-    expand_sms(&mut pixels[1..257], &indices, &lut);
+    expand_sms::<256>(&mut pixels[1..257], &indices, &lut);
+    let mut crop = [0; 162];
+    let visible = indices[48..208].try_into().unwrap();
+    expand_sms::<160>(&mut crop[1..161], visible, &lut);
+    assert_eq!(crop[1..161], pixels[49..209]);
+    assert_eq!((crop[0], crop[161]), (0, 0));
     assert_eq!(pixels[1..257], indices.map(|x| lut[x as usize]));
     assert_eq!((pixels[0], pixels[257]), (0, 0));
 }
