@@ -108,7 +108,31 @@ impl Treble {
             let join = |lo: u32, hi: u32| i64::from(hi) << 32 | i64::from(lo);
             [join(ll, lh), join(rl, rh)]
         };
-        #[cfg(not(all(target_arch = "arm", any(target_os = "linux", target_os = "android"))))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let sum = {
+            use std::arch::aarch64::*;
+            // Keep the two stereo lanes independent. Widen each product
+            // before adding so even two i32::MIN inputs cannot overflow.
+            let pair = |(a, b): (i32, i32)| {
+                // SAFETY: NEON is enabled and the array holds two i32s.
+                unsafe { vld1_s32([a, b].as_ptr()) }
+            };
+            // Accumulate the two halves separately to shorten the chain
+            // of dependent multiply-adds on small in-order CPUs.
+            let mut a = vmull_n_s32(pair(past[0]), taps[4]);
+            let mut b = vmull_n_s32(pair((l, r)), taps[4]);
+            for i in 1..DELAY {
+                a = vmlal_n_s32(a, pair(past[i]), taps[DELAY - i]);
+                b = vmlal_n_s32(b, pair(past[2 * DELAY - i]), taps[DELAY - i]);
+            }
+            a = vmlal_n_s32(a, pair(past[DELAY]), taps[0]);
+            let total = vaddq_s64(a, b);
+            [vgetq_lane_s64::<0>(total), vgetq_lane_s64::<1>(total)]
+        };
+        #[cfg(not(any(
+            all(target_arch = "arm", any(target_os = "linux", target_os = "android")),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         let sum = {
             let x = |k: usize| {
                 if k == TAPS - 1 { (l, r) } else { past[k] }
@@ -295,10 +319,12 @@ mod tests {
             .map(|i| match i % 97 {
                 7 => (i32::MAX, i32::MIN),
                 8 => (i32::MIN, i32::MAX),
-                _ => (next() >> 12, next() >> 12),
+                9..=18 => (i32::MIN, i32::MIN),
+                19..=28 => (i32::MAX, i32::MAX),
+                _ => (next(), next()),
             })
             .collect();
-        for taps in [&MEGA_DRIVE, &MASTER_SYSTEM, &YM2413] {
+        for taps in [&MEGA_DRIVE, &MASTER_SYSTEM, &YM2413, &FLAT] {
             let mut t = Treble::new();
             for (i, &(l, r)) in input.iter().enumerate() {
                 if i % 50 == 13 {
