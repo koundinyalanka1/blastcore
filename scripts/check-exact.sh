@@ -10,9 +10,9 @@
 # files; a .txt or .list file names one ROM per line. Frames default to 3000.
 # Environment: BASE=<revision> (default HEAD) is built once from a clean
 # export into target/exact/; JOBS (parallel runs, default: CPU count);
-# CONTROLS, SEED, OPTS, BITMASKS, STATE_EVERY, REWIND, SKIP and HASH_STATE pass through
-# to core_hash (see tests/core_hash.c). The base build's hashes are cached under
-# target/exact/.
+# CONTROLS, SEED, OPTS, BITMASKS, STATE_EVERY, REWIND, SKIP, FMT, HASH_AS
+# and HASH_STATE pass through to core_hash (see tests/core_hash.c).
+# The base build's hashes are cached under target/exact/.
 # Exit status 1 if any ROM differs. Optional: needs ROMs, never used by the
 # baseline.
 set -euo pipefail
@@ -44,7 +44,7 @@ fi
 # Include the harness source and the actual base library. A revised
 # hashing algorithm must never be compared against a previous run's output.
 key=$(printf '%s\0' "$base" "$frames" "${CONTROLS:-}" "${SEED:-}" "${OPTS:-}" "${BITMASKS:-}" \
-    "${STATE_EVERY:-}" "${REWIND:-}" "${SKIP:-}" "${HASH_STATE:-}" \
+    "${STATE_EVERY:-}" "${REWIND:-}" "${SKIP:-}" "${HASH_STATE:-}" "${FMT:-}" "${HASH_AS:-}" \
     "$(git hash-object tests/core_hash.c)" "$(git hash-object "$old")" | git hash-object --stdin)
 cache=$dir/cache-${base:0:12}-$key out=$dir/run-$key
 rm -rf "$out"

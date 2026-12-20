@@ -383,6 +383,7 @@ refactor, is checked against the previous revision rather than against GPGX:
 ```sh
 bash scripts/check-exact.sh ~/Downloads/retropal_test_roms/md 3000
 BASE=d261e77 REWIND=900,2700 bash scripts/check-exact.sh roms.txt 3000
+FMT=rgb565 HASH_STATE=1 STATE_EVERY=37 bash scripts/check-exact.sh roms.txt 600
 ```
 
 The script builds this tree's release core and, once per revision, `BASE`
@@ -402,6 +403,24 @@ a state every n frames in both builds, and `REWIND=a,b` saves after frame `a`
 and loads it back after frame `b`, which also checks that save states
 round-trip exactly. `CONTROLS`, `SEED`, `BITMASKS=1` (one joypad query per user) and `OPTS="key=value;..."` (core
 options) pass through.
+
+Set `FMT=rgb565`, `FMT=0rgb1555` or `FMT=xrgb8888` to test that specific
+libretro output. With `FMT` unset, the harness accepts the core's first
+format. Each format uses its own cache. For mobile renderer changes, run
+the exact comparison in both RGB565 and XRGB8888.
+
+`bash scripts/check-libretro.sh` also compares each 16-bit output against
+XRGB8888 converted by the harness on six synthetic systems. To repeat that
+check on a cartridge, use the same core and controls for both runs.
+`HASH_AS` changes only the bytes used for the picture hash.
+
+```sh
+hash=target/libretro-check/core_hash
+core=target/libretro-check/blastcore_libretro.so  # .dylib on macOS
+FMT=xrgb8888 HASH_AS=rgb565 HASH_STATE=1 "$hash" "$core" rom.gg 600 >target/expected.txt
+FMT=rgb565 HASH_STATE=1 "$hash" "$core" rom.gg 600 >target/actual.txt
+cmp target/expected.txt target/actual.txt
+```
 
 `SKIP=k` turns video off through `GET_AUDIO_VIDEO_ENABLE` on every frame but
 each k-th. `HASH_STATE=1` adds the whole serialized state to each frame's

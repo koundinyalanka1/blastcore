@@ -18,6 +18,9 @@
  * REWIND=a,b saves after frame a and loads that state after frame b, as a
  * frontend's rewind or a netplay rollback does. SKIP=k turns video off
  * (GET_AUDIO_VIDEO_ENABLE, as frameskip does) on every frame but each k-th.
+ * FMT=xrgb8888|rgb565|0rgb1555 accepts only the specified output.
+ * With FMT=xrgb8888, HASH_AS=rgb565|0rgb1555 converts each pixel here
+ * before hashing to check the core's native 16-bit output independently.
  * HASH_STATE=1 adds the whole serialized state to each frame's memory hash.
  * Exit status 1 if the ROM does not load or a state call fails.
  */
@@ -31,7 +34,9 @@
 
 struct game_info { const char *path; const void *data; size_t size; const char *meta; };
 
-static int format; /* RETRO_PIXEL_FORMAT_* the core chose */
+enum { RGB1555 = 0, XRGB8888 = 1, RGB565 = 2 };
+static int format = RGB1555; /* libretro default if all requests are refused */
+static int requested = -1, hash_as = -1;
 static uint64_t video_hash, audio_hash;
 static unsigned skip_every, frame_now;
 
@@ -67,7 +72,13 @@ static bool env(unsigned cmd, void *data) {
         struct { const char *key, *value; } *v = data;
         return option(v->key, &v->value);
     }
-    case 10: format = *(int *)data; return true; /* SET_PIXEL_FORMAT */
+    case 10: { /* SET_PIXEL_FORMAT */
+        int offered = *(int *)data;
+        if (offered < RGB1555 || offered > RGB565) return false;
+        if (requested != -1 && offered != requested) return false;
+        format = offered;
+        return true;
+    }
     case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
     case 47 | 0x10000: /* GET_AUDIO_VIDEO_ENABLE: audio and video, or audio only */
         if (!skip_every) return false;
@@ -78,10 +89,30 @@ static bool env(unsigned cmd, void *data) {
 }
 static void video(const void *data, unsigned w, unsigned h, size_t pitch) {
     if (!data) { video_hash = fnv1a(video_hash, "skip", 4); return; }
-    size_t bpp = format == 1 ? 4 : 2;
+    size_t bpp = format == XRGB8888 ? 4 : 2;
+    if (!w || !h || w > pitch / bpp || pitch > SIZE_MAX / h ||
+        (hash_as != -1 && format != XRGB8888)) {
+        fprintf(stderr, "invalid picture %ux%u pitch=%zu format=%d\n", w, h, pitch, format);
+        exit(1);
+    }
     video_hash = fnv1a(video_hash, &w, sizeof w);
     video_hash = fnv1a(video_hash, &h, sizeof h);
-    for (unsigned y = 0; y < h; ++y) video_hash = fnv1a(video_hash, (const uint8_t *)data + y * pitch, w * bpp);
+    for (unsigned y = 0; y < h; ++y) {
+        const uint8_t *row = (const uint8_t *)data + y * pitch;
+        if (hash_as == -1) {
+            video_hash = fnv1a(video_hash, row, w * bpp);
+            continue;
+        }
+        for (unsigned x = 0; x < w; ++x) {
+            uint32_t p;
+            memcpy(&p, row + x * sizeof p, sizeof p);
+            unsigned r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+            uint16_t v = hash_as == RGB565
+                ? ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+                : ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            video_hash = fnv1a(video_hash, &v, sizeof v);
+        }
+    }
 }
 static void sample(int16_t l, int16_t r) { int16_t s[2] = {l, r}; audio_hash = fnv1a(audio_hash, s, sizeof s); }
 static size_t batch(const int16_t *d, size_t n) { audio_hash = fnv1a(audio_hash, d, n * 4); return n; }
@@ -160,8 +191,23 @@ static int16_t input(unsigned port, unsigned device, unsigned index, unsigned id
     }
 }
 
+static int pixel_format(const char *name) {
+    if (!name || !*name) return -1;
+    if (!strcmp(name, "xrgb8888")) return XRGB8888;
+    if (!strcmp(name, "rgb565")) return RGB565;
+    if (!strcmp(name, "0rgb1555")) return RGB1555;
+    fprintf(stderr, "unknown pixel format: %s\n", name);
+    exit(2);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) { fprintf(stderr, "usage: %s core.so rom frames\n", argv[0]); return 2; }
+    requested = pixel_format(getenv("FMT"));
+    hash_as = pixel_format(getenv("HASH_AS"));
+    if (hash_as != -1 && (requested != XRGB8888 || hash_as == XRGB8888)) {
+        fprintf(stderr, "HASH_AS needs FMT=xrgb8888 and a 16-bit destination\n");
+        return 2;
+    }
     unsigned frames = (unsigned)atoi(argv[3]);
     const char *ext = strrchr(argv[2], '.');
     bool ms = ext && (!strcasecmp(ext, ".sms") || !strcasecmp(ext, ".gg") || !strcasecmp(ext, ".sg") || !strcasecmp(ext, ".sc"));
@@ -201,6 +247,11 @@ int main(int argc, char **argv) {
     fclose(f);
     struct game_info game = {argv[2], rom, (size_t)len, NULL};
     if (!load(&game)) { printf("LOADFAIL\n"); return 1; }
+
+    if (requested != -1 && requested != format) {
+        fprintf(stderr, "core did not select FMT=%s\n", getenv("FMT"));
+        return 1;
+    }
 
     unsigned every = getenv("STATE_EVERY") ? (unsigned)atoi(getenv("STATE_EVERY")) : 0;
     unsigned rewind_save = 0, rewind_load = 0;
