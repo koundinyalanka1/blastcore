@@ -29,6 +29,30 @@ fn cached_base_cycles_match_all_zero_bus_trials() {
     }
 }
 
+#[test]
+fn move_cycles_and_illegal_encodings_match_the_addressing_modes() {
+    // With zero operands every word and long access is aligned.
+    for op in 0x1000u16..0x4000 {
+        let byte = op >> 12 == 1;
+        let long = op >> 12 == 2;
+        let (sm, sr) = (op >> 3 & 7, op & 7);
+        let (dm, dr) = (op >> 6 & 7, op >> 9 & 7);
+        let illegal = (sm == 7 && sr > 4) || (dm == 7 && dr > 1) || (byte && (sm == 1 || dm == 1));
+        let want = if illegal {
+            34
+        } else {
+            let src = M68000::ea_time(sm, sr, long);
+            let dst = if dm == 4 {
+                4
+            } else {
+                M68000::ea_time(dm, dr, false)
+            };
+            4 + src + dst + if long && dm >= 2 { 4 } else { 0 }
+        };
+        assert_eq!(base_cycles(op), want, "MOVE {op:04x}");
+    }
+}
+
 struct TestBus {
     mem: Vec<u8>,
     touched: Vec<u32>,
