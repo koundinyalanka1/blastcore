@@ -109,14 +109,13 @@ impl Treble {
             [join(ll, lh), join(rl, rh)]
         };
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let sum = {
+        // SAFETY: NEON is enabled and each load reads exactly the two
+        // i32s in a local array. No tuple layout or alignment is assumed.
+        let sum = unsafe {
             use std::arch::aarch64::*;
             // Keep the two stereo lanes independent. Widen each product
             // before adding so even two i32::MIN inputs cannot overflow.
-            let pair = |(a, b): (i32, i32)| {
-                // SAFETY: NEON is enabled and the array holds two i32s.
-                unsafe { vld1_s32([a, b].as_ptr()) }
-            };
+            let pair = |(a, b): (i32, i32)| vld1_s32([a, b].as_ptr());
             // Accumulate the two halves separately to shorten the chain
             // of dependent multiply-adds on small in-order CPUs.
             let mut a = vmull_n_s32(pair(past[0]), taps[4]);

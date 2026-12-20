@@ -20,7 +20,7 @@ jobs:
       FM: e2e1b8083036eada3b8ac69cf3c2ff077f8e0094
       IDLE: e9d9675e6c0772a0a4768f3622136f12e486dea9
       PSG: 4787f8864fe268f11ecb571d4a9bbe3a40ef86e8
-      FIR: 8212ad47cc579e9b0ff34acb0c634c5499f0bfcd
+      FIR: ${{ github.sha }}
     steps:
       - name: Prepare pinned cores and diagnostics
         working-directory: ${{ runner.temp }}
