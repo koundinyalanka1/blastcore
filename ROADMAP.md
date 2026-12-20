@@ -392,8 +392,8 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
    - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
-   - **M14k speed, next (2026-12-19):** 24 of 327 cartridges still trail GPGX in the AArch64 RGB565 window. Keep the full list in the regression sweep.
-     1. Prioritize Comix Zone, Papi Commando Remix, VilQ Adventure, Error Rush and MegaGames 3 in 1 on Genesis. Check CPU and YM2612 costs and sprite-heavy frames. Keep tracking Sonic 3 deadline misses separately from average FPS.
+   - **M14k speed, next (2026-12-20)**. Recheck the three Game Gear gaps on Linux AArch64 and the five Genesis gaps on Android AArch64 separately. Keep all 327 games in the regression sweep.
+     1. Prioritize Comix Zone, Papi Commando Remix, VilQ Adventure, Virtua Worm 2 and MegaGames 3 in 1 on Android. Keep Error Rush in x86-64 checks. Check CPU and YM2612 costs and sprite-heavy frames. Keep tracking Sonic 3 deadline misses separately from average FPS.
      2. Check Game Gear LCD and extended-screen output in The Ottifants, Ren & Stimpy and both Sonic games. Recheck off-screen sprite collisions, Space Hawks on Master System and Bank Panic on SG-1000. Keep testing ARMv7 from boot, including Sonic Blast, Sonic 2 and Virtua Racing.
      3. Use both library orders with `AV_SYNC=1 AV_ROWS=...`. Measure speaker and display timing, sustained power and temperature on low-end devices. Check signed builds and real Pico and Sega CD media with any required BIOSes.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
@@ -411,6 +411,225 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-20 · 68000 timing, YM2612 clocks and sample queues (M14k)
+
+Starting at `1e7a922`, [`67acf52`](https://github.com/koundinyalanka1/blastcore/commit/67acf520292ef47c04d8c1280ac03780873d8325)
+looks up MOVE operand costs and legality by size, mode and register.
+Charge the cycles after the source read so a fault still reports the
+right phase. Poll loops bound a run by both the next refresh and the
+target before dividing. Two-instruction loops can account for a
+single refresh directly. Tests check 12,288 MOVE encodings and 2,720
+refresh and deadline combinations against the previous rules.
+
+The YM2612 can emit constant runs between register accesses when
+all envelopes are off and timers, CSM, LFO and SSG-EG are inactive.
+Run one clock first, then account for feedback, phase, envelope
+counter wrap and the DAC's held channel. Tests compare 174,480 clocks
+and the next key-on, and split audio at DAC writes one master clock
+either side of a sample boundary. The stereo treble filter uses
+widening NEON multiplies on AArch64. x86-64 checks for AVX2 before
+packing RGB565 in groups of 16 pixels, leaving the tail to scalar code.
+
+[`7ead7d2`](https://github.com/koundinyalanka1/blastcore/commit/7ead7d24132bb463331a848aef74f0c533ee3e68)
+stores YM2612 and PSG output in contiguous buffers. Mix their common
+prefix and retain any leading samples of the faster chip in order.
+The state layout, audio rates, CPU clocks, draw schedule and ABI
+stay unchanged. No JIT, runtime code download, app pin or bundled
+media change.
+
+#### Correctness
+
+- `bash scripts/check.sh` passed on Linux and macOS for
+  [the CPU and FM changes](https://github.com/koundinyalanka1/blastcore/actions/runs/50607690358)
+  and [the mixer](https://github.com/koundinyalanka1/blastcore/actions/runs/50607719809).
+  Each run also passed both mobile packaging and Flutter jobs.
+- On native AArch64 and x86-64 Linux, compare each build with the
+  starting revision using `FMT=rgb565 HASH_STATE=1 STATE_EVERY=37 ./core_hash <library> <rom> 600`
+  from `tests/core_hash.c`. All 327 cartridges (200 additional and 127
+  homebrew) matched per frame for video, PCM, exposed memory and state.
+  Repeating with XRGB8888 on 50 Genesis and 50 Game Gear cartridges
+  also matched. With `REWIND=150,330`, the Pico and Sega CD fixtures
+  matched in RGB565, XRGB8888 and 0RGB1555.
+- [Additional checks](https://github.com/koundinyalanka1/blastcore/actions/runs/50607100183)
+  on both architectures used the same 68000, YM2612 and mixer code
+  with experimental video and PSG changes in `5db4f9c`.
+  `SST_M68000=local-media/m68000-tests/v1 cargo +stable test --locked --offline --release --lib cpu::m68000::tests -- --include-ignored --nocapture`
+  passed 261,894 CPU state and cycle cases and 55,606 address errors.
+  `GPGX_CORE=local-media/gpgx_ref.so bash scripts/check-tones.sh <library>`
+  measured a maximum difference of 0.17 dB against a 0.30 dB limit.
+  `FMT=rgb565 HASH_STATE=1 STATE_EVERY=37 BASE=1e7a922 bash scripts/check-exact.sh local-media/roms 1200`
+  matched 127 of 127 homebrew cartridges.
+
+#### Work per frame
+
+Use the `tests/arm_count.c` harness with RGB565 and the same state
+after 1,200 scripted frames. Settle for 12 frames, then count 36 on
+Linux AArch64 with `qemu-aarch64 -cpu cortex-a53` and the QEMU 8.1.1
+counter described below. Compare the live video and PCM hashes to
+the host using `-DHASH_AV` before counting. All 11,772 frames matched
+per build. GPGX `51348f6` used its own state. Count 12 frames on
+Linux x86-64 using `valgrind --tool=callgrind --toggle-collect=arm_count_window`.
+Use one toolchain per comparison.
+
+| System | Games | Median AArch64 change | Median x86-64 change | Fewer AArch64 instructions than GPGX |
+| --- | ---: | ---: | ---: | ---: |
+| Genesis | 112 | −1.959% | −6.647% | 109 |
+| Master System | 115 | −0.590% | −10.394% | 115 |
+| Game Gear | 50 | −0.736% | −5.489% | 47 |
+| SG-1000 | 50 | −0.508% | −11.907% | 50 |
+| Total | 327 | −0.883% | −8.769% | 321 |
+
+Both `67acf52` and `7ead7d2` reduced instructions on all 327 games
+against `1e7a922` on both targets. The table gives the combined change.
+The mixer alone reduced Genesis work on all 112 games by a median
+0.814% on AArch64 and 0.802% on x86-64. On the 215 other cartridges
+it added one AArch64 instruction per frame and left x86-64 counts
+unchanged. The six remaining AArch64 gaps against GPGX were The
+Ottifants (+6.34%), Comix Zone (+3.67%), Ren & Stimpy (+3.53%),
+Game Gear Sonic 2 (+2.79%), VilQ Adventure (+2.59%) and MegaGames
+3 in 1 (+1.74%). Earlier ARM results used different builds.
+
+#### Frame timing and sample delivery
+
+Run `FMT=rgb565 python3 scripts/sweep-frame-pacing.py <candidate> <peer> all.list pairs --bench ./core_bench --frames 1200 --resume`.
+On Linux Neoverse-V3, `7ead7d2` beat GPGX in both library orders in
+elapsed and process CPU time on all 327 games. Each rate below is the
+median of the per-cartridge uncapped FPS over both orders. The
+1,200 warmup frames per order are excluded.
+
+| System | Blastcore FPS | GPGX FPS | Games faster in both orders |
+| --- | ---: | ---: | ---: |
+| Genesis | 4,722.8 | 3,189.8 | 112/112 |
+| Master System | 18,105.4 | 9,179.5 | 115/115 |
+| Game Gear | 19,036.1 | 10,407.8 | 50/50 |
+| SG-1000 | 18,689.8 | 9,094.0 | 50/50 |
+
+Both cores passed the input, picture and sample-delivery checks.
+Across 784,800 timed Blastcore frames there were zero late frames
+on either clock. Peak audio clock error was 0.0214272 ms. Sonic
+Blast on Master System reached 17,505 vs 7,909 FPS. Sonic 2 reached
+3,253 vs 2,896 on Genesis and 11,907 vs 9,087 on Game Gear.
+
+Against `1e7a922` on that runner, `7ead7d2` won both orders on 222,
+split on 102 and lost both on Virtua Racing (−0.81%), Break an Egg
+(−0.39%) and Griel's Quest (−0.21%). Median paired gain was 1.44%.
+Compared with `67acf52` alone, the mixer's median Genesis throughput
+fell 0.33% on Neoverse-V3 and 0.49% on an AMD EPYC 7763. Reduced
+instruction counts do not guarantee lower elapsed time.
+
+On the EPYC, both candidates beat `1e7a922` in both orders on the
+35-game priority set. Against GPGX, `7ead7d2` won both on 29, split
+Comix Zone and lost both on MegaGames 3 in 1, Papi Commando Remix,
+Error Rush, Rick Dangerous 2 and Space Hawks. Both cores passed A/V
+checks, with no late Blastcore frames.
+
+Keep the separate `5db4f9c` LCD, PSG and RGB565 experiments off
+main. They led GPGX on 324 of 327 AArch64 instruction counts and
+322 of 327 Neoverse-N2 timings in both orders, but seven Master
+System games needed more AArch64 instructions than `1e7a922`.
+Physical low-end devices, sustained power and heat, speaker and
+display latency, signed store packages, store review and real Pico
+and Sega CD titles were **not run**. These checks cover core callback
+timing and emulation work over the tested segments.
+
+#### 68000 interrupt scheduling
+
+[`41857f8`](https://github.com/koundinyalanka1/blastcore/actions/runs/50609489078)
+collects stalls, interrupt transitions and Z80 control writes in
+one event flag. [`b8a29ab`](https://github.com/koundinyalanka1/blastcore/actions/runs/50609656873)
+samples the interrupt level once at the start of a plain instruction
+run. A VDP control write that changes the level ends the run even if
+the level falls. The regression test disables a masked VBlank and
+checks the level seen by the very next instruction. All six project
+checks passed for each change.
+
+For 112 Genesis games, repeat the RGB565 state comparison above for
+1,200 frames against `7ead7d2`. All matched. Repeat the 68000 vectors
+and tone sweeps with `b8a29ab`. All state, cycle and address-error
+cases passed again and the largest tone difference was 0.17 dB.
+The event flag alone added 0.0014% work on Pingouin Bleu. Together
+the changes reduced instruction counts on 112 of 112 games against
+`7ead7d2` on both Linux targets, median 1.827% on AArch64 and 1.478%
+on x86-64. All 112 now led GPGX in the Linux AArch64 window, including
+Comix Zone (0.97%), MegaGames 3 in 1 (0.76%) and VilQ Adventure
+(0.37%).
+
+The 327-game Linux AArch64 repeat with `b8a29ab` kept the
+215 other instruction counts unchanged from `7ead7d2`, so the
+full result was 324/327 ahead of GPGX. The remaining games were
+The Ottifants, Ren & Stimpy and Sonic 2 on Game Gear. All 327
+matched video, audio and state over 1,200 frames.
+
+#### Longer repeats and controls
+
+With `--frames 12000` on Neoverse-N2, `7ead7d2` beat `1e7a922`
+in both orders on all three short-run losses. Virtua Racing gained
+0.87%, Break an Egg 0.50% and Griel's Quest 1.07%. These repeats
+used a different CPU. Against GPGX, `7ead7d2` won both orders on
+13 of 16, split Klax and lost both on Papi Commando Remix and
+Virtua Worm 2. Repeating the ten Genesis games with the interrupt
+changes gave ten wins in both orders. There were no A/V failures
+or missed Blastcore deadlines in any of these comparisons.
+
+| Genesis title | `b8a29ab` FPS | GPGX FPS |
+| --- | ---: | ---: |
+| Comix Zone | 2,468 | 2,327 |
+| Gravity Pig | 3,613 | 3,356 |
+| Klax | 3,370 | 3,244 |
+| MegaGames 3 in 1 | 2,353 | 2,190 |
+| Papi Commando Remix | 2,559 | 2,507 |
+| Sonic 2 | 3,065 | 2,509 |
+| Sonic 3 | 2,663 | 2,139 |
+| VilQ Adventure | 3,057 | 2,519 |
+| Virtua Racing | 1,400 | 1,122 |
+| Virtua Worm 2 | 3,526 | 3,479 |
+
+On both hosts, repeat the 600-frame state comparison in RGB565 and
+XRGB8888 and run
+`FMT=rgb565 python3 scripts/check-response.py <probe> <rom> <state> --compare <base-probe> --warm 1200 --settle 12 --frames 180`
+using `tests/arm_count.c` with `-DHASH_AV`. Compare `7ead7d2` on 327
+games and `b8a29ab` on 112 Genesis games against `1e7a922`.
+Both the Start-down and Start-up replays matched their counterparts
+in video hashes and stereo samples. Comparing the two input choices,
+178 games changed the picture, 215 changed audio and 165 changed
+both. All ended with the same number of sample pairs. The remaining
+99 games did not respond in either stream in this window.
+
+#### Android builds and remaining work
+
+For NDK 27.2.12479018 API 24, the static `tests/arm_count.c` programs
+initially aborted before `main`. Bionic rejected an 8-byte aligned
+TLS segment. Reserve one aligned byte of native TLS in this harness
+only. `llvm-readelf -l` reported alignment 0x20 for ARMv7 and 0x40
+for AArch64. Both passed startup and the replay checks. Use
+`scripts/arm-count.sh` with `FMT=rgb565 SETTLE=12`, 1,200 warmup and 36
+counted frames to reproduce the window. The sweeps linked the same
+static harness with the NDK and used QEMU block counters. The reference
+was built separately using NDK Clang for each architecture.
+
+- On `qemu-aarch64 -cpu cortex-a53`, `7ead7d2` reduced work on
+  327/327 against `1e7a922` and led GPGX on 313/327. With `b8a29ab`,
+  Genesis improved on 112/112 against both earlier builds, median
+  −3.81% vs `1e7a922`. The lead over GPGX grew from 99/112 on
+  `1e7a922` to 107/112. Remaining gaps were Comix Zone (+4.08%),
+  VilQ Adventure (+3.44%), MegaGames 3 in 1 (+3.00%), Papi Commando
+  Remix (+1.26%) and Virtua Worm 2 (+0.07%).
+- With `ARCH=a32 FROM_BOOT=1` and `qemu-arm -cpu cortex-a7`,
+  `7ead7d2` improved all 14 priority games against `1e7a922` but
+  beat GPGX on only Sonic Blast and Virtua Racing. `b8a29ab` reduced
+  work further on all eight Genesis games, beating GPGX on three.
+  Video and PCM matched the host for every measured frame on both
+  Android targets.
+- Keep the combined LCD, Mode 4 sprite and dense PSG build `cb8deda`
+  separate. It led GPGX on all 327 Linux AArch64 windows but raised
+  Android AArch64 instruction counts on 38 games against `1e7a922`.
+  The separate `533694d` trial raised x86-64 work on 65 Master System
+  and all 50 SG-1000 games against `7ead7d2`. With packed YM2612
+  panning in `0a09847` the combined Android build led on 321/327.
+  Recheck that mixer independently of the shared 8-bit changes.
+  Device FPS, audio latency at the speaker and store approval remain
+  unverified.
 
 ### 2026-12-20 · Cartridge results for the CPU, FM and LCD trials (M14k)
 
