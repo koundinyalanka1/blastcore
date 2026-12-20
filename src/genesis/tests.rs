@@ -2236,6 +2236,28 @@ fn a_move_l_enabling_a_pending_vblank_takes_it_with_its_own_start_phase() {
 }
 
 #[test]
+fn disabling_a_masked_vblank_updates_the_level_before_the_next_instruction() {
+    let mut rom = vec![0u8; 0x400];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    // MOVE.W #$8154,(A5) disables VINT, followed by MOVEQ #42,D0.
+    rom[0x200..0x206].copy_from_slice(&[0x3a, 0xbc, 0x81, 0x54, 0x70, 0x2a]);
+    let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+    g.cpu_mclk = 100;
+    g.hw.refresh = 10_000;
+    g.cpu.a[5] = 0xc0_0004;
+    g.hw.vdp.regs[1] = 0x74;
+    g.hw.vdp.raise_vint();
+    assert_eq!(g.hw.vdp.ipl(), 6);
+    g.run_until(100 + 12 * 7 + 1);
+    assert_eq!(g.cpu.d[0], 42);
+    assert_eq!(g.cpu.ipl, 0);
+    assert_eq!(g.prev_ipl, 0);
+    assert_eq!(g.cpu.pc, 0x206);
+    assert!(g.hw.irq_hold.is_none());
+}
+
+#[test]
 fn an_sr_write_let_through_ahead_of_a_delayed_vblank() {
     // Slaughter Sport: $200 MOVE.W #$8174, (A5) enables a pending VBlank
     // while an HBlank is pending too, and $204 MOVE #$2000, SR is let

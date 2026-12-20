@@ -508,10 +508,13 @@ impl Hw {
                     }
                 }
                 let dma = self.vdp.write_ctrl(v, cycle);
-                if cpu && !self.irq_delaying && self.vdp.ipl() > before {
+                let after = self.vdp.ipl();
+                if cpu && !self.irq_delaying && after != before {
                     self.step_event = true;
+                }
+                if cpu && !self.irq_delaying && after > before {
                     if self.op & 0xf000 != 0x2000 {
-                        self.irq_hold = Some((before, self.vdp.ipl()));
+                        self.irq_hold = Some((before, after));
                     } else {
                         // MOVE.L may be mid-instruction, so GPGX raises its IRQ at once.
                         self.irq_mid = true;
@@ -1780,11 +1783,14 @@ impl Genesis {
         }
         self.hw.irq_delaying = false;
         self.hw.step_event = self.hw.stall != 0 || self.hw.irq_mid;
-        let mut ipl = self.hw.vdp.ipl();
+        let ipl = self.hw.vdp.ipl();
         self.cpu.ipl = ipl;
         if !self.cpu.can_execute(ipl) {
             return None;
         }
+        // The VDP can change its level during an instruction only on
+        // a control write. That write ends this run, even for a drop.
+        self.cpu.sample_ipl();
         // The bus sees the current time in line_cycle. Only leaving
         // this loop needs the scheduler time and previous E-clock phase.
         let mut mclk = self.cpu_mclk;
@@ -1808,7 +1814,7 @@ impl Genesis {
             }
             let start = mclk;
             bus.hw.line_cycle = start;
-            let c = self.cpu.step_instruction(&mut bus);
+            let c = self.cpu.step_at_sampled_ipl(&mut bus);
             let end = start + c.max(4) * 7;
             debug_assert!(
                 bus.hw.step_event
@@ -1833,17 +1839,10 @@ impl Genesis {
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
                 return Some(false);
             }
-            // VDP control writes that raise the interrupt level leave
-            // via irq_mid or irq_hold above. A write may lower it.
-            let next = if ipl == 0 { 0 } else { bus.hw.vdp.ipl() };
-            if ipl != 0 {
-                self.cpu.ipl = next;
-            }
-            if !self.cpu.can_execute(next) {
+            if !self.cpu.can_execute(ipl) {
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
                 return None;
             }
-            ipl = next;
             mclk = end;
         }
     }

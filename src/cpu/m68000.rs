@@ -799,8 +799,22 @@ impl M68000 {
     #[inline]
     pub fn step_instruction<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
         debug_assert!(self.next_is_instruction());
-        // `step` keeps the level it compared, for the next edge test.
+        self.sample_ipl();
+        self.step_at_sampled_ipl(bus)
+    }
+
+    /// After the interrupt check, remember this level for edge detection.
+    #[inline]
+    pub(crate) fn sample_ipl(&mut self) {
         self.ipl_prev = self.ipl & 7;
+    }
+
+    /// As in step_instruction, but the scheduler has already sampled
+    /// the interrupt level and verified it still holds.
+    #[inline]
+    pub(crate) fn step_at_sampled_ipl<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
+        debug_assert_eq!(self.ipl_prev, self.ipl & 7);
+        debug_assert!(self.next_is_instruction());
         self.instruction(bus);
         self.total_cycles += u64::from(self.cycles);
         self.cycles
