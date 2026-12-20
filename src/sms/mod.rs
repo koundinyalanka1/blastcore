@@ -1826,7 +1826,8 @@ impl Sms {
         }
         // Samples and FM ticks cannot change the PSG counters. Keep the
         // next audible edge until the tick that actually reaches it.
-        let mut edge = 16 * self.hw.psg.next_edge();
+        let muted = self.hw.psg.muted_counters();
+        let mut edge = 16 * self.hw.psg.next_unmuted(muted);
         while cycles > 0 {
             let to_psg = edge - self.psg_acc;
             let to_sample = SAMPLE_CYCLES - self.sample_cyc;
@@ -1933,7 +1934,7 @@ impl Sms {
                     self.hw.psg.through_edge(edge / 16);
                     self.push_psg();
                     if cycles > 0 {
-                        edge = 16 * self.hw.psg.next_edge();
+                        edge = 16 * self.hw.psg.next_unmuted(muted);
                     }
                 }
             }

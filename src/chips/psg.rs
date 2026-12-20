@@ -172,6 +172,24 @@ impl Psg {
             .fold(MAX_SKIP, u32::min)
     }
 
+    /// Between sound writes only the counters and output bits change.
+    /// Set the bits of each muted counter so it cannot win the minimum.
+    pub(crate) fn muted_counters(&self) -> [u16; 4] {
+        std::array::from_fn(|ch| if self.audible(ch) { 0 } else { u16::MAX })
+    }
+
+    #[inline(always)]
+    pub(crate) fn next_unmuted(&self, muted: [u16; 4]) -> u32 {
+        let next = (0..4)
+            .map(|ch| self.counter[ch] | muted[ch])
+            .fold(u16::MAX, u16::min);
+        if next == u16::MAX && muted == [u16::MAX; 4] {
+            MAX_SKIP
+        } else {
+            u32::from(next.max(1))
+        }
+    }
+
     /// A heard counter that expires and reloads to one keeps the
     /// next edge one tick away until a register write. Every tick is
     /// still mixed at its original clock, including noise shifts.
@@ -437,6 +455,27 @@ mod tests {
                         }
                         p.write(0x9f | ((ch as u8) << 5));
                         assert!(!p.every_tick());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_expiries_include_loaded_maximum_counters() {
+        let mut p = Psg::new();
+        for stereo in 0..=255 {
+            p.stereo = stereo;
+            for enabled in 0..16 {
+                for ch in 0..4 {
+                    p.vol[ch] = if enabled & (1 << ch) != 0 { 0 } else { 15 };
+                }
+                let muted = p.muted_counters();
+                for counters in [[u16::MAX; 4], [0, 4, 9, 12], [1, u16::MAX, 7, 0]] {
+                    p.counter = counters;
+                    for _ in 0..8 {
+                        assert_eq!(p.next_unmuted(muted), p.next_edge());
+                        p.tick();
                     }
                 }
             }
