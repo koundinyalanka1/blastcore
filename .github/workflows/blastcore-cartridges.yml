@@ -16,11 +16,9 @@ jobs:
     env:
       FMT: rgb565
       BASELINE: 47f8573fdfec93b8f0f8da4ac9dadba5035ed0f8
-      LCD: fb7bcaa38e7a58c0ea98715dac06a79719b84915
-      FM: e2e1b8083036eada3b8ac69cf3c2ff077f8e0094
-      IDLE: e9d9675e6c0772a0a4768f3622136f12e486dea9
-      PSG: 4787f8864fe268f11ecb571d4a9bbe3a40ef86e8
-      FIR: ${{ github.sha }}
+      MOVE: 53383631e6cc38650b0474d015593fb199ddb58f
+      PACK: ${{ github.sha }}
+      FIR: 8212ad47cc579e9b0ff34acb0c634c5499f0bfcd
     steps:
       - name: Prepare pinned cores and diagnostics
         working-directory: ${{ runner.temp }}
@@ -31,12 +29,12 @@ jobs:
           git init -q blastcore
           cd blastcore
           git remote add origin https://github.com/koundinyalanka1/blastcore.git
-          git fetch --no-tags --depth=1 origin "$BASELINE" "$IDLE" "$FM" "$LCD" "$PSG" "$FIR"
+          git fetch --no-tags --depth=1 origin "$BASELINE" "$FIR" "$MOVE" "$PACK"
           git checkout --quiet --detach "$BASELINE"
           bash scripts/setup-local-media.sh gpgx roms
           cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_hash.c -ldl -o core_hash
           cc -std=gnu11 -O2 -Wall -Wextra -Werror tests/core_bench.c -ldl -o core_bench
-          for rev in "$BASELINE" "$IDLE" "$FM" "$LCD" "$PSG" "$FIR"; do
+          for rev in "$BASELINE" "$FIR" "$MOVE" "$PACK"; do
             git worktree add --detach "../$rev" "$rev"
             cargo +stable build --locked --offline --release --lib --features libretro \
               --manifest-path "../$rev/Cargo.toml" --target-dir "../build-$rev"
@@ -58,8 +56,7 @@ jobs:
           rom=$1
           ./core_hash "./$BASELINE.so" "$rom" 600 > "$rom.base"
           test "$(wc -l < "$rom.base")" -eq 600
-          revs=("$FIR" "$PSG")
-          if [[ $rom == */md/* ]]; then revs+=("$IDLE" "$FM"); fi
+          revs=("$FIR" "$MOVE" "$PACK")
           for rev in "${revs[@]}"; do
             ./core_hash "./$rev.so" "$rom" 600 > "$rom.candidate"
             cmp "$rom.base" "$rom.candidate"
@@ -71,11 +68,7 @@ jobs:
         working-directory: ${{ runner.temp }}/blastcore
         run: |
           set -euo pipefail
-          pairs=("$PSG.so $LCD.so loss.list 6000" "$PSG.so local-media/gpgx_ref.so loss.list 6000" "$PSG.so $LCD.so sms.list 1200")
-          if [ "$(uname -m)" = aarch64 ]; then
-            pairs+=("$IDLE.so $BASELINE.so md.list 1200" "$FM.so $IDLE.so md.list 1200" "$FIR.so $PSG.so all.list 1200" "$FIR.so $BASELINE.so all.list 1200")
-          fi
-          pairs+=("$FIR.so local-media/gpgx_ref.so all.list 1200")
+          pairs=("$MOVE.so $FIR.so md.list 1200" "$PACK.so $MOVE.so all.list 1200" "$PACK.so $BASELINE.so all.list 1200" "$PACK.so local-media/gpgx_ref.so all.list 1200")
           for pair in "${pairs[@]}"; do
             read -r core peer games frames <<< "$pair"
             echo "Comparing $core with $peer on $games for $frames frames"
