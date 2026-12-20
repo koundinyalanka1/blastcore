@@ -1170,6 +1170,27 @@ impl M68000 {
         let dmode = (op >> 6) & 7;
         let dreg = (op >> 9) & 7;
         let times = const { &Self::move_times(SIZE) };
+        // Absolute byte transfers are common in I/O loops. Both forms
+        // have fixed legal operands and no data alignment fault. Keep
+        // the extension fetches and the data bus access in program order.
+        if SIZE == 1 {
+            if op == 0x13fc {
+                // MOVE.B #imm,(addr).L
+                let v = self.fetch(bus)? & 0xff;
+                self.cycles += u32::from(times[0][0x3c] + times[1][0x0f]);
+                self.set_nz(v, 1);
+                let addr = self.fetch_l(bus)?;
+                return self.wr(bus, addr, 1, v);
+            }
+            if op & 0x1ff == 0x39 {
+                // MOVE.B (addr).L,Dn
+                let addr = self.fetch_l(bus)?;
+                let v = self.rd(bus, addr, 1)?;
+                self.cycles += u32::from(times[0][0x39]);
+                self.set_nz(v, 1);
+                return self.write_op(bus, Op::D(dreg as u8), 1, v);
+            }
+        }
         let read = times[0][op as usize & 63];
         let write = times[1][(op >> 6) as usize & 63];
         let extra = u32::from(read) + u32::from(write);

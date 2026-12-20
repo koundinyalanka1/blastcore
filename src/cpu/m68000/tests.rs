@@ -407,6 +407,41 @@ impl M68kBus for ByteLogBus {
 }
 
 #[test]
+fn absolute_byte_moves_keep_bus_order_flags_and_upper_register_bits() {
+    for reg in 0..8 {
+        let mut bus = ByteLogBus {
+            mem: vec![0; 0x10000],
+            reads8: Vec::new(),
+            writes8: Vec::new(),
+        };
+        let words = [
+            0x13fc, 0x0180, 0x12a1, 0x0003, // MOVE.B #$80,$A10003
+            0x1039u16 | (reg << 9),
+            0x34a1,
+            0x0005,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            bus.mem[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut cpu = M68000::new();
+        cpu.pc = 0;
+        cpu.set_sr(0x271f);
+        cpu.d.fill(0x1234_56ff);
+        assert_eq!(cpu.step(&mut bus), 20);
+        assert_eq!((cpu.pc, cpu.sr()), (8, 0x2718));
+        assert_eq!(bus.writes8, [(0xa1_0003, 0x80)]);
+        assert!(bus.reads8.is_empty());
+        assert_eq!(cpu.step(&mut bus), 16);
+        assert_eq!((cpu.pc, cpu.sr()), (14, 0x2714));
+        assert_eq!(bus.reads8, [0xa1_0005]);
+        assert_eq!(bus.writes8.len(), 1);
+        let mut expected = [0x1234_56ff; 8];
+        expected[reg as usize] = 0x1234_5600;
+        assert_eq!(cpu.d, expected);
+    }
+}
+
+#[test]
 fn scc_and_clr_write_memory_without_reading_it() {
     // As in GPGX, neither makes the 68000's read before the write: on the
     // Mega Drive's Z80 bus it would cost a second wait cycle (Universal
