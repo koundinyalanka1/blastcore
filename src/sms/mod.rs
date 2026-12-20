@@ -1280,6 +1280,8 @@ pub struct Sms {
     sample_cyc: u32,
     fm_sum: i32,
     psg_blip: Blip,
+    // Derived only from the input levels, so these rows need no save data.
+    mono_steps: [blip::MonoSteps; 2],
     fm_delay: Delay,
     /// GPGX's treble response for the PSG; only its delay when `hp` is
     /// bypassed.
@@ -1517,6 +1519,7 @@ impl Sms {
             sample_cyc: 0,
             fm_sum: 0,
             psg_blip: Blip::new(),
+            mono_steps: Default::default(),
             fm_delay: Delay::new(),
             treble: Treble::new(),
             fm_treble: Treble::new(),
@@ -1908,10 +1911,30 @@ impl Sms {
             }
             if self.psg_acc >= edge {
                 self.psg_acc -= edge;
-                self.hw.psg.through_edge(edge / 16);
-                self.push_psg();
-                if cycles > 0 {
-                    edge = 16 * self.hw.psg.next_edge();
+                // At sample phase zero we can consume this tick plus
+                // four more if no sound write or sample intervenes.
+                if !FM
+                    && edge == 16
+                    && self.sample_cyc == 0
+                    && cycles >= 64
+                    && self.hw.psg.stereo == 0xff
+                    && self.hw.psg.every_tick()
+                {
+                    let mut levels = [0; 5];
+                    for level in &mut levels {
+                        self.hw.psg.tick();
+                        *level = psg::to_mix(self.hw.psg.output().0);
+                    }
+                    self.psg_blip.mono_steps(levels, &mut self.mono_steps);
+                    cycles -= 64;
+                    self.sample_cyc = 64;
+                    // The same channel continues to expire every tick.
+                } else {
+                    self.hw.psg.through_edge(edge / 16);
+                    self.push_psg();
+                    if cycles > 0 {
+                        edge = 16 * self.hw.psg.next_edge();
+                    }
                 }
             }
         }
