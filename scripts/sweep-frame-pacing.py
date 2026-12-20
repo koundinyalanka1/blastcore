@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
+import shlex
 import statistics
 import subprocess
 import sys
@@ -40,7 +42,87 @@ def builds(args):
     return {name: identity(getattr(args, name)) for name in ("bench", "candidate", "reference")}
 
 
-def measure(args, run, rom):
+class Android:
+    """Run the same paired benchmark on a single selected ADB target."""
+
+    def __init__(self, args):
+        self.args = args
+        self.directory = None
+        self.game = None
+        self.files = ("bench", "candidate.so", "reference.so")
+
+    def adb(self, *args, **kwargs):
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("check", True)
+        return subprocess.run(["adb", "-s", self.args.adb, *args],
+                              timeout=self.args.timeout, **kwargs)
+
+    def query(self, command):
+        return self.adb("shell", "-T", command).stdout.decode().strip()
+
+    def identify(self):
+        props = {key: self.query("getprop " + key) for key in
+                 ("ro.product.model", "ro.product.cpu.abi", "ro.build.fingerprint")}
+        if not all(props.values()):
+            raise ValueError("incomplete Android device identity")
+        props["serial_sha256"] = hashlib.sha256(self.args.adb.encode()).hexdigest()
+        props["cpu"] = self.args.android_cpu
+        return props
+
+    def push(self, target, source):
+        path, digest = source
+        remote = f"{self.directory}/{target}"
+        self.adb("push", path, remote)
+        if self.query("sha256sum " + remote).split()[:1] != [digest]:
+            raise ValueError(f"transfer failed verification for {target}")
+
+    def prepare(self, details):
+        suffix = Path(details["rom"][0]).suffix
+        if not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", suffix):
+            raise ValueError("expected a cartridge extension")
+        if self.directory is None:
+            directory = self.query("mktemp -d /data/local/tmp/blastcore.XXXXXXXX")
+            if not re.fullmatch(r"/data/local/tmp/blastcore\.[a-zA-Z0-9]{8}", directory):
+                raise ValueError("unexpected Android scratch directory")
+            self.directory = directory
+            for key, target in zip(("bench", "candidate", "reference"), self.files):
+                self.push(target, details["builds"][key])
+            self.query(f"chmod 700 {directory}/bench")
+        self.game = "game" + suffix
+        self.push(self.game, details["rom"])
+
+    def capture(self, order, details, out, rows):
+        if order == "forward":
+            self.prepare(details)
+        first, second = self.files[1:]
+        if order == "reverse":
+            first, second = second, first
+        cmd = ["env", "AV_SYNC=1", "AV_ROWS=rows.tsv", "PAIR=./" + second,
+               "FMT=" + details["format"], "OPTS=" + details["options"]]
+        if self.args.android_cpu is not None:
+            cmd += ["taskset", format(1 << self.args.android_cpu, "x")]
+        cmd += ["./bench", "./" + first, self.game, str(self.args.frames)]
+        command = f"cd {self.directory} && " + " ".join(map(shlex.quote, cmd))
+        proc = self.adb("shell", "-T", command, stdout=out, check=False)
+        if proc.returncode in (0, 1):
+            self.adb("pull", f"{self.directory}/rows.tsv", str(rows))
+            # core_bench creates the trace exclusively on each invocation.
+            self.query(f"cd {self.directory} && rm -f rows.tsv")
+        if order == "reverse":
+            self.query(f"cd {self.directory} && rm -f {self.game}")
+            self.game = None
+        return proc
+
+    def close(self):
+        if self.directory:
+            files = [*self.files, "rows.tsv"]
+            if self.game:
+                files.append(self.game)
+            paths = " ".join(f"{self.directory}/{f}" for f in files)
+            self.query(f"rm -f {paths} && rmdir {self.directory}")
+
+
+def measure(args, run, rom, device):
     # Retain the path as well as the content. Extensions select the machine.
     details = dict(run, rom=identity(rom))
     manifest = json.dumps(details, sort_keys=True, indent=2) + "\n"
@@ -60,11 +142,15 @@ def measure(args, run, rom):
         (work / "run.json").write_text(manifest, encoding="utf-8")
         for order, first, second in (("forward", args.candidate, args.reference),
                                      ("reverse", args.reference, args.candidate)):
-            env = dict(os.environ, FMT=run["format"], AV_SYNC="1", PAIR=str(second),
-                       AV_ROWS=str(work / f"{order}-rows.tsv"), FRAME_TIMES="0")
+            rows = work / f"{order}-rows.tsv"
             with (work / f"{order}.tsv").open("xb") as out:
-                process = subprocess.run([args.bench, first, rom, str(args.frames)],
-                                         stdout=out, env=env, timeout=args.timeout)
+                if device:
+                    process = device.capture(order, details, out, rows)
+                else:
+                    env = dict(os.environ, FMT=run["format"], AV_SYNC="1", PAIR=str(second),
+                               AV_ROWS=str(rows), FRAME_TIMES="0")
+                    process = subprocess.run([args.bench, first, rom, str(args.frames)],
+                                             stdout=out, env=env, timeout=args.timeout)
             # Status 1 reports an AV failure of the first library. Keep the
             # evidence and identify that library after checking both orders.
             if process.returncode not in (0, 1):
@@ -98,7 +184,7 @@ def report(rom, result):
     return row
 
 
-def sweep(args):
+def sweep(args, device):
     if args.frames < 1 or args.timeout < 1:
         raise ValueError("frames and timeout must be positive")
     if args.candidate.samefile(args.reference):
@@ -113,9 +199,11 @@ def sweep(args):
         raise ValueError(f"unknown FMT={fmt}")
     run = dict(builds=builds(args), format=fmt, frames=args.frames,
                options=os.getenv("OPTS", ""), host=platform.platform(), label=args.label)
+    if device:
+        run["android"] = device.identify()
     rows = []
     for rom in roms:
-        row = report(rom, measure(args, run, rom))
+        row = report(rom, measure(args, run, rom, device))
         if not rows:
             writer = csv.DictWriter(sys.stdout, fieldnames=list(row), delimiter="\t",
                                     lineterminator="\n")
@@ -147,12 +235,21 @@ def main():
     parser.add_argument("--label", default="", help="device and test conditions for this run")
     parser.add_argument("--resume", action="store_true", help="reuse matching complete pairs")
     parser.add_argument("--require-ahead", action="store_true")
+    parser.add_argument("--adb", metavar="SERIAL", help="run Android binaries on this ADB device")
+    parser.add_argument("--android-cpu", type=int, metavar="N", help="pin both cores to CPU N")
     args = parser.parse_args()
+    if args.android_cpu is not None and (not args.adb or not 0 <= args.android_cpu < 64):
+        parser.error("--android-cpu requires --adb and a CPU number in 0..63")
     for name in ("candidate", "reference", "bench"):
         setattr(args, name, getattr(args, name).absolute())
+    device = Android(args) if args.adb else None
     try:
-        return sweep(args)
-    except (OSError, KeyError, TypeError, ValueError, csv.Error, subprocess.TimeoutExpired) as error:
+        try:
+            return sweep(args, device)
+        finally:
+            if device:
+                device.close()
+    except (OSError, KeyError, TypeError, ValueError, csv.Error, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 

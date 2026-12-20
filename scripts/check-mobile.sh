@@ -58,7 +58,11 @@ android() {
         esac
         dir=$out/android/$abi
         so=$dir/libblastcore_libretro_android.so
-        mkdir -p "$dir"
+        # A local ADB benchmark only. Keep the executable outside the
+        # RetroPal library directory and out of the app bundle.
+        mkdir -p "$dir" "$out/bench/$abi"
+        "$bin/${prefix}24-clang" -std=gnu11 -O2 -Wl,-z,max-page-size=16384 \
+            tests/core_bench.c -ldl -lm -o "$out/bench/$abi/core_bench"
         # RetroPal's generic make invocation (scripts/build_libretro_cores.sh): API 24.
         local vars=(platform=android "CC=$bin/${prefix}24-clang" "CXX=$bin/${prefix}24-clang++"
             "AR=$bin/llvm-ar" "LDFLAGS+=-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--build-id=sha1"

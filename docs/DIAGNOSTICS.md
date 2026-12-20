@@ -608,6 +608,40 @@ per order unless overridden with `--timeout`.
   Repeating the same command rewrites the TSV in list order. For a new
   timing session, change the directory or label.
 
+#### Paired measurements on an Android device
+
+Use an authorized test device with a recent ADB client. Choose its serial
+from `adb devices` and a CPU the shell is allowed to use. On a phone with
+different core types, check the maximum frequencies and CPU topology
+before selecting a low-power core. A pinned run measures that CPU. Repeat
+without `--android-cpu` to include the Android scheduler.
+
+```sh
+bash scripts/check-mobile.sh android
+abi=arm64-v8a
+python3 scripts/sweep-frame-pacing.py \
+  "target/mobile/android/$abi/libblastcore_libretro_android.so" \
+  "local-media/android/$abi/gpgx.so" roms.list target/device-pairs \
+  --bench "target/mobile/bench/$abi/core_bench" \
+  --adb "$ANDROID_SERIAL" --android-cpu 0 --frames 12000 \
+  --label cold-run-1 --require-ahead --resume >target/device-pairs.tsv
+```
+
+Supply a separately built Android libretro reference of the same ABI
+at the path above. The NDK check builds the benchmark outside the library
+directory. The benchmark runs as the ADB shell user and installs no app.
+Use only cartridges you can copy to that device. ADB verifies each file
+with `sha256sum` and transfers one cartridge at a time to a fresh private
+directory under `/data/local/tmp`. The runner removes the files on exit.
+A disconnect or forced termination may leave that directory behind.
+
+The host retains both timing and sample traces. The cache key also
+includes the model, primary ABI, OS fingerprint, a digest of the device
+serial and the requested CPU. Use a fresh label when the thermal state,
+power mode or test conditions change. Run long enough to measure throttling.
+These core timings exclude the app's display queue, speaker latency and
+power use. Check those separately in the signed app.
+
 ### Threaded player audio after changing playback
 
 Use a UTF-8 list with one local game path per line. Paths are relative to
