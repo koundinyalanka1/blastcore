@@ -412,6 +412,74 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-20 · Cartridge performance retest queue (M14k)
+
+These measurements come from the 19 December local trial Q100, based
+on `7e00872`. The published performance baseline remains `3cb1cbb`.
+Q100 has **not passed** the full acceptance checks. Keep its results
+separate from release data and from the later 68000 and RGB565 trials.
+
+Using the QEMU counter and `tests/arm_count.c` markers described below,
+restore frame 1,200 and run `FMT=rgb565` on Cortex-A53 for 12 settling
+frames and 36 measured frames. All 327 instruction counts fell versus
+`3cb1cbb`. The lead columns count games using fewer instructions than
+GPGX `51348f6`. These measurements do not establish device FPS.
+
+| System | Games | Baseline leads | Q100 leads | Median reduction vs baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Genesis | 112 | 96 | 97 | 1.529% |
+| Master System | 115 | 114 | 115 | 3.630% |
+| Game Gear | 50 | 44 | 47 | 5.994% |
+| SG-1000 | 50 | 49 | 50 | 5.586% |
+| All | 327 | 303 | 309 | 2.793% |
+
+Start with these 12 largest gaps. The percentages are the extra
+instructions per frame relative to GPGX in the same window.
+
+| System | Game | Extra work |
+| --- | --- | ---: |
+| Genesis | Comix Zone | 13.0% |
+| Genesis | papicommandoremix | 10.7% |
+| Genesis | vilqadventure | 9.8% |
+| Genesis | errorrush | 9.6% |
+| Genesis | MegaGames 3in1 Vol. 1 | 8.8% |
+| Genesis | virtuaworm2 | 5.9% |
+| Game Gear | The Ottifants | 5.9% |
+| Game Gear | Ren & Stimpy | 5.8% |
+| Genesis | rickdangerous2 | 5.7% |
+| Genesis | Road Rash II | 5.7% |
+| Genesis | Klax | 4.2% |
+| Genesis | radrhino | 3.0% |
+
+The other five Genesis gaps were Streets of Rage 2, Crack Down,
+Gunstar Heroes, Barkley Shut Up and Jam! and Premier Manager 97.
+Recheck both Game Gear Sonic titles to cover the remaining Game Gear
+gap. Include Sonic Blast (Brazil), Golden Axe, Space Hawks, Waimanu
+and Alex Kidd in Shinobi World on Master System, Flicky, Orguss,
+Champion Soccer, Wonder Boy and Bank Panic on SG-1000, and Barbarian,
+Sonic 2 and Sonic 3 on Genesis. That gives 32 retests before a full
+sweep.
+
+- The 12-frame XRGB8888 counts after restore improved on all 327
+  games for ARMv7 NEON, AArch64 and x86-64. With NEON off, Bloki,
+  Galactic Revenge, Acid Reflux and Disney's Ariel the Little Mermaid
+  regressed by up to 0.266%. A revised scalar loop cleared those four
+  in an 11-game spot check. The full rerun still needs verification.
+- In the paired `FMT=rgb565 AV_SYNC=1` run with 1,200 warmup and
+  1,200 timed frames per order, Genesis Sonic 2 frame 2,295 exceeded
+  its 16.69 ms budget in both orders. Restoring 12 frames earlier
+  reproduced the live picture and PCM on the host, both ARMv7 paths
+  and AArch64. Over 100 shared-host replays the frame delivered
+  889 stereo pairs every time. Median process CPU time was 1.123 ms,
+  with one CPU miss and five elapsed misses. Recheck on an isolated
+  CPU before attributing the spike to emulation.
+- `bash scripts/check-tones.sh "$core"` passed with a maximum
+  difference of 0.17 dB. The synthetic Pico and Sega CD cases matched
+  for 600 frames each with state hashing and rewind. The full
+  `bash scripts/check.sh` and 327-game `scripts/check-exact.sh`
+  results remain unconfirmed for this trial. Physical device timing,
+  real Pico and Sega CD gameplay, and iOS qualification were **not run**.
+
 ### 2026-12-19 · Audio delivery on each emulated frame (M14k)
 
 The optional `AV_ROWS` log in `tests/core_bench.c` now records stereo
