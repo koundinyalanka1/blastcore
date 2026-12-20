@@ -6,6 +6,30 @@ use super::*;
 use std::{fs, path::PathBuf};
 
 #[test]
+fn logic_flags_discard_high_bits_and_preserve_extend() {
+    let mut cpu = M68000::new();
+    for size in [1, 2, 4] {
+        for old in [0x200f, 0x2710, 0xa71f] {
+            for word in 0..=0xffff {
+                for value in [word, word | 0xffff_0000, word << 16] {
+                    let part = value & mask(size);
+                    let expected = if part == 0 {
+                        Z
+                    } else if part & msb(size) != 0 {
+                        N
+                    } else {
+                        0
+                    };
+                    cpu.sr = old;
+                    cpu.set_nz(value, size);
+                    assert_eq!(cpu.sr, (old & !15) | expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn cached_base_cycles_match_all_zero_bus_trials() {
     struct Trial(u16);
     impl M68kBus for Trial {

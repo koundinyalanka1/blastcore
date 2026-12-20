@@ -507,14 +507,13 @@ impl M68000 {
     // --------------------------------------------------------------- flags
 
     fn set_nz(&mut self, v: u32, sz: u32) {
-        let v = v & mask(sz);
-        self.sr &= !(N | Z | V | C);
-        if v == 0 {
-            self.sr |= Z;
-        }
-        if v & msb(sz) != 0 {
-            self.sr |= N;
-        }
+        // Align the sign to bit 31 and discard bits above this operand
+        // with one shift. Update NZVC together, preserving X and the SR.
+        debug_assert!(matches!(sz, 1 | 2 | 4));
+        let aligned = v << ((4 - sz) * 8);
+        let negative = (aligned >> 28) as u16 & N;
+        let zero = if aligned == 0 { Z } else { 0 };
+        self.sr = (self.sr & !(N | Z | V | C)) | negative | zero;
     }
 
     fn flag(&mut self, f: u16, on: bool) {
@@ -1013,19 +1012,19 @@ impl M68000 {
         let r = match kind {
             0 => {
                 let r = d | imm;
-                self.set_nz_keep_x(r, sz);
+                self.set_nz(r, sz);
                 r
             }
             1 => {
                 let r = d & imm;
-                self.set_nz_keep_x(r, sz);
+                self.set_nz(r, sz);
                 r
             }
             2 => self.sub(imm, d, sz, false, false, false),
             3 => self.add(imm, d, sz, false, false),
             5 => {
                 let r = d ^ imm;
-                self.set_nz_keep_x(r, sz);
+                self.set_nz(r, sz);
                 r
             }
             _ => {
@@ -1034,12 +1033,6 @@ impl M68000 {
             }
         };
         self.write_op(bus, dst, sz, r)
-    }
-
-    fn set_nz_keep_x(&mut self, v: u32, sz: u32) {
-        let x = self.sr & X;
-        self.set_nz(v, sz);
-        self.sr = (self.sr & !X) | x;
     }
 
     fn bit_op<B: M68kBus>(
@@ -1193,11 +1186,11 @@ impl M68000 {
             return Ok(());
         }
         if dmode == 0 {
-            self.set_nz_keep_x(v, sz);
+            self.set_nz(v, sz);
             return self.write_op(bus, Op::D(dreg as u8), sz, v);
         }
         let old = self.sr;
-        self.set_nz_keep_x(v, sz);
+        self.set_nz(v, sz);
         let dst_pc = self.pc;
         let dst = self.ea_inline(bus, dmode, dreg, sz)?;
         if !cfg!(feature = "gpgx-parity")
@@ -1250,7 +1243,7 @@ impl M68000 {
         if long {
             self.cycles -= 4; // No second word.
             if memory && (matches!(dmode, 2 | 3) || absolute_long) {
-                self.set_nz_keep_x(value & 0xffff, 2);
+                self.set_nz(value & 0xffff, 2);
             } else if !memory {
                 match dmode {
                     2 | 3 => self.sr = old,
@@ -1432,7 +1425,7 @@ impl M68000 {
                     2 => self.sub(d, 0, sz, false, false, false),
                     _ => {
                         let r = !d & mask(sz);
-                        self.set_nz_keep_x(r, sz);
+                        self.set_nz(r, sz);
                         r
                     }
                 };
@@ -1490,7 +1483,7 @@ impl M68000 {
                     if mode == 0 {
                         let v = self.d[reg as usize].rotate_left(16);
                         self.d[reg as usize] = v;
-                        self.set_nz_keep_x(v, 4);
+                        self.set_nz(v, 4);
                         return Ok(());
                     }
                     if !Self::control(mode, reg) {
@@ -1508,10 +1501,10 @@ impl M68000 {
                         if size == 2 {
                             let v = sext8(self.d[r]) & 0xffff;
                             self.d[r] = (self.d[r] & 0xffff_0000) | v;
-                            self.set_nz_keep_x(v, 2);
+                            self.set_nz(v, 2);
                         } else {
                             self.d[r] = sext16(self.d[r]);
-                            self.set_nz_keep_x(self.d[r], 4);
+                            self.set_nz(self.d[r], 4);
                         }
                         return Ok(());
                     }
@@ -1525,7 +1518,7 @@ impl M68000 {
                     }
                     let dst = self.ea(bus, mode, reg, 1)?;
                     let v = self.read_op(bus, dst, 1)?;
-                    self.set_nz_keep_x(v, 1);
+                    self.set_nz(v, 1);
                     if mode == 0 {
                         self.write_op(bus, dst, 1, v | 0x80)?;
                     } else {
@@ -1566,7 +1559,7 @@ impl M68000 {
         let src = self.ea_inline(bus, mode, reg, sz)?;
         let v = self.read_op(bus, src, sz)?;
         self.cycles += Self::ea_time(mode, reg, sz == 4);
-        self.set_nz_keep_x(v, sz);
+        self.set_nz(v, sz);
         Ok(())
     }
 
@@ -1966,7 +1959,7 @@ impl M68000 {
                     0
                 };
             let r = f(self.d[rx] & mask(sz), s);
-            self.set_nz_keep_x(r, sz);
+            self.set_nz(r, sz);
             self.d[rx] = (self.d[rx] & !mask(sz)) | (r & mask(sz));
             Ok(())
         } else {
@@ -1977,7 +1970,7 @@ impl M68000 {
             let d = self.read_op(bus, dst, sz)?;
             self.cycles += Self::ea_time(mode, reg, long) + if long { 8 } else { 4 };
             let r = f(self.d[rx] & mask(sz), d);
-            self.set_nz_keep_x(r, sz);
+            self.set_nz(r, sz);
             self.write_op(bus, dst, sz, r)
         }
     }
@@ -2293,7 +2286,7 @@ impl M68000 {
             Self::ea_time(mode, reg, long) + if long { 8 } else { 4 }
         };
         let r = d ^ (self.d[rx] & mask(sz));
-        self.set_nz_keep_x(r, sz);
+        self.set_nz(r, sz);
         self.write_op(bus, dst, sz, r)
     }
 
@@ -2329,7 +2322,7 @@ impl M68000 {
                 (self.d[rx] & 0xffff) * (s & 0xffff)
             };
             self.d[rx] = r;
-            self.set_nz_keep_x(r, 4);
+            self.set_nz(r, 4);
             return Ok(());
         }
         if opm == 4 && mode < 2 {
