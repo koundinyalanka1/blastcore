@@ -321,7 +321,7 @@ impl M68000 {
     // ------------------------------------------------- effective addresses
 
     #[inline(always)]
-    fn ea_time(mode: u16, reg: u16, long: bool) -> u32 {
+    const fn ea_time(mode: u16, reg: u16, long: bool) -> u32 {
         let t = match mode {
             0 | 1 => 0,
             2 | 3 => 4,
@@ -355,7 +355,7 @@ impl M68000 {
     }
 
     /// Compute the address of a control/memory mode without (An)+/-(An).
-    fn ea_valid(mode: u16, reg: u16) -> bool {
+    const fn ea_valid(mode: u16, reg: u16) -> bool {
         mode < 7 || reg <= 4
     }
 
@@ -1125,6 +1125,31 @@ impl M68000 {
 
     // -------------------------------------------------------------- MOVE
 
+    // MOVE encodes the source as mode:register and the destination
+    // as register:mode. Build one small timing table for each field.
+    // A high bit on either operand rejects the whole instruction before
+    // fetching extensions or changing an address register.
+    const fn move_times(size: u32) -> [[u8; 64]; 2] {
+        let mut times = [[0x80; 64]; 2];
+        let mut i = 0;
+        while i < 64 {
+            let mode = (i >> 3) as u16;
+            let reg = (i & 7) as u16;
+            if size != 1 || mode != 1 {
+                let cost = Self::ea_time(mode, reg, size == 4) as u8;
+                if Self::ea_valid(mode, reg) {
+                    times[0][i] = cost;
+                }
+                if mode != 7 || reg < 2 {
+                    // Predecrement writes take two cycles less than reads.
+                    times[1][(reg * 8 + mode) as usize] = if mode == 4 { cost - 2 } else { cost };
+                }
+            }
+            i += 1;
+        }
+        times
+    }
+
     // Specializing by size lets both operand decoders fold the bus
     // width, timing and partial-register writes into the addressing mode.
     fn op_move<B: M68kBus, const SIZE: u32>(
@@ -1137,19 +1162,18 @@ impl M68000 {
         let sz = SIZE;
         let dmode = (op >> 6) & 7;
         let dreg = (op >> 9) & 7;
-        if !Self::ea_valid(mode, reg) || (sz == 1 && mode == 1) {
+        let times = const { &Self::move_times(SIZE) };
+        let read = times[0][op as usize & 63];
+        let write = times[1][(op >> 6) as usize & 63];
+        let extra = u32::from(read) + u32::from(write);
+        if extra >= 0x80 {
             return self.illegal(bus);
         }
-        if dmode == 7 && dreg > 1 {
-            return self.illegal(bus);
-        }
-        if dmode == 1 && sz == 1 {
-            return self.illegal(bus);
-        }
-        let long = sz == 4;
         let src = self.ea_inline(bus, mode, reg, sz)?;
         let v = self.read_op(bus, src, sz)?;
-        self.cycles += Self::ea_time(mode, reg, long);
+        // Source faults still see only the opcode fetch. Destination
+        // faults see both operands' cycles, including extension words.
+        self.cycles += extra;
         if dmode == 1 {
             self.a[dreg as usize] = if sz == 2 { sext16(v) } else { v };
             return Ok(());
@@ -1158,11 +1182,6 @@ impl M68000 {
             self.set_nz_keep_x(v, sz);
             return self.write_op(bus, Op::D(dreg as u8), sz, v);
         }
-        let dst_time = match dmode {
-            4 => 4,
-            _ => Self::ea_time(dmode, dreg, false),
-        };
-        self.cycles += dst_time + if long && dmode >= 2 { 4 } else { 0 };
         let old = self.sr;
         self.set_nz_keep_x(v, sz);
         let dst_pc = self.pc;

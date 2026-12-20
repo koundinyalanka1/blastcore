@@ -269,32 +269,38 @@ pub(super) fn passes(
     spare: bool,
 ) -> (u32, u32, u32) {
     let pass = 7 * cycles.iter().sum::<u32>();
-    // A pass whose last instruction starts before the refresh has no stall.
-    let last = pass - 7 * cycles[cycles.len() - 1];
+    let branch = 7 * cycles[cycles.len() - 1];
+    let last = pass - branch;
+    let stalled = pass + 2 * 7;
     let mut passes = 0;
     // The master clock and the next refresh one pass earlier.
     let mut before = (t, refresh);
     while t < target {
-        let free = if t + last < refresh {
-            (refresh - (t + last) - 1) / pass + 1
-        } else {
-            0
-        };
-        let fit = (target - t - 1) / pass;
-        let n = free.min(fit);
+        // A stall-free pass must end before target and its branch
+        // must start before refresh. Bound the end by both deadlines
+        // before dividing. An overdue refresh permits zero such passes.
+        let limit = target.min(refresh.saturating_add(branch));
+        let n = limit.saturating_sub(t + 1) / pass;
         if n > 0 {
             before = (t + (n - 1) * pass, refresh);
             t += n * pass;
             passes += n;
         }
-        if n == fit {
-            // The next pass would end at or after `target`.
-            if n < free {
-                break;
-            }
+        // Any further pass that could finish in time must stall.
+        if target - t <= stalled {
+            break;
         }
-        // The next pass stalls on the refresh: run it instruction by
-        // instruction.
+        if cycles.len() == 2 && stalled <= REFRESH_MCLK {
+            // Exactly one stall, either at the first fetch or at the
+            // branch. The next refresh is relative to that fetch.
+            before = (t, refresh);
+            let fetch = if t >= refresh { t } else { t + last };
+            refresh = fetch + REFRESH_MCLK;
+            t += stalled;
+            passes += 1;
+            continue;
+        }
+        // Longer passes may stall at any instruction, even repeatedly.
         let (mut end, mut next) = (t, refresh);
         for &c in cycles {
             if end >= next {
@@ -688,6 +694,30 @@ mod tests {
             }
             (t, refresh) = (end, next);
             steps.push((t, refresh));
+        }
+    }
+
+    #[test]
+    fn passes_at_refresh_and_target_boundaries() {
+        // Straddle a full refresh period with the stall included.
+        let loops: &[&[u32]] = &[&[4, 10], &[114, 10], &[116, 10], &[118, 10], &[4, 8, 10]];
+        let start = 134;
+        for &cycles in loops {
+            let branch = start + 7 * cycles[..cycles.len() - 1].iter().sum::<u32>();
+            let end = branch + 7 * cycles[cycles.len() - 1];
+            for at in [start, branch, end, end + REFRESH_MCLK] {
+                for refresh in [at - 1, at, at + 1, u32::MAX] {
+                    for target in end - 1..=end + 15 {
+                        for spare in [false, true] {
+                            assert_eq!(
+                                passes(cycles, start, refresh, target, spare),
+                                naive(cycles, start, refresh, target, spare),
+                                "{cycles:?} refresh={refresh} target={target} spare={spare}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

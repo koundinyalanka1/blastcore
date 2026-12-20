@@ -1005,6 +1005,33 @@ pub extern "C" fn retro_reset() {
     });
 }
 
+/// Pack complete groups of sixteen pixels, leaving any tail for the
+/// scalar path. The caller checks AVX2 once per frame.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_rgb565_avx2(src: &[[u32; 16]], dst: &mut [[u8; 32]]) {
+    use std::arch::x86_64::*;
+    let pack = |v| {
+        let r = _mm256_and_si256(_mm256_srli_epi32::<8>(v), _mm256_set1_epi32(0xf800));
+        let g = _mm256_and_si256(_mm256_srli_epi32::<5>(v), _mm256_set1_epi32(0x07e0));
+        let b = _mm256_and_si256(_mm256_srli_epi32::<3>(v), _mm256_set1_epi32(0x001f));
+        _mm256_or_si256(_mm256_or_si256(r, g), b)
+    };
+    for (pixels, packed) in src.iter().zip(dst) {
+        // SAFETY: each input has two complete 32-byte vectors, each
+        // output one. The loads and store permit unaligned addresses.
+        unsafe {
+            let a = _mm256_loadu_si256(pixels.as_ptr().cast());
+            let b = _mm256_loadu_si256(pixels.as_ptr().add(8).cast());
+            // PACKUSDW narrows within each 128-bit lane. Put the middle
+            // groups of four pixels back into scanline order.
+            let halves = _mm256_packus_epi32(pack(a), pack(b));
+            let line = _mm256_permute4x64_epi64::<0xd8>(halves);
+            _mm256_storeu_si256(packed.as_mut_ptr().cast(), line);
+        }
+    }
+}
+
 /// Pack `h` rows of `w` pixels, `stride` apart, into `out` in the negotiated
 /// format and return the pitch. `out` is reused from frame to frame.
 fn convert(
@@ -1024,6 +1051,8 @@ fn convert(
         any(target_os = "linux", target_os = "android")
     ))]
     let neon = format == FORMAT_RGB565 && crate::arm_neon::available();
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = format == FORMAT_RGB565 && std::is_x86_feature_detected!("avx2");
     let mut dst_rows = out.chunks_exact_mut(w * bpp);
     for (row, dst) in frame.chunks(stride).take(h).zip(&mut dst_rows) {
         let row = &row[..w];
@@ -1034,6 +1063,16 @@ fn convert(
                 }
             }
             FORMAT_RGB565 => {
+                #[cfg(target_arch = "x86_64")]
+                let (row, dst) = if avx2 {
+                    let (src, rest) = row.as_chunks::<16>();
+                    let (out, tail) = dst.as_chunks_mut::<32>();
+                    // SAFETY: the CPU and OS advertise AVX2.
+                    unsafe { pack_rgb565_avx2(src, out) };
+                    (rest, tail)
+                } else {
+                    (row, dst)
+                };
                 #[cfg(all(
                     target_arch = "aarch64",
                     target_feature = "neon",

@@ -335,6 +335,16 @@ impl Hw {
     /// Run the YM2612 to frame master clock `t`: every sample that starts
     /// before it (GPGX `fm_update`).
     fn ym_to(&mut self, t: u32) {
+        let span = t.saturating_sub(self.snd.ym_next);
+        if span > 3 * YM_DIV {
+            let samples = span.div_ceil(YM_DIV);
+            if let Some(level) = self.ym.constant_span(samples) {
+                let out = &mut self.snd.ym_out;
+                out.resize(out.len() + samples as usize, level);
+                self.snd.ym_next += samples * YM_DIV;
+                return;
+            }
+        }
         while self.snd.ym_next < t {
             let s = self.ym.clock();
             self.snd.ym_out.push_back(s);
