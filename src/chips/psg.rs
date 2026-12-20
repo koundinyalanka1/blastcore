@@ -468,7 +468,8 @@ mod tests {
             p.stereo = stereo;
             for enabled in 0..16 {
                 for ch in 0..4 {
-                    p.vol[ch] = if enabled & (1 << ch) != 0 { 0 } else { 15 };
+                    let volume = if enabled & (1 << ch) != 0 { 0 } else { 15 };
+                    p.write(0x90 | (ch << 5) | volume);
                 }
                 let muted = p.muted_counters();
                 for counters in [[u16::MAX; 4], [0, 4, 9, 12], [1, u16::MAX, 7, 0]] {
