@@ -1851,6 +1851,35 @@ fn wait_rom(code: &[u16], d1: u8) -> Vec<u8> {
 }
 
 #[test]
+fn plain_runs_account_for_each_instruction_on_every_exit() {
+    // End on the deadline, an SR write, a Z80 bus request or a STOP.
+    for (last, target) in [
+        ([0x4e71, 0, 0, 0], 71),
+        ([0x46fc, 0x2700, 0, 0], 71),
+        ([0x13fc, 1, 0x00a1, 0x1100], 1000),
+        ([0x4e72, 0x2700, 0, 0], 1000),
+    ] {
+        let mut code = vec![0x4e71; 2];
+        code.extend(last);
+        let mut g = Genesis::new(&wait_rom(&code, 0), None).unwrap();
+        g.cpu.pc = 0x20e;
+        g.cpu_mclk = 0;
+        g.hw.refresh = 56;
+        let base = u64::from(u32::MAX) - 4;
+        g.cpu.total_cycles = base;
+        let _ = g.run_plain(target);
+        // Two four-cycle NOPs and one refresh precede the last opcode.
+        // The refresh advances the bus clock only.
+        assert_eq!(g.prev_start, 70);
+        assert_eq!(g.cpu.opcode(), last[0]);
+        assert_eq!(
+            g.cpu.total_cycles,
+            base + 8 + u64::from(g.cpu.inst_cycles())
+        );
+    }
+}
+
+#[test]
 fn delay_branches_preserve_each_clock_and_register() {
     for &(reg, count, nops) in &[
         (0, 0, 0),

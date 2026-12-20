@@ -212,6 +212,10 @@ pub struct Hw {
     z80_bank: u32,
     z80_irq: bool,
     line_cycle: u32,
+    /// Start of the current instruction run, advanced over refresh
+    /// stalls. The difference in master clocks gives the cycles the
+    /// scheduler still owes the 68000. Transient like line_cycle.
+    run_start: u32,
     stall: u32,
     /// A wait, Z80 control write or interrupt transition in run_plain
     /// needs scheduler handling. Rebuilt at entry, never saved.
@@ -321,6 +325,10 @@ impl Hw {
         // most two different targets, and the loop is disarmed between
         // frames.
         let call = self.frame_mclk + self.idle_target;
+        // The loop detector compares consecutive CPU cycle totals before
+        // the branch. Charge through its start, excluding bus refreshes.
+        cpu.total_cycles += u64::from((self.line_cycle - self.run_start) / 7);
+        self.run_start = self.line_cycle;
         let Some(pass) = self.idle.arrive(cpu, mem, cycles, call) else {
             return;
         };
@@ -1510,6 +1518,7 @@ impl Genesis {
             z80_bank: 0,
             z80_irq: false,
             line_cycle: 0,
+            run_start: 0,
             stall: 0,
             step_event: false,
             refresh: 0,
@@ -1750,6 +1759,7 @@ impl Genesis {
                 break;
             }
             self.hw.line_cycle = self.cpu_mclk;
+            self.hw.run_start = self.cpu_mclk;
             let mut bus = MainBus {
                 hw: &mut self.hw,
                 z80_ctl: 0,
@@ -1794,6 +1804,10 @@ impl Genesis {
         // The bus sees the current time in line_cycle. Only leaving
         // this loop needs the scheduler time and previous E-clock phase.
         let mut mclk = self.cpu_mclk;
+        // Charge the whole run on exit. The polling loop detector also
+        // needs the subtotal at a backward branch. Skipped instructions
+        // are charged separately by the idle and DBF shortcuts.
+        self.hw.run_start = mclk;
         // The first Z80 control write leaves this loop. Until then
         // the same main bus is valid for every instruction in the run.
         let mut bus = MainBus {
@@ -1811,10 +1825,17 @@ impl Genesis {
             if mclk >= bus.hw.refresh {
                 bus.hw.refresh = mclk + REFRESH_MCLK;
                 mclk += 2 * 7;
+                bus.hw.run_start += 2 * 7;
             }
             let start = mclk;
             bus.hw.line_cycle = start;
-            let c = self.cpu.step_at_sampled_ipl(&mut bus);
+            let c = self.cpu.step_deferred(&mut bus);
+            // Parity mode can deduct the full opcode time on an address
+            // error. The scheduler advances by at least four cycles.
+            debug_assert!(c >= 4 || cfg!(feature = "gpgx-parity"));
+            if cfg!(feature = "gpgx-parity") && c < 4 {
+                bus.hw.run_start += (4 - c) * 7;
+            }
             let end = start + c.max(4) * 7;
             debug_assert!(
                 bus.hw.step_event
@@ -1825,6 +1846,7 @@ impl Genesis {
             );
             if bus.hw.step_event || end >= target && writes_sr(self.cpu.opcode()) {
                 let z80_ctl = bus.z80_ctl;
+                self.cpu.total_cycles += u64::from((end - bus.hw.run_start) / 7);
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, start);
                 return Some(self.finish_step(start, c, true, None, z80_ctl, target));
             }
@@ -1835,13 +1857,10 @@ impl Genesis {
             {
                 bus.hw.refresh += REFRESH_MCLK;
             }
-            if end >= target {
+            if end >= target || !self.cpu.can_execute(ipl) {
+                self.cpu.total_cycles += u64::from((end - bus.hw.run_start) / 7);
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
-                return Some(false);
-            }
-            if !self.cpu.can_execute(ipl) {
-                (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
-                return None;
+                return (end >= target).then_some(false);
             }
             mclk = end;
         }
@@ -1899,6 +1918,7 @@ impl Genesis {
             self.hw.irq_mclk =
                 self.frame_line as i64 * LINE_MCLK as i64 + self.prev_start as i32 as i64;
             self.hw.line_cycle = self.cpu_mclk;
+            self.hw.run_start = self.cpu_mclk;
             let mut bus = MainBus {
                 hw: &mut self.hw,
                 z80_ctl: 0,
