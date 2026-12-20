@@ -40,6 +40,7 @@ static unsigned delivered, pictures, polls;
 static bool video_enabled = true;
 static unsigned null_frames;
 static unsigned pad;
+static bool format_accepted;
 static int want_format = 1; /* 1=XRGB8888, 2=RGB565 */
 static clockid_t bench_clock = CLOCK_MONOTONIC;
 
@@ -67,7 +68,10 @@ static bool env(unsigned cmd, void *data) {
         struct { const char *key, *value; } *v = data;
         return option(v->key, &v->value);
     }
-    case 10: return *(int *)data == want_format; /* SET_PIXEL_FORMAT */
+    case 10: /* SET_PIXEL_FORMAT */
+        if (*(int *)data != want_format) return false;
+        format_accepted = true;
+        return true;
     case 51 | 0x10000: return true; /* GET_INPUT_BITMASKS */
     case 9: case 31: *(const char **)data = "."; return true; /* system and save directories */
     case 47 | 0x10000: *(int *)data = video_enabled ? 3 : 2; return true; /* GET_AUDIO_VIDEO_ENABLE */
@@ -121,11 +125,16 @@ static struct core open_core(const char *path, const struct game_info *game, voi
     S(c.state_size, "retro_serialize_size"); S(c.save, "retro_serialize"); S(c.restore, "retro_unserialize");
 #undef S
     if (c.run == other) { fprintf(stderr, "PAIR requires distinct libraries\n"); exit(2); }
+    format_accepted = false;
     set_env(env); set_video((void *)video); set_audio((void *)sample); set_batch((void *)batch);
     set_poll((void *)poll); set_input((void *)input);
     init();
 
     if (!load(game)) { fprintf(stderr, "load failed: %s\n", path); exit(2); }
+    if (!format_accepted && getenv("AV_SYNC") && !strcmp(getenv("AV_SYNC"), "1")) {
+        fprintf(stderr, "%s did not select the requested pixel format\n", path);
+        exit(2);
+    }
     return c;
 }
 

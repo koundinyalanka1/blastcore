@@ -570,6 +570,44 @@ changed frame of the test image and PSG sound. Clock checks alone cannot
 detect an already delayed soundtrack. Measure the signed app on hardware
 to check display queues, audio buffering, underruns and input latency.
 
+### Repeatable FPS and audio sweeps
+
+Use `scripts/sweep-frame-pacing.py` with a UTF-8 list containing one
+cartridge path per line, relative to the current working directory. Build
+`target/core_bench` as above. Choose an output directory for the raw
+captures. Keep each device and set of test conditions separate.
+
+```sh
+python3 scripts/sweep-frame-pacing.py target/release/libblastcore.so \
+  local-media/gpgx_ref.so roms.list target/pairs --frames 1200 \
+  --label device1 --require-ahead --resume >target/pairs.tsv
+```
+
+The default is `FMT=rgb565`. Set `FMT=xrgb8888` to measure the other
+path. In `AV_SYNC` mode the benchmark now requires both libraries to
+accept the requested pixel format. Each game runs twice with the
+candidate first and then second, each time with the specified number
+of warmup frames and as many timed frames. The timeout is 900 seconds
+per order unless overridden with `--timeout`.
+
+- The TSV reports uncapped FPS combined across both orders (the
+  harmonic mean of the equal-length rates), how many orders each
+  clock won, total late calls, and zero-based frame numbers that missed
+  twice. `checked` includes warmup. `mismatch` is blank when both orders
+  agree on the stereo sample count for every frame.
+- The summary counts an overall win only when both libraries pass the
+  callback and audio checks and the candidate wins both elapsed
+  comparisons. Failed candidate checks return 1. With `--require-ahead`
+  any game without an overall win also returns 1. A missing file,
+  invalid trace or failed command returns 2. Check the exit status
+  before treating the table as complete.
+- With `--resume`, completed pairs are read back and audited again.
+  Each directory contains `run.json` with paths and content digests
+  for the game, benchmark and both libraries, plus the format, options,
+  host platform, label and frame count. Incomplete pairs cannot be reused.
+  Repeating the same command rewrites the TSV in list order. For a new
+  timing session, change the directory or label.
+
 ### Threaded player audio after changing playback
 
 Use a UTF-8 list with one local game path per line. Paths are relative to
