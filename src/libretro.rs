@@ -1460,6 +1460,10 @@ pub extern "C" fn retro_run() {
                     }
                     if let Machine::Ms(m) = &mut s.machine {
                         m.hw.tap_pads = tap_pads;
+                        m.hw.vdp.lcd_only = m.hw.model == Model::GameGear
+                            && !m.hw.gg_sms
+                            && !m.hw.glasses
+                            && !s.settings.gg_extra;
                         let (left, top, w, h, _) = sms_view(m, &s.settings);
                         for (p, &(x, y, own)) in sms_in.iter().enumerate() {
                             if matches!(m.hw.devices[p], Device::GraphicBoard | Device::Phaser) {
