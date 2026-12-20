@@ -800,7 +800,9 @@ impl M68000 {
     pub fn step_instruction<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
         debug_assert!(self.next_is_instruction());
         self.sample_ipl();
-        self.step_at_sampled_ipl(bus)
+        let c = self.step_deferred(bus);
+        self.total_cycles += u64::from(c);
+        c
     }
 
     /// After the interrupt check, remember this level for edge detection.
@@ -810,13 +812,13 @@ impl M68000 {
     }
 
     /// As in step_instruction, but the scheduler has already sampled
-    /// the interrupt level and verified it still holds.
+    /// the interrupt level and verified it still holds. The caller must
+    /// add the returned cycles to total_cycles before leaving the run.
     #[inline]
-    pub(crate) fn step_at_sampled_ipl<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
+    pub(crate) fn step_deferred<B: M68kBus>(&mut self, bus: &mut B) -> u32 {
         debug_assert_eq!(self.ipl_prev, self.ipl & 7);
         debug_assert!(self.next_is_instruction());
         self.instruction(bus);
-        self.total_cycles += u64::from(self.cycles);
         self.cycles
     }
 

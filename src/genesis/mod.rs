@@ -1794,6 +1794,10 @@ impl Genesis {
         // The bus sees the current time in line_cycle. Only leaving
         // this loop needs the scheduler time and previous E-clock phase.
         let mut mclk = self.cpu_mclk;
+        // No bus operation reads total_cycles. The idle and DBF shortcuts
+        // add skipped cycles separately, so add this subtotal on each exit.
+        // A run is bounded by the current scanline.
+        let mut ticks = 0;
         // The first Z80 control write leaves this loop. Until then
         // the same main bus is valid for every instruction in the run.
         let mut bus = MainBus {
@@ -1814,7 +1818,8 @@ impl Genesis {
             }
             let start = mclk;
             bus.hw.line_cycle = start;
-            let c = self.cpu.step_at_sampled_ipl(&mut bus);
+            let c = self.cpu.step_deferred(&mut bus);
+            ticks += c;
             let end = start + c.max(4) * 7;
             debug_assert!(
                 bus.hw.step_event
@@ -1825,6 +1830,7 @@ impl Genesis {
             );
             if bus.hw.step_event || end >= target && writes_sr(self.cpu.opcode()) {
                 let z80_ctl = bus.z80_ctl;
+                self.cpu.total_cycles += u64::from(ticks);
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, start);
                 return Some(self.finish_step(start, c, true, None, z80_ctl, target));
             }
@@ -1835,13 +1841,10 @@ impl Genesis {
             {
                 bus.hw.refresh += REFRESH_MCLK;
             }
-            if end >= target {
+            if end >= target || !self.cpu.can_execute(ipl) {
+                self.cpu.total_cycles += u64::from(ticks);
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
-                return Some(false);
-            }
-            if !self.cpu.can_execute(ipl) {
-                (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
-                return None;
+                return (end >= target).then_some(false);
             }
             mclk = end;
         }
