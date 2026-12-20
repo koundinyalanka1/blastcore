@@ -412,6 +412,78 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-20 · Cartridge results for the CPU, FM and LCD trials (M14k)
+
+The verification branch compares three changes in sequence against
+`47f8573`. The first two are the 68000 wait loop and YM2612 experiments
+described below. [`fb7bcaa`](https://github.com/koundinyalanka1/blastcore/commit/fb7bcaa38e7a58c0ea98715dac06a79719b84915)
+limits native Game Gear Mode 4 rendering to the LCD when the frontend
+uses the cropped view. Sprite evaluation and collisions still run on
+hidden rows. Extended display, glasses and SMS compatibility keep the
+full frame. Its [baseline](https://github.com/koundinyalanka1/blastcore/actions/runs/50604263814)
+passed on macOS and Linux including the mobile and Flutter checks.
+
+- `FMT=rgb565 HASH_STATE=1 STATE_EVERY=37 BASE=<parent> bash scripts/check-exact.sh all.list 600`
+  on [127 homebrew games](https://github.com/koundinyalanka1/blastcore/actions/runs/50604573906/job/156146908023)
+  and equivalent paired `tests/core_hash.c` runs on 200 additional
+  cartridges matched across the changes. Each build reproduced the
+  picture, PCM, exposed memory and state over 196,200 frames with
+  periodic restores. On 50 Game Gear games the LCD change also matched
+  its parent at XRGB8888 with default options, `gg_extra` enabled and
+  `lcd_filter` enabled, 600 frames per configuration.
+- `FMT=rgb565 python3 scripts/sweep-frame-pacing.py <candidate> <peer> all.list pairs --bench ./core_bench --frames 1200 --resume`
+  ran both library orders on x86-64 Linux. The table compares
+  `fb7bcaa` with GPGX `51348f6`. Each row reports the median uncapped
+  FPS on one runner. The two collections ran on separate machines.
+
+| Collection | System | Blastcore | GPGX | Won both | Split | Lost both |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Additional | Genesis | 2,517 | 2,101 | 46 | 0 | 4 |
+| Additional | Game Gear | 11,168 | 7,553 | 49 | 0 | 1 |
+| Additional | Master System | 8,819 | 6,670 | 49 | 1 | 0 |
+| Additional | SG-1000 | 10,727 | 5,523 | 50 | 0 | 0 |
+| Homebrew | Genesis | 3,604 | 2,724 | 59 | 0 | 3 |
+| Homebrew | Master System | 12,701 | 7,295 | 64 | 0 | 1 |
+
+All 784,800 timed candidate frames met their deadlines. Both cores
+passed the input, video and sample-delivery checks. Peak candidate
+clock error was 0.02143 ms. Sonic Blast on Master System reached
+9,189 vs 5,667 FPS. Sonic 2 still trailed on Genesis (1,824 vs 1,897)
+and Game Gear (6,585 vs 6,623). The LCD change beat its parent on all
+50 Game Gear cartridges in both orders, median gain 8.54%. Against
+`47f8573` the combined candidate lost both orders on 15 additional and
+89 homebrew games. Shared-runner timings vary. Repeat on the same CPU
+before attributing a difference to an individual change.
+
+#### AArch64 work per game
+
+The Linux AArch64 static build used `tests/arm_count.c`, a QEMU 8.1.1
+translation-block counter between the two `arm_count_mark` calls and
+`qemu-aarch64 -cpu cortex-a53`. After 1,200 scripted frames, restore a
+common Blastcore state, settle for 12 frames and measure frames
+1,212–1,247. GPGX used its own state. All four Blastcore builds matched
+the host's RGB565 and PCM hashes for every measured frame. Instruction
+counts depend on the toolchain and target. The Android counts in the
+earlier entries belong to a different build.
+
+| Change vs its immediate parent | Set | Less work | Equal | More work | Median change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 68000 `e9d9675` | 112 Genesis | 96 | 15 | 1 | −0.107% |
+| YM2612 `e2e1b80` | 112 Genesis | 40 | 0 | 72 | +0.044% |
+| LCD `fb7bcaa` | 50 Game Gear | 35 | 0 | 15 | −0.417% |
+
+Against GPGX the baseline led on 317 games and the combined trial
+on 319. Remaining gaps were Comix Zone (+5.76%), VilQ Adventure
+(+4.66%), MegaGames 3 in 1 (+3.69%), The Ottifants (+2.48%),
+Ren & Stimpy (+1.59%), Papi Commando Remix (+1.57%), Virtua Worm 2
+(+0.56%) and Klax (+0.39%). Keep all three changes on the verification
+branch. Gravity Pig cost 0.026% more with the 68000 change, active
+sound drivers need cheaper FM handling and the display change added
+work on 113 of 115 Master System games. Repeat the whole set before
+acceptance. Physical low-end device FPS, speaker and display latency,
+thermal soak, signed store builds and real Pico and Sega CD media were
+**not run** in this sweep.
+
 ### 2026-12-20 · Resumable FPS and audio sweeps (M14k)
 
 `scripts/sweep-frame-pacing.py` measures each cartridge with both
