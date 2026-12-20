@@ -412,6 +412,65 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-20 · Longer Genesis replays and release checkpoint (M14k)
+
+Retain the emulator from `8ad4ae7`. The [checks on main](https://github.com/koundinyalanka1/blastcore/actions/runs/50617424435)
+passed on Linux, macOS, both mobile targets and both Flutter builds
+at `981d431`, which added device measurements without changing the core.
+
+Repeat the paired sweep below with `--frames 12000` and RGB565. Each
+game runs 12,000 warmup and 12,000 timed frames in each order. The
+table reports uncapped elapsed FPS on two Linux runners. These are
+the ten selected replays. They do not replace the 327 shorter runs.
+
+| Game | Neoverse-N2 main | GPGX | EPYC 7763 main | GPGX |
+| --- | ---: | ---: | ---: | ---: |
+| Error Rush | 3,744 | 3,981 | 3,256 | 3,213 |
+| Rick Dangerous 2 | 3,159 | 3,207 | 2,436 | 2,441 |
+| Virtua Worm 2 | 3,549 | 3,489 | 3,051 | 2,783 |
+| Gravity Pig | 3,616 | 3,357 | 2,568 | 2,752 |
+| Papi Commando Remix | 2,569 | 2,510 | 1,869 | 1,789 |
+| Comix Zone | 2,473 | 2,326 | 1,796 | 1,724 |
+| MegaGames 3 in 1 | 2,368 | 2,199 | 1,709 | 1,630 |
+| VilQ Adventure | 3,060 | 2,523 | 2,342 | 1,911 |
+| Sonic Blast (Master System) | 14,703 | 6,852 | 9,929 | 4,786 |
+| Space Hawks | 5,867 | 5,822 | 3,234 | 3,937 |
+
+Main won both orders on eight games on the N2 and seven on the EPYC.
+Rick Dangerous 2 split orders on the EPYC. Neither runner recorded
+a missed deadline on main over 240,000 timed frames. Both libraries
+passed the callback checks. Peak audio clock error on main was
+0.0214272 ms. Physical device FPS, speaker latency and thermal
+measurements were **not run**.
+
+#### Experiments held back
+
+- Compare `d2387e5` (defer 68000 cycle accounting) and `14a3e96`
+  (packed YM2612 panning and deferred phase masking) against main.
+  With `HASH_STATE=1 STATE_EVERY=37`, `core_hash` matched video,
+  PCM, memory and state through frame 12,000 on all eight Genesis
+  games on both hosts. `scripts/check-response.py` with 1,200 warmup,
+  12 settle and 180 replay frames matched both Start input paths on
+  all 112 Genesis games. The cycle change increased instruction
+  counts on 51 Genesis games on both ARM64 targets and 75 on x86-64.
+- The YM2612 build reduced instructions on all 112 Genesis games.
+  Median changes were −0.803% on Linux ARM64, −0.801% on Android
+  ARM64 and −0.385% on x86-64. Use the 36-frame QEMU and 12-frame
+  Callgrind windows below. It led GPGX on 108/112 Android ARM64
+  counts. The longer EPYC run still showed a loss on Error Rush
+  (3,143 vs 3,219 FPS), where main had won. Recheck this workload
+  before promotion.
+- The isolated Game Gear LCD build `db1027e` saved work on 50/50
+  Game Gear titles on both ARM64 targets and x86-64. It increased
+  work on other systems, including 13 Android ARM64 and 137 x86-64
+  cases. Storing the difference between PSG channels in `afeb087`
+  increased Android ARM64 work on 205/215 games. Both matched the
+  215-game frame, sound and state checks described below.
+- `cb82c25` aligns the 68000 operand sign bit before setting NZVC.
+  The CPU vectors matched 261,894 states and cycle counts and
+  55,606 address errors. It reduced Linux ARM64 work on all 112
+  Genesis games but raised x86-64 counts on five. Keep it separate.
+
 ### 2026-12-20 · Device frame checks and the 327-cartridge rerun (M14k)
 
 Recheck main `8ad4ae7` with both library orders and the same frame and
