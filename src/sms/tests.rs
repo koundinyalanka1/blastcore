@@ -1873,6 +1873,36 @@ fn sound_batching_preserves_edges_and_filter_history() {
 }
 
 #[test]
+fn dense_psg_rows_match_individual_ticks_across_writes_and_reloads() {
+    for model in [Model::MasterSystem, Model::GameGear, Model::Sg1000] {
+        let mut batch = Sms::new(model, SMS, false).unwrap();
+        batch.set_fm(Some(false));
+        let mut split = batch.clone();
+        for (i, v) in [0x81, 0x90, 0x92, 0xab, 0xb3, 0xe4, 0xf0, 0x80, 0x9f]
+            .into_iter()
+            .enumerate()
+        {
+            for m in [&mut batch, &mut split] {
+                m.hw.psg.stereo = if i == 2 { 0xf0 } else { 0xff };
+                m.hw.psg.write(v);
+                m.push_psg();
+            }
+            for cycles in [63, 64, 65, 79, 80, 81, 144, 159, 160, 161, 3201, 6123] {
+                batch.clock_audio(cycles);
+                for _ in 0..cycles / 16 {
+                    split.clock_audio(16);
+                }
+                split.clock_audio(cycles % 16);
+                assert_eq!(batch.audio, split.audio);
+                assert!(batch.save_state() == split.save_state());
+            }
+            let state = split.save_state();
+            assert!(batch.load_state(&state));
+        }
+    }
+}
+
+#[test]
 fn long_psg_intervals_keep_filter_cursors_and_stereo_levels() {
     for model in [Model::MasterSystem, Model::GameGear, Model::Sg1000] {
         let mut batch = Sms::new(model, SMS, false).unwrap();
