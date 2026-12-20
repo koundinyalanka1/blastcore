@@ -877,6 +877,29 @@ fn main_bus(g: &mut Genesis) -> MainBus<'_> {
 }
 
 #[test]
+fn the_plain_loop_observes_waits_and_both_widths_of_z80_control_writes() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    let mut bus = main_bus(&mut g);
+    bus.hw.step_event = false;
+    bus.hw.add_stall(0);
+    bus.write8(0xa1_1101, 1);
+    assert!(!bus.hw.step_event);
+    bus.write8(0xa1_1100, 1);
+    assert!(bus.hw.step_event);
+    assert_eq!(bus.z80_ctl, 5);
+    bus.hw.step_event = false;
+    bus.write16(0xa1_1200, 0);
+    assert!(bus.hw.step_event);
+    assert_eq!(bus.z80_ctl, 7);
+    bus.hw.step_event = false;
+    let before = bus.hw.stall;
+    bus.hw.z80_wait();
+    bus.hw.add_stall(0);
+    assert!(bus.hw.step_event);
+    assert_eq!(bus.hw.stall, before + 7);
+}
+
+#[test]
 fn database_protection_registers_answer_the_68000_and_the_z80() {
     // Lion King 2: registers at $400000 and $400004, mask $FFFFFD.
     let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"PIRATE");

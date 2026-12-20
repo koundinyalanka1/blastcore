@@ -213,6 +213,9 @@ pub struct Hw {
     z80_irq: bool,
     line_cycle: u32,
     stall: u32,
+    /// A wait, Z80 control write or interrupt transition in run_plain
+    /// needs scheduler handling. Rebuilt at entry, never saved.
+    step_event: bool,
     /// Master clock (within the current line) of the next 68000 bus refresh.
     refresh: u32,
     /// A wait loop of the 68000's being checked for a fast-forward (boxed:
@@ -324,6 +327,7 @@ impl Hw {
         let each = &pass.cycles[..pass.len];
         let (end, refresh, n) = idle::passes(each, t, self.refresh, self.idle_target, pass.spare);
         self.stall = end - t;
+        self.step_event = true;
         self.refresh = refresh;
         cpu.total_cycles += u64::from(n) * each.iter().map(|&c| u64::from(c)).sum::<u64>();
         #[cfg(test)]
@@ -485,7 +489,7 @@ impl Hw {
                 // A later access in the same instruction sees the wait.
                 let wait = self.vdp.write_data(v, cycle, cpu);
                 if cpu {
-                    self.stall += wait;
+                    self.add_stall(wait);
                     self.line_cycle += wait;
                 }
             }
@@ -505,6 +509,7 @@ impl Hw {
                 }
                 let dma = self.vdp.write_ctrl(v, cycle);
                 if cpu && !self.irq_delaying && self.vdp.ipl() > before {
+                    self.step_event = true;
                     if self.op & 0xf000 != 0x2000 {
                         self.irq_hold = Some((before, self.vdp.ipl()));
                     } else {
@@ -519,7 +524,7 @@ impl Hw {
                     if let Some(end) = self.mem_dma(cycle)
                         && cpu
                     {
-                        self.stall += end.saturating_sub(self.line_cycle);
+                        self.add_stall(end.saturating_sub(self.line_cycle));
                     }
                 }
             }
@@ -644,8 +649,14 @@ impl Hw {
         self.irq_stale = (seen != now).then_some((seen, now));
     }
 
+    #[inline]
+    fn add_stall(&mut self, wait: u32) {
+        self.stall += wait;
+        self.step_event |= wait != 0;
+    }
+
     fn z80_wait(&mut self) {
-        self.stall += 7;
+        self.add_stall(7);
         self.line_cycle += 7;
     }
 
@@ -901,6 +912,7 @@ impl MainBus<'_> {
         cpu.pc = pc;
         cpu.total_cycles += u64::from(cycles);
         self.hw.stall = t - first;
+        self.hw.step_event = true;
         self.hw.refresh = refresh;
     }
 }
@@ -1039,7 +1051,7 @@ impl M68kBus for MainBus<'_> {
         // GPGX: 44 cycles plus 6-15 wait cycles set by E-clock alignment.
         const WAIT: [u32; 10] = [6, 15, 14, 13, 12, 11, 10, 9, 8, 7];
         let e_phase = self.hw.irq_mclk.div_euclid(7).rem_euclid(10);
-        self.hw.stall += WAIT[e_phase as usize] * 7;
+        self.hw.add_stall(WAIT[e_phase as usize] * 7);
         self.hw.vdp.ack(level);
         self.hw.irq_stale = None;
         None
@@ -1231,6 +1243,7 @@ impl MainBus<'_> {
             }
             0xa1_1100..=0xa1_12ff => {
                 if let Some((reset, on)) = Hw::sys_write8(a, v) {
+                    hw.step_event = true;
                     self.z80_ctl = 1 | u8::from(reset) << 1 | u8::from(on) << 2;
                 }
             }
@@ -1293,6 +1306,7 @@ impl MainBus<'_> {
             }
             0xa1_1100..=0xa1_12ff => {
                 if let Some((reset, on)) = Hw::sys_write8(a, (v >> 8) as u8) {
+                    hw.step_event = true;
                     self.z80_ctl = 1 | u8::from(reset) << 1 | u8::from(on) << 2;
                 }
             }
@@ -1494,6 +1508,7 @@ impl Genesis {
             z80_irq: false,
             line_cycle: 0,
             stall: 0,
+            step_event: false,
             refresh: 0,
             idle: Box::new(idle::IdleLoop::new()),
             idle_target: 0,
@@ -1764,6 +1779,7 @@ impl Genesis {
             return None;
         }
         self.hw.irq_delaying = false;
+        self.hw.step_event = self.hw.stall != 0 || self.hw.irq_mid;
         let mut ipl = self.hw.vdp.ipl();
         self.cpu.ipl = ipl;
         if !self.cpu.can_execute(ipl) {
@@ -1793,13 +1809,16 @@ impl Genesis {
             let start = mclk;
             bus.hw.line_cycle = start;
             let c = self.cpu.step_instruction(&mut bus);
-            let z80_ctl = bus.z80_ctl;
             let end = start + c.max(4) * 7;
-            if z80_ctl != 0
-                || bus.hw.irq_mid
-                || bus.hw.stall != 0
-                || end >= target && writes_sr(self.cpu.opcode())
-            {
+            debug_assert!(
+                bus.hw.step_event
+                    || (bus.z80_ctl == 0
+                        && !bus.hw.irq_mid
+                        && bus.hw.stall == 0
+                        && bus.hw.irq_hold.is_none())
+            );
+            if bus.hw.step_event || end >= target && writes_sr(self.cpu.opcode()) {
+                let z80_ctl = bus.z80_ctl;
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, start);
                 return Some(self.finish_step(start, c, true, None, z80_ctl, target));
             }
@@ -1810,9 +1829,9 @@ impl Genesis {
             {
                 bus.hw.refresh += REFRESH_MCLK;
             }
-            if end >= target || bus.hw.irq_hold.is_some() {
+            if end >= target {
                 (self.prev_start, self.prev_ipl, self.cpu_mclk) = (start, ipl, end);
-                return (end >= target).then_some(false);
+                return Some(false);
             }
             // VDP control writes that raise the interrupt level leave
             // via irq_mid or irq_hold above. A write may lower it.
