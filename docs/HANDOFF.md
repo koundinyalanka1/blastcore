@@ -16,24 +16,27 @@ entries of the `ROADMAP.md` log describe it:
 - **Every difference from GPGX found so far has a known cause.** The lists are
   in [DIAGNOSTICS.md](DIAGNOSTICS.md#parity-builds-gpgx-parity).
 
-`scripts/check.sh` and `scripts/check-mobile.sh` pass on this tree. The new
+`scripts/check.sh` and `scripts/check-mobile.sh` pass on this tree, and CI
+passed all six jobs at `204cf9d` (baseline, Flutter and mobile, on Linux and
+macOS; [run](https://github.com/koundinyalanka1/blastcore/actions/runs/51883933618)). The new
 YM2612 also makes a Mega Drive frame 3 to 16% cheaper in instructions.
 
 **Go on here, in this order:**
 
-1. Hacks and normal games must both run (the user, 2026-12-26). See the last
-   point of this section.
-2. Finish the parity sweep: 1,839 of the 2,293 Mega Drive ROMs have run. On the
+1. Finish the parity sweep: 1,839 of the 2,293 Mega Drive ROMs have run. On the
    macOS host, `bash target/wip/resume.sh` runs the other 454 with two jobs and
    can be stopped and started again. Anywhere else, build a parity core and
    sweep the whole `md` folder ([how](DIAGNOSTICS.md#parity-builds-gpgx-parity)).
-3. Make a new base for the shipping build:
+2. Make a new base for the shipping build, which has not been swept since the
+   new YM2612. This is the main gap before a release:
    `JOBS=2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset5`.
    FM is now compared with GPGX's die-read chips, so the audio columns do not
    compare with `tset3`; video and RAM do.
-4. Run what this host cannot: `scripts/arm-count.sh` and
-   `scripts/check-retroarch.sh` on Linux. `scripts/check-flutter.sh` was not run
-   either.
+3. Try a RetroPal beta on an Android phone, an iPhone and the slowest TV: 5 to 10
+   games each, with saves from the current version. Listen to the music. Time
+   how long a hack with a stale checksum takes to load.
+4. Run on Linux what neither this host nor CI runs: `scripts/arm-count.sh` (no
+   game may get slower) and `scripts/check-retroarch.sh`.
 5. Then the next steps in `ROADMAP.md`.
 
 **Do not load the MacBook heavily.** It restarted several times on 2026-12-25
@@ -50,15 +53,16 @@ before the sweep is finished. Nuked's code must stay out of the repository.
 
 - Save states are now Mega Drive version 20 and Master System version 14. States
   of the current pin load (Mega Drive from version 14, Master System from 6). An
-  older Blastcore cannot load the new ones, and both sides of a netplay game need the same build.
+  older Blastcore cannot load the new ones, and both sides of a netplay game need
+  the same build.
 - FM music sounds different in most games, by design.
 - The C API, the exported symbols and the core options are the same.
 
-**Hacks with a stale checksum:** 20 hacks and bad dumps of the test set stop on
-a console because the checksum in their header is stale. Blastcore corrects it
-for those 20 only, so any other such hack still stops. Correcting every wrong
-sum is no answer by itself: of the 772 Mega Drive dumps with one, that repairs
-these 20 and breaks 27.
+**Hacks and normal games must both run** (the user, 2026-12-26). A Mega Drive
+hack that stops because its header has an old checksum now gets the right one,
+whether it is known or not, and a game that runs keeps its header
+([how](DIAGNOSTICS.md#hacks-with-a-stale-checksum)). Five hacks of the test set
+still show nothing, because the files are damaged. They need better copies.
 
 ## User decisions (2026-12-03)
 - Existing RetroPal users must have no problems after the update; do whatever the GPGX→Blastcore swap needs to be clean.

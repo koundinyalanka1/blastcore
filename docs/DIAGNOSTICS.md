@@ -980,7 +980,7 @@ records the case here so sweeps do not treat it as a regression:
 | 6-button pad: when it forgets the pulses of TH | `Joystick Test Program (PD).bin`; `Samurai Shodown (U) [!].bin` (one frame of RAM) | The pad forgets them a time after the first one: 1.6 to 1.8 ms, measured by Ein Terakawa (*Interface Protocol of SEGA MegaDrive's 6-Button-Controller*). GPGX counts 27 line ends, and starts again at every pulse (`core/input_hw/gamepad.c:195-201`), so a program that reads the pad without a pause gets other buttons. Blastcore's pads take 1.73 ms, at any point of a line. The test program prints what it read on a Genesis, and its three screens now agree. | `genesis::io::tests::six_button_count_ends_a_time_after_its_first_pulse`, `six_button_mark_lasts_as_long_as_on_a_console` |
 | Pad of a cartridge without a header | `Zany Golf (U) (REV 00) [c][!].bin` | GPGX connects a 6-button pad if the header's I/O field has a `6` (`core/loadrom.c:290-296`, `core/input_hw/input.c:85`). This cartridge has program code there, and reads the pad as one with three buttons, so X, Y, Z and Mode come out as directions. Blastcore looks only in a header that names SEGA. | `genesis::tests::only_a_header_asks_for_a_six_button_pad` |
 | Region field, or console version, of known dumps | 12 dumps: `Monster World IV (J) [Pal]` and its translations `[T+Eng1.02]` and `[T-Eng_partial]`, `Sonic 2 Delta II v0.8` and `v0.9`, `Shinobi 3 (U) [T+Por]`, `Demolition Man (Beta)`, `blades_of_vengeance`, `chaos_engine`, `fifa_97`, `pebble_beach_golf`, `smurfs` | Each refuses, or crashes on, the console that its header asks for, mostly because the field's first letter was changed to `U`. Blastcore restores the field, and gives `Demolition Man (Beta)` a console of version 1. GPGX has such a list (`core/loadrom.c`, `get_region`) without these. | `genesis::tests::altered_region_fields_are_restored` |
-| Checksum of known hacks, translations and bad dumps | 20 dumps, such as `Contra - Hard Corps (U) [T+Rus]`, `Streets of Rage 2 (U) [T+Rus]` and `Thunder Force III (U)` (`STALE_CHECKSUMS` in `src/genesis/cart.rs`) | The game adds up its ROM and stops because the header still has an old sum. That happens on a console too. Blastcore gives these dumps the right sum, and no others: 27 of the 772 dumps with a wrong one stop working with the right one. | `genesis::tests::a_known_dump_gets_the_checksum_its_game_looks_for` |
+| Checksum of hacks, translations and bad dumps | 20 dumps of the test set, such as `Contra - Hard Corps (U) [T+Rus]`, `Streets of Rage 2 (U) [T+Rus]` and `Thunder Force III (U)`, and any other hack like them | The game adds up its ROM and stops because the header still has an old sum. That happens on a console and in GPGX too. If the sum is wrong and the program refers to it, Blastcore runs the program unseen at load, for 7 to 20 seconds of its time. If it stops there and runs on with the right sum, the header gets that ([below](#hacks-with-a-stale-checksum)). | `genesis::tests::a_stale_checksum_is_corrected_only_if_the_program_stops_for_it` |
 | The RAM of an Action Replay | `Pro Action Replay.bin`, `Pro Action Replay 2 V2.1.bin` | The device's own program keeps its stack and variables in RAM at `$420000` or `$600000`, on the cartridge. GPGX leaves writes there without a handler, and crashes. Blastcore puts 64 KiB there for a ROM whose first stack pointer lies in `$00400000-$007FFFFF`, and both menus work. No other ROM of the set has one there: seven come close, but with a top byte of `$44` or `$4E`. The codes that they patch into a game on top are not emulated. | `genesis::tests::an_action_replay_has_ram_of_its_own` |
 
 ### Parity builds (`gpgx-parity`)
@@ -1025,7 +1025,7 @@ bash scripts/sweep-gpgx.sh local-media/roms 10000 par target/sweep_par.so
 | Master System and Game Gear: only the cartridges of GPGX's own database get special treatment (table above) | `src/sms/carts.rs` (`MORE_CARTS`) |
 | Mega Drive: mode 4 ignores registers above 10 from power-on (table above) | `src/genesis/vdp.rs` (`MODE_UNSET`) |
 | 6-button pad: every pulse of TH starts the time again (table above) | `src/genesis/io.rs` (`count_rise`) |
-| Mega Drive: the region field, the checksum and a `6` in the I/O field count as they are (table above) | `src/genesis/cart.rs` (`Cart::new`), `src/genesis/mod.rs` (`Genesis::new`) |
+| Mega Drive: the region field, the checksum and a `6` in the I/O field count as they are (table above) | `src/genesis/cart.rs` (`Cart::new`), `src/genesis/mod.rs` (`Genesis::new`, `Genesis::build`) |
 
 The other entries in the table above (the trace exception, SMS ROM mirroring,
 the odd-PC address error, the level-2 EXT acknowledge, the page mapper at
@@ -1061,6 +1061,33 @@ the video and RAM of the other seven match:
 
 The first 1,644 of them ran before the DAC in all slots was added. Only
 `Combat Cars` and `Universal Solder` use that, and both were run again.
+
+### Hacks with a stale checksum
+
+Correcting every wrong checksum would repair 20 of the 772 Mega Drive dumps
+that have one and break 27, whose test adds up another range or has been
+reversed. So `src/genesis/checksum.rs` lets the program decide. It compares two
+trials, one with each sum, and corrects the header only if the picture stops
+changing (or everything does) with the old sum alone. The machine that plays
+the game has not run by then, so saves, states and netplay see nothing of it.
+
+Checked on the 2,293 Mega Drive files of the test set (2026-12-26):
+
+- The rule corrects the 20 dumps that need it and no other file, in particular
+  none of the 27.
+- As a stand-in for hacks that are not in the set, each of the 1,466 clean
+  games got a wrong sum. 461 were corrected. A run of 2,400 frames with a wrong
+  sum found one more file that stops, the homebrew `FMLITE.BIN`. (Two builds of
+  `Sonic 2 Delta II` stop as well, but only because their region is looked up by
+  the sum.) A game that tests its sum later than that would be missed.
+- A game with a right sum loads as before. For a wrong one the trials took 49 ms
+  on average and 0.3 s at most on an Apple M4 Pro. Phones and TVs were **not
+  measured**.
+
+Five hacks of the set still show nothing, in GPGX as well, because the files are
+damaged: four copies of `Sonic the Hedgehog 2 - Ultimate Hack` (`[a1]`, `[a2]`,
+`[a3]`, `[a7]`), and `Prince of Persia (U) [T+Rus]`, in whose added code every
+`$FF` has become `$00`.
 
 ### Choices that a console does not share
 

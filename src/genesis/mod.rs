@@ -1,6 +1,7 @@
 //! Sega Genesis / Mega Drive system: 68000 + Z80 buses, scheduler and audio mix.
 
 pub mod cart;
+mod checksum;
 mod idle;
 pub mod io;
 pub mod svp;
@@ -1477,8 +1478,22 @@ pub struct Genesis {
 
 impl Genesis {
     /// `region`: `(export, pal)`, or None to auto-detect from the header
-    /// (USA > Japan > Europe > Japan PAL, else USA).
+    /// (USA > Japan > Europe > Japan PAL, else USA). A program that stops
+    /// because of its header's checksum gets the right one.
     pub fn new(rom: &[u8], region: Option<(bool, bool)>) -> Result<Self, String> {
+        let mut g = Self::build(rom, region)?;
+        let (old, right) = cart::sums(&g.hw.cart.rom);
+        if old != right && !cfg!(feature = "gpgx-parity") {
+            let power_on = || Self::build(rom, region).unwrap();
+            if checksum::stops_for(old, right, power_on) {
+                g.hw.cart.rom[0x18e..0x190].copy_from_slice(&right.to_be_bytes());
+            }
+        }
+        Ok(g)
+    }
+
+    /// The machine as `new` gives it, but with the header as it is.
+    pub(crate) fn build(rom: &[u8], region: Option<(bool, bool)>) -> Result<Self, String> {
         let cart = Cart::new(rom)?;
         let r = cart.regions;
         let pico = cart
@@ -1593,7 +1608,7 @@ impl Genesis {
         if !(0x200..=0x20000).contains(&bios.len()) {
             return Err("Sega CD BIOS must be 512 bytes to 128 KiB".into());
         }
-        let mut g = Self::new(bios, region)?;
+        let mut g = Self::build(bios, region)?;
         let hz = if g.hw.vdp.pal { 53_203_424 } else { 53_693_175 };
         g.hw.pico = None;
         g.hw.svp = None;

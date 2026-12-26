@@ -827,20 +827,54 @@ fn registers_above_10_are_open_until_register_1_is_written() {
     assert_eq!(vdp.regs[15], 4);
 }
 
-/// Many games add themselves up and stop if the header has another sum. A
-/// known dump with an old one gets its own; every other keeps the header it has,
-/// since some need the wrong sum (five dumps had their game's test reversed).
+/// A program that adds itself up, with a stale checksum in its header. It
+/// gets the right one if it stops because of the old one, whether it freezes,
+/// counts on behind a still picture or flashes. One that runs, because it does
+/// not look or because its test is reversed, keeps its header.
 #[test]
-fn a_known_dump_gets_the_checksum_its_game_looks_for() {
-    let header = |chk, sum| {
-        let g = Genesis::new(&with_checksums(vec![0; 0x4000], chk, sum, 0x300), None).unwrap();
-        u16::from_be_bytes([g.hw.cart.read8(0x18e), g.hw.cart.read8(0x18f)])
-    };
-    let parity = cfg!(feature = "gpgx-parity");
-    let thunder_force_3 = if parity { 0x4a20 } else { 0x0678 };
-    assert_eq!(header(0x4a20, 0x0678), thunder_force_3);
-    assert_eq!(header(0x4a20, 0x0679), 0x4a20);
-    assert_eq!(header(0xb7e0, 0x3432), 0xb7e0); // Flicky [p1]
+fn a_stale_checksum_is_corrected_only_if_the_program_stops_for_it() {
+    // LEA $200.W,A0; MOVE.W #$1EFF,D0; MOVEQ #0,D1; ADD.W (A0)+,D1; DBF;
+    // MOVE.W #$8104,$C00004; CMP.W $18E.W,D1
+    let sum = [
+        0x41f8, 0x0200, 0x303c, 0x1eff, 0x7200, 0xd258, 0x51c8, 0xfffc, 0x33fc, 0x8104, 0x00c0,
+        0x0004, 0xb278, 0x018e,
+    ];
+    // Color 0 := D2 & $EEE, and again after ADDQ #2,D2.
+    let new_pictures = [
+        0x23fc, 0xc000, 0x0000, 0x00c0, 0x0004, 0x3602, 0x0243, 0x0eee, 0x33c3, 0x00c0, 0x0000,
+        0x5442, 0x323c, 0x7fff, 0x51c9, 0xfffe, 0x60de,
+    ];
+    let count = [0x5278, 0xf000, 0x60fa]; // ADDQ.W #1,$F000.W
+    let flash = [
+        0x23fc, 0xc000, 0x0000, 0x00c0, 0x0004, 0x0a42, 0x000e, 0x33c2, 0x00c0, 0x0000, 0x60ea,
+    ];
+    let (bne, beq, bra) = (0x6600, 0x6700, 0x6000);
+    let frozen = [0x60fe];
+    let cases: [(u16, &[u16], &[u16], bool); 7] = [
+        (bne, &new_pictures, &frozen, true),
+        (bne, &new_pictures, &count, true),
+        (bne, &new_pictures, &flash, true),
+        (bne, &count, &frozen, true),
+        (beq, &new_pictures, &frozen, false),
+        (bra, &new_pictures, &frozen, false),
+        (bra, &frozen, &count, false),
+    ];
+    for (i, (branch, next, target, corrected)) in cases.into_iter().enumerate() {
+        let mut rom = rom_with_header(0x4000, b"GM 00000000-00", b"HACK");
+        // The branch goes to `target`, behind `next`.
+        let over = 2 + 2 * next.len() as u16;
+        let program = [&sum[..], &[branch, over], next, target].concat();
+        for (at, word) in (0x200..).step_by(2).zip(program) {
+            rom[at..at + 2].copy_from_slice(&word.to_be_bytes());
+        }
+        // A branch always taken must run on.
+        let rom = with_checksums(rom, 0x1234, 0x5678, 0x3000);
+        let g = Genesis::new(&rom, None).unwrap();
+        let header = u16::from_be_bytes([g.hw.cart.read8(0x18e), g.hw.cart.read8(0x18f)]);
+        let corrected = corrected && !cfg!(feature = "gpgx-parity");
+        assert_eq!(header, if corrected { 0x5678 } else { 0x1234 }, "case {i}");
+        assert_eq!(g.frames, 0);
+    }
 }
 
 /// A '6' in the header's I/O field asks for a 6-button pad. Without a header

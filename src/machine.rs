@@ -120,7 +120,7 @@ impl Machine {
                 }
             }
             _ => {
-                let g = Genesis::new(rom, None).ok()?;
+                let g = Genesis::build(rom, None).ok()?;
                 let auto = (g.hw.io.export, g.pal());
                 let region = (
                     setup.japan.map_or(auto.0, |j| !j),
@@ -134,11 +134,7 @@ impl Machine {
                     let bios = &cart[..cart.len().min(0x2_0000)];
                     return Some(Self::Md(Box::new(Genesis::new_cd(bios, region).ok()?)));
                 }
-                let g = match region {
-                    None => g,
-                    Some(region) => Genesis::new(rom, Some(region)).ok()?,
-                };
-                return Some(Self::Md(Box::new(g)));
+                return Some(Self::Md(Box::new(Genesis::new(rom, region).ok()?)));
             }
         };
         let force = sms::Overrides {

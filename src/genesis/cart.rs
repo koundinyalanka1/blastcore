@@ -813,9 +813,6 @@ impl Cart {
                 rom[0x1f0..0x1f4].copy_from_slice(*field);
             }
             console_version = u8::from(sums == NEEDS_VERSION_1);
-            if STALE_CHECKSUMS.contains(&sums) {
-                rom[0x18e..0x190].copy_from_slice(&sums.1.to_be_bytes());
-            }
         }
         let be32 = |a: usize| u32::from_be_bytes([rom[a], rom[a + 1], rom[a + 2], rom[a + 3]]);
         let product = &rom[0x180..0x18e];
@@ -1892,36 +1889,8 @@ const REGION_FIELDS: [((u16, u16), &[u8; 4]); 11] = [
 /// with a boot ROM.
 const NEEDS_VERSION_1: (u16, u16) = (0xef34, 0xef34);
 
-/// Hacks, translations and damaged dumps, by their header's checksum and the
-/// sum of their words. The game adds itself up and stops if the header has
-/// another sum, on a console too; here the header gets the right one. This is
-/// a list because other dumps need the wrong one: in five the game's own test
-/// has been reversed.
-const STALE_CHECKSUMS: [(u16, u16); 20] = [
-    (0x0c47, 0xce9a), // Soleil [T+Ita0.5]
-    (0x0d1a, 0x908b), // ECCO [T+Ser1.0]
-    (0x2121, 0x61c9), // Contra - Hard Corps [T+Rus]
-    (0x264a, 0x3fd1), // Sonic The Hedgehog - Splats The Rabbit
-    (0x28bc, 0x0000), // Phantasy Star II (J) [x]
-    (0x2bca, 0x25e3), // Fatal Labyrinth, translated
-    (0x4a20, 0x0678), // Thunder Force III (U)
-    (0x4a20, 0xc8ca), // Thunder Force II (U)
-    (0x4c92, 0x4fec), // Sonic The Hedgehog 2 - Omega
-    (0x5b74, 0xb882), // Rambo III (REV 00) [p1]
-    (0x6161, 0x5783), // California Games [T+Por]
-    (0x65b4, 0x8ecf), // Super Monaco GP (REV 02) [T+Por]
-    (0x65b5, 0x8ed0), // Super Monaco GP (REV 01) [T+Por]
-    (0x7447, 0x93db), // Streets of Rage 2 [T+Por]
-    (0x7447, 0xa38f), // Streets of Rage 2 [T+Rus]
-    (0x7c50, 0xc884), // Two Crude Dudes (J) [x]
-    (0x8f77, 0xd08a), // The Story of Thor [T+Rus]
-    (0xdb77, 0xfe72), // Shove It! [T+Por]
-    (0xe89b, 0xd716), // Altered Beast (REV 02) [T+Por]
-    (0xed02, 0xfade), // Golden Axe (REV 00) [T+Por]
-];
-
 /// The header's checksum, and the sum of the words from $200.
-fn sums(rom: &[u8]) -> (u16, u16) {
+pub(super) fn sums(rom: &[u8]) -> (u16, u16) {
     let (words, _) = rom[0x200..].as_chunks::<2>();
     let sum = words
         .iter()

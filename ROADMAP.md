@@ -376,7 +376,7 @@ Phase 1–5 audit and the `tset1` triage (Slices 1–5 + M14h) reached `main` in
 (speed-ups, refactors), `bash scripts/check-exact.sh` compares every frame
 bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
 
-1. **Finish the sweeps of the new YM2612.** The chip itself is done (2026-12-26, below). First run the 454 Mega Drive ROMs that the parity sweep has not reached, then a new base for the shipping build over all 3,154 ROMs, both with GPGX's die-read FM chips (the sweeps' new default). Use `JOBS=2` on the MacBook, which restarted at least twice under heavier sweeps.
+1. **Finish the sweeps of the new YM2612.** The chip itself is done (2026-12-26, below). First run the 454 Mega Drive ROMs that the parity sweep has not reached, then a new base for the shipping build over all 3,154 ROMs, both with GPGX's die-read FM chips (the sweeps' new default). After that, try a RetroPal beta on a phone, an iPhone and the slowest TV ([steps](docs/HANDOFF.md)). Use `JOBS=2` on the MacBook, which restarted at least twice under heavier sweeps.
 2. **Files that fail in both cores.** The survey of 2026-12-25 looked at the last picture of every file after 6,000 frames of scripted play. It cannot show a game that breaks later or needs a certain input. `Super 1998 Sonic 6` needs an unknown mapper.
 3. **Hardware checks still open:** the first four zoom slots and leftmost Mode 4 collision of the Master System VDP; what a console does with YM2413 writes that come too close together; the PSG of an Othello Multivision.
 4. **The parity sweep has no unexplained difference left** (`tset4p`, 2026-12-25, and the 1,839 Mega Drive ROMs run since against the die-read YM2612). Run it again after changes to timing, and look at any ROM that is not in the [lists](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity). In the homebrew set `returntogenesis`, `scorpionilluminati`, `io.sms`, and for a few frames `projectmd` and `tgunii`, still differ for known reasons. `asciiwar` is settled: it matches the die-read chip.
@@ -402,6 +402,29 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-26 · Any hack with a stale checksum runs
+
+Host: macOS 27.2 on Apple silicon, Rust 1.100. ROMs and results stay local.
+
+The user asked that hacks and normal games both run. A hack often keeps the
+original's checksum, and about a third of all games stop when it is wrong. The
+list of 20 known dumps (entry of 2026-12-25) could not help any other hack.
+`src/genesis/checksum.rs` replaces it: a program whose header has a wrong sum is
+tried out at load, with that sum and with the right one, and gets the right one
+only if it stops without it.
+[DIAGNOSTICS.md](docs/DIAGNOSTICS.md#hacks-with-a-stale-checksum) has the rule
+and its limits.
+
+| Check | Observed result and remaining limitation |
+| --- | --- |
+| All 2,293 Mega Drive files of the test set | The same 20 dumps corrected as by the list, and no other. The 27 that need their wrong sum keep it. |
+| 1,466 clean games with a wrong sum put in, as stand-ins for hacks | 461 stop on a console and are corrected here. One homebrew file that stops is missed. A test later than 2,400 frames into the game was **not looked for**. |
+| Load time (Apple M4 Pro) | None for a right sum. Otherwise 49 ms on average, 0.3 s at most. **Not measured** on phones and TVs. |
+| `a_stale_checksum_is_corrected_only_if_the_program_stops_for_it` | Pass: frozen, counting behind a still picture, flashing, a reversed test, and programs that run anyway. |
+| Picture, sound and memory of 122 files against the build before, 900 frames | Identical, among them the 20 corrected dumps and the 27 |
+| `bash scripts/check.sh`; `bash scripts/check-mobile.sh` | Pass: 353 library tests, 426 with all features; the Android, iOS and host cores. `scripts/arm-count.sh` and `scripts/check-retroarch.sh` (Linux) were **not run**; the change does no work once a game runs. |
+| Hacks that still show nothing | Five damaged files, in GPGX as well. |
 
 ### 2026-12-26 · The YM2612 follows the die
 
@@ -451,7 +474,8 @@ What is left has other causes: bad dumps, missing hardware (X-Band,
 LaserActive, Sega Channel), hacks that crash on a console too, and `Super 1998
 Sonic 6`, whose mapper is **unknown**. 772 Mega Drive dumps have a wrong sum in
 their header. Correcting them all would break 27 and repair 20, so the list
-stays closed; a hack that is not on it still stops, as on a console.
+stays closed; a hack that is not on it still stops, as on a console. (Since
+2026-12-26 such hacks run too; see above.)
 
 **Parity sweep (`tset4p`)**, as `tset3p` in the entry below, with the fixes of
 both entries and GPGX's Nuked YM2413 core for the Master System:
