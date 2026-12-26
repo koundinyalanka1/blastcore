@@ -61,6 +61,38 @@ class Sweep(unittest.TestCase):
             trace.write_text("frame\tcore\n", encoding="utf-8")
         self.capture("--resume", status=2)
 
+    def test_from_power_on_with_recorded_input_and_partial_window(self):
+        pad = self.work / "first player.pad"
+        flags = ("--from-boot", "--pad-trace", pad, "--window", "100")
+        pad.write_bytes(b"\x80\x01" * 330)
+        self.capture(*flags, status=2)  # two games
+        self.games.write_text("game one.md\n", encoding="utf-8")
+        self.capture(*flags[1:], status=2)
+        for n in (659, 661):
+            pad.write_bytes(bytes(n))
+            self.capture(*flags, status=2)
+        pad.write_bytes(b"\x80\x01" * 330)
+        axes = self.work / "player.xy"
+        axes.write_bytes(bytes(1319))
+        self.capture(*flags, "--axis-trace", axes, status=2)
+        first = self.capture(*flags)
+        row = next(csv.DictReader(io.StringIO(first), delimiter="\t"))
+        self.assertEqual((row["checked"], row["av_ok"]), ("330", "True"))
+        self.assertEqual((row["wall_windows"], row["cpu_windows"]), ("4", "4"))
+        self.assertIn(int(row["wall_worst_start"]), range(0, 330, 100))
+        self.assertEqual(self.capture(*flags, "--resume"), first)
+        trace = next(self.output.glob("*/reverse-rows.tsv"))
+        lines = trace.read_text().splitlines()
+        self.assertNotIn("warmup_samples", lines[0])
+        self.assertEqual([int(line.split()[0]) for line in lines[1:]],
+                         [i for i in range(330) for _ in range(2)])
+        pad.write_bytes(bytes(660))
+        self.capture(*flags, "--resume")
+        self.assertEqual(len(list(self.output.glob("*/run.json"))), 2)
+        trace.write_text(lines[0] + "\twarmup_samples\n", encoding="utf-8")
+        pad.write_bytes(b"\x80\x01" * 330)
+        self.capture(*flags, "--resume", status=2)
+
     def test_invalid_device_selection_cannot_start_a_host_sweep(self):
         self.capture("--adb", "", status=2)
         self.capture("--android-cpu", "0", status=2)
@@ -136,12 +168,19 @@ class Sweep(unittest.TestCase):
         manifest = next(self.output.glob("*/run.json")).read_text(encoding="utf-8")
         self.assertNotIn("unit-test-device", manifest)
         self.assertEqual(json.loads(manifest)["android"]["cpu"], 3)
+        pad = self.work / "player.pad"
+        pad.write_bytes(bytes(660))
+        axes = self.work / "player.xy"
+        axes.write_bytes(b"\x00\x80\xff\x7f" * 330)
+        replay = run("--from-boot", "--pad-trace", str(pad), "--axis-trace", str(axes))
+        self.assertEqual(next(csv.DictReader(io.StringIO(replay), delimiter="\t"))["checked"], "330")
+        self.assertFalse(scratch.exists())
         corrupt = True
         with self.assertRaises(SystemExit) as failure:
             run("--label", "bad-transfer")
         self.assertEqual(failure.exception.code, 2)
         self.assertFalse(scratch.exists())
-        self.assertEqual(len(list(self.output.glob("*/run.json"))), 1)
+        self.assertEqual(len(list(self.output.glob("*/run.json"))), 2)
 
     def test_resume_after_missing_game_and_changed_cartridge(self):
         rom = self.work / "game two.gg"

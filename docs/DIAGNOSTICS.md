@@ -707,6 +707,61 @@ per order unless overridden with `--timeout`.
   Repeating the same command rewrites the TSV in list order. For a new
   timing session, change the directory or label.
 
+#### Continuous input replays and slow stretches
+
+Use `--from-boot` to measure every call to `retro_run` from the first
+frame, including startup, menus and transitions. The usual warmup is
+omitted. `--window 600` reports consecutive 600-frame blocks (about ten
+seconds at 60 Hz). The final block includes every remaining frame. The
+raw rows start at frame zero and contain one `frame_samples` column.
+The audit recomputes the running audio offset from those counts.
+
+For a recorded playthrough, put just one ROM path in `one.list`. Supply
+one **little-endian unsigned 16-bit libretro joypad mask** for player one
+per frame from power-on, in order. Bit N is button ID N. Supply zero
+when no buttons are down, including before the first press. The harness
+rejects missing or extra bytes. The capture identity includes the
+recording's content digest. Keep the same cartridge revision, initial
+state, region, input mappings, options and seed. Verify that the replay
+reaches the intended levels on each core. Identical inputs can diverge.
+
+```sh
+n=36000
+python3 scripts/sweep-frame-pacing.py target/release/libblastcore.so \
+  local-media/gpgx_ref.so one.list target/session --from-boot \
+  --frames "$n" --pad-trace player1.pad --window 600 --require-ahead \
+  >target/session.tsv
+FMT=rgb565 PAD_TRACE=player1.pad BASE=649adbb \
+  bash scripts/check-exact.sh one.list "$n"
+```
+
+For a paddle or Sports Pad, add `--axis-trace player1.xy` and set
+`AXIS_TRACE=player1.xy` for the hash comparison. Each frame takes four
+bytes, signed little-endian 16-bit left-stick X followed by Y. Zero is
+center. The axis file can accompany the button file or run with the
+built-in button script. Compare with a centered run to confirm that
+the selected peripheral actually responds. A joypad recording alone
+does not cover analog movement.
+
+For a repeatable **scripted** workload, build `target/core_hash` and
+run `target/core_hash --write-pad "$(head -n 1 one.list)" 36000 >script.pad`.
+Use `script.pad` in both commands above. This exports the standard
+menu and changing direction/button script using the extension and
+`CONTROLS`/`SEED`. It cannot demonstrate level completion. Omit
+`--pad-trace` to use the benchmark's built-in controls instead.
+The same replay options work with `--adb`. Use a fresh output directory
+for each recording or change `--label` to retest under another condition.
+
+For each of `wall` and `cpu`, `windows` counts all blocks, `wins_both`
+counts those won in each library order and `combined_wins` counts those
+won by total time across the two orders. `min_pct` is the lowest combined
+FPS gain, calculated as 100 × (reference time / candidate time − 1).
+`worst_start` is the zero-based frame where that block begins. With
+`--window`, `--require-ahead` also requires a strict elapsed win in both
+orders in **every block**. Re-audit saved rows with another window size
+using `--resume`. Core callback counts cannot measure speaker latency,
+display latency or thermal throttling on a different device.
+
 #### Paired measurements on an Android device
 
 Use an authorized test device with a recent ADB client. Choose its serial

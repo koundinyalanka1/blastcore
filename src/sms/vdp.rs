@@ -181,6 +181,11 @@ pub struct Vdp {
     /// Active height latched at the start of the frame, as GPGX does.
     height: u16,
     pub frame: Vec<u32>,
+    /// Borrowed from the libretro session for one unfiltered RGB565 frame.
+    #[cfg(feature = "libretro")]
+    pub(crate) direct: Vec<u16>,
+    #[cfg(feature = "libretro")]
+    lut565: [u16; 256],
     /// `gpgx-parity`: a height change waiting for the next frame (GPGX
     /// `bitmap.viewport.changed & 2`), and register 0 as GPGX's libretro
     /// layer saw it at the end of the last frame.
@@ -267,6 +272,10 @@ impl Vdp {
             remap_key: None,
             remap_lut: [0; 256],
             height: 192,
+            #[cfg(feature = "libretro")]
+            direct: Vec::new(),
+            #[cfg(feature = "libretro")]
+            lut565: [0; 256],
             frame: vec![0; MAX_W * 240],
             #[cfg(feature = "gpgx-parity")]
             resize: false,
@@ -627,12 +636,26 @@ impl Vdp {
             })
         {
             self.remap_lut = self.colours();
+            #[cfg(feature = "libretro")]
+            {
+                self.lut565 = self.remap_lut.map(crate::palette::rgb565);
+            }
             self.remap_key = Some((self.cram, self.regs[7], mode4, self.kind));
         }
         self.palette_ready = true;
     }
 
     fn expand_line(&mut self, y: usize, _mode4: bool) {
+        #[cfg(feature = "libretro")]
+        if !self.direct.is_empty() {
+            let line = &mut self.direct[y * MAX_W..y * MAX_W + 256];
+            if _mode4 {
+                crate::palette::expand565::<32>(line, &self.last_idx, &self.lut565);
+            } else {
+                crate::palette::expand565::<16>(line, &self.last_idx, &self.lut565);
+            }
+            return;
+        }
         let line = &mut self.frame[y * MAX_W..y * MAX_W + 256];
         #[cfg(all(
             target_arch = "aarch64",
@@ -835,6 +858,15 @@ impl Vdp {
             4
         };
         let mut collision_x = None;
+        let mut record_collision = |sx: usize| {
+            // Table order controls priority. The status flag
+            // becomes visible in beam order, from left to right.
+            collision_x = Some(match collision_x {
+                Some(first) if cfg!(feature = "gpgx-parity") => first,
+                Some(first) => sx.min(first),
+                None => sx,
+            });
+        };
         // A skipped frame decodes sprites only to find the first collision,
         // which the sprites past the hardware limit never cause.
         let decode = match (self.skip_render, self.status & 0x20 != 0) {
@@ -864,6 +896,18 @@ impl Vdp {
             if pixels == 0 {
                 continue;
             }
+            #[cfg(target_pointer_width = "64")]
+            if zoom == 0 && (0..=248).contains(&x) {
+                let start = x as usize;
+                let group = &mut idx[start..start + 8];
+                let (composed, collisions) =
+                    merge_mode4(u64::from_le_bytes(group.try_into().unwrap()), pixels);
+                group.copy_from_slice(&composed.to_le_bytes());
+                if collisions != 0 && k < hardware && self.status & 0x20 == 0 {
+                    record_collision(start + collisions.trailing_zeros() as usize / 8);
+                }
+                continue;
+            }
             let pixels = pixels.to_le_bytes();
             for px in 0..(8 << zoom) {
                 let sx = x + px as i32;
@@ -879,13 +923,7 @@ impl Vdp {
                 if *dst & SPRITE != 0 {
                     // Sprites past the hardware limit never set the collision flag.
                     if k < hardware && self.status & 0x20 == 0 {
-                        // Table order controls priority. The status flag
-                        // becomes visible in beam order, from left to right.
-                        collision_x = Some(match collision_x {
-                            Some(first) if cfg!(feature = "gpgx-parity") => first,
-                            Some(first) => sx.min(first),
-                            None => sx,
-                        });
+                        record_collision(sx);
                     }
                     continue;
                 }
@@ -1406,6 +1444,24 @@ const DOUBLED: [u16; 256] = {
     table
 };
 
+/// Compose eight fully visible, unzoomed Mode 4 pixels. Bit 7 in each
+/// byte records sprite coverage even behind an opaque priority tile.
+/// Return the new pixels and a mask of sprite overlaps in beam order.
+#[cfg(target_pointer_width = "64")]
+#[inline(always)]
+fn merge_mode4(dst: u64, pixels: u64) -> (u64, u64) {
+    const NIBBLE: u64 = 15 * BYTE_ONES;
+    // Adding 15 to each colour sets bit 4 iff the colour was nonzero.
+    // Each sum is at most 30, so adjacent bytes stay independent.
+    let opaque = |n: u64| ((n + NIBBLE) & (16 * BYTE_ONES)) << 3;
+    let sprite = opaque(pixels);
+    let priority = ((dst & (32 * BYTE_ONES)) << 2) & opaque(dst & NIBBLE);
+    let visible = sprite & !(dst | priority);
+    let mask = (visible >> 7) * 255;
+    let merged = (dst & !mask) | ((pixels | (16 * BYTE_ONES)) & mask);
+    (merged | sprite, dst & sprite)
+}
+
 /// The colours of a Mode 4 tile row's eight pixels from its four bitplanes,
 /// one per byte, leftmost pixel in the low byte (`to_le_bytes` gives them
 /// left to right).
@@ -1420,6 +1476,35 @@ fn row_pixels(planes: [u8; 4]) -> u64 {
 #[cfg(test)]
 mod sprite_limit_tests {
     use super::*;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn mode4_groups_match_individual_colours_priority_and_collisions() {
+        for bg in 0..=u8::MAX {
+            for color in 0..16 {
+                let mut dst = std::array::from_fn(|i| bg.wrapping_add(i as u8 * 31));
+                let src = std::array::from_fn(|i| (color + i as u8 * 7) & 15);
+                let (actual, overlap) =
+                    merge_mode4(u64::from_le_bytes(dst), u64::from_le_bytes(src));
+                let mut expected = [0u8; 8];
+                for (i, (d, c)) in dst.iter_mut().zip(src).enumerate() {
+                    if c == 0 {
+                        continue;
+                    }
+                    if *d & 128 != 0 {
+                        expected[i] = 128;
+                        continue;
+                    }
+                    if *d & 32 == 0 || *d & 15 == 0 {
+                        *d = 16 | c;
+                    }
+                    *d |= 128;
+                }
+                assert_eq!(actual.to_le_bytes(), dst);
+                assert_eq!(overlap.to_le_bytes(), expected);
+            }
+        }
+    }
 
     #[test]
     fn tms_status_ignores_mode4_register_bit_and_collision_position() {

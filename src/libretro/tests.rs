@@ -306,15 +306,17 @@ unsafe extern "C" fn video(data: *const c_void, width: c_uint, height: c_uint, p
         return;
     }
     (o.width, o.height, o.pitch) = (width, height, pitch);
-    let bpp = pitch / width as usize;
-    // SAFETY: adapter promises a packed callback-scoped framebuffer.
+    // RGB565 can have padding and a cropped origin. Count only visible pixels.
+    let bpp = if o.reject_xrgb { 2 } else { 4 };
+    // SAFETY: adapter keeps the last pitch readable during the callback.
     let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), pitch * height as usize) };
     if o.capture_frame {
         o.frame.clear();
         o.frame.extend_from_slice(bytes);
     }
     o.lit_pixels = bytes
-        .chunks(bpp)
+        .chunks_exact(pitch)
+        .flat_map(|row| row[..width as usize * bpp].chunks_exact(bpp))
         .filter(|p| p.iter().take(bpp.min(3)).any(|&b| b != 0))
         .count();
 }

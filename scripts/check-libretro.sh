@@ -39,13 +39,24 @@ for sys in genesis pico sms gg sg; do
 done
 (
     cd "$out/formats" # core_hash uses the current directory for the CD BIOS
-    unset CONTROLS SEED OPTS BITMASKS SKIP FMT HASH_AS
+    unset CONTROLS SEED OPTS BITMASKS SKIP FMT HASH_AS PAD_TRACE AXIS_TRACE
     export STATE_EVERY=5 HASH_STATE=1 REWIND=4,9
     hash_frames() {
         timeout 30 "$out/core_hash" "$out/blastcore_libretro.$DYLIB" "$1" 12
     }
     if FMT=invalid hash_frames genesis.md > /dev/null 2>&1; then
         echo "core_hash accepted an invalid pixel format" >&2
+        exit 1
+    fi
+    "$out/core_hash" --write-pad genesis.md 360 >script.pad
+    replay() {
+        timeout 30 "$out/core_hash" "$out/blastcore_libretro.$DYLIB" genesis.md 360
+    }
+    FMT=rgb565 replay >script.expected
+    FMT=rgb565 CONTROLS=off PAD_TRACE=script.pad replay >script.actual
+    cmp script.expected script.actual
+    if PAD_TRACE=script.pad hash_frames genesis.md >/dev/null 2>&1; then
+        echo "core_hash accepted an oversized input trace" >&2
         exit 1
     fi
     for rom in genesis.md pico.md sms.sms gg.gg sg.sg game.iso; do

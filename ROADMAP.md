@@ -403,6 +403,96 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-26 · Continuous RGB565 rendering and gameplay measurements
+
+The 11 games consistently behind rc.1 in the longer repeat test at
+`649adbb` were Doki Doki Penguin Land, Klax, Mortal Kombat II, Shining
+Force, Virtua Racing, Zoop, Aztec Adventure, Battletoads in Battlemaniacs,
+Galactic Protector, Power Strike and Shinobi. Compiler profile trials did
+not resolve the set. No code generation flags changed.
+
+- For plain RGB565 on 64-bit hosts the VDP writes final pixels into a
+  session buffer. The callback pitch is 640 bytes, including padding on
+  narrower views. The palette and cropped origin follow the active
+  machine. Genesis reuses the scanline tags for palette changes during
+  HBlank, including the original intensities after a mode change. TMS
+  uses a 16-entry shuffle on SSSE3 and NEON. AArch64 also handles the
+  32-, 64- and 192-colour cases with table lookups. Filtered, LCD,
+  crosshair and double-field output still use the existing compositor.
+- The first ARM64 pass won all 200 session averages against GPGX, yet
+  Waialae Golf lost a block. Barkley Shut Up and Jam!, Rambo III and
+  Super League lagged rc.1. Removing the extra conversion in
+  shadow/highlight and HBlank fixed those regressions. The next run
+  still lost three of Galactic Protector's 60 blocks against GPGX.
+  Mode 4 now merges fully visible, unzoomed sprites eight pixels at a
+  time on 64-bit hosts. Priority tiles hide colour without hiding
+  collisions. Clipped and magnified sprites keep pixel-by-pixel handling.
+- No changes to game timing, audio synthesis, controller polling, save
+  layout, CPU budgets, frame skipping or core options. No title checks,
+  scene selection, code generation at runtime or reference core code.
+  No media, recordings or reference binaries are packaged.
+
+**Reproduction.** The [replay instructions](docs/DIAGNOSTICS.md#continuous-input-replays-and-slow-stretches)
+cover host and ADB runs. On hosted Linux ARM64, use the 50 cartridges
+per system from the same Yage set at `de8dec1`, auto region, default
+options, RGB565 and a fresh load for each order. Export the standard
+`core_hash --write-pad` stream (seed 1). Run the identical input through
+each build with `scripts/sweep-frame-pacing.py --from-boot --window 600`
+and `--pad-trace`. Compare to GPGX `51348f6` and separately to
+`403c465` (same runtime source as rc.1). Compare every video, audio
+and exposed-memory fingerprint to `649adbb`. Extended sessions also
+compare native output with `FMT=xrgb8888 HASH_AS=rgb565`. Every timed
+frame counts from power-on. Both library orders must lead to count a
+win. FPS is uncapped core throughput, separate from display rate.
+
+| System | Cartridges | Median Blastcore FPS | Median GPGX FPS | Both orders vs GPGX | Both orders vs rc.1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Genesis | 50 | 4,027 | 2,636 | 50 | 50 |
+| Master System | 50 | 15,485 | 7,951 | 50 | 50 |
+| Game Gear | 50 | 19,335 | 9,002 | 50 | 50 |
+| SG-1000 | 50 | 17,984 | 8,209 | 50 | 50 |
+
+- ARM64 run 51924542400. All 200 sessions at 6,000 frames and 19 at
+  36,000 frames led both references on both elapsed and CPU time in both
+  orders in all 3,140 blocks. Lowest combined elapsed gain in a block
+  was 1.81% vs GPGX and 2.20% vs rc.1. Session gains for the original 11
+  at 36,000 frames ranged from 3.29% to 28.41% vs rc.1. Extended runs
+  restart at power-on and repeat the initial input. The other eight
+  were the four Genesis follow-ups above plus Ariel, Kinetic Connection,
+  Home Mahjong and Serizawa Hachidan no Tsumeshogi.
+- All 1,884,000 frame fingerprints matched. No deadline misses, absent
+  audio, bad video, missed input polls or cross-order sample count
+  differences over 7,536,000 timed Blastcore frames. Maximum cumulative
+  sample-clock offset 0.027743 ms. This checks delivery to the frontend.
+- ARM64 run 51925013014. Added a left-stick recording to the same
+  button script for Galactic Protector, Megumi Rescue and Woody Pop.
+  X followed a full-scale triangle of period 240 frames with Y centered.
+  Both cores responded. Relative to centered input, fingerprints changed
+  in 35,879, 35,910 and 35,871 frames respectively in each emulator.
+  All 108,000 candidate frames matched the previous implementation
+  with that input. All 180 blocks won against both references.
+- Linux x86-64 runs 51924686345 and 51925101519. All 11 desktop
+  rechecks led GPGX for the 12,000-frame session, though Galactic
+  Protector lost a 600-frame block by 5.64%. Exerion trailed rc.1.
+  Three repeats led `649adbb` in all blocks with identical output.
+  In contrast, 4,788 frames differed from rc.1 starting at zero-based
+  frame 5,881 following the earlier TMS overflow fix. The two builds
+  do not execute the same workload there. Keep the accuracy fix.
+- Native palette, HBlank remapping and sprite priority/collision tests
+  passed. `scripts/check-libretro.sh` covers all six systems with
+  authored fixtures. The Yage commercial-use license audit passed.
+  No public test depends on commercial media.
+
+These are scripted inputs. They can leave a game in menus, an early
+level or attract mode. Home Mahjong produced just 19 distinct pictures
+even after 36,000 frames. A full playthrough needs a recording that
+reaches the intended levels and verification on each core. No claim
+of complete game coverage or universal performance follows from these
+measurements. Physical low-tier Android and Apple hardware, thermal
+soak, controller/display and speaker latency, commercial Pico and
+Sega CD games, a live RetroAchievements award and signed store
+distribution **not run**. Keep stable promotion pending.
+
 ### 2026-12-26 · Sprite overflow and SSP1601 performance follow-up
 
 After the [first fix](https://github.com/koundinyalanka1/blastcore/commit/fce8e7d),

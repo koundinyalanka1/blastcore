@@ -17,9 +17,15 @@
  * passes with an optional PAIR. Run on a fixed-region game without skips.
  * AV_ROWS=path records both clocks per timed frame and sample counts for
  * the warmup and timed frames in a new TSV with AV_SYNC.
+ * AV_FROM_BOOT=1 times all frames without a warmup. PAD_TRACE=file
+ * then replays exactly one little-endian u16 joypad mask per frame.
+ * AXIS_TRACE=file adds signed little-endian left-stick X,Y per frame.
  * Optional, outside the baseline.
  */
 #include <dlfcn.h>
+#include "pad_trace.h"
+
+static const uint16_t *stick;
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -83,8 +89,9 @@ static void sample(int16_t l, int16_t r) { (void)l; (void)r; delivered++; }
 static size_t batch(const int16_t *d, size_t n) { if (d) delivered += n; return n; }
 static void poll(void) { polls++; }
 static int16_t input(unsigned port, unsigned dev, unsigned idx, unsigned id) {
-    (void)idx;
-    if (port || dev != 1) return 0;
+    if (port) return 0;
+    if ((dev & 0xff) == 5) return stick && !idx && id < 2 ? (int16_t)stick[id] : 0;
+    if (dev != 1) return 0;
     if (id == 256) return (int16_t)pad;
     return id < 16 && (pad >> id & 1);
 }
@@ -154,7 +161,11 @@ struct audit {
     unsigned *per_frame;
 };
 
-static int audit_runs(struct core *cores, unsigned count, int frames, const char *path) {
+static int audit_runs(struct core *cores, unsigned count, int frames, const char *path, bool from_boot) {
+    const unsigned warm = from_boot ? 0 : (unsigned)frames;
+    const unsigned total = warm + (unsigned)frames;
+    uint16_t *trace = input_trace("PAD_TRACE", total);
+    uint16_t *axes = from_boot ? input_trace("AXIS_TRACE", 2u * total) : NULL;
     struct audit stats[2] = {0};
     for (unsigned k = 0; k < count; k++) {
         struct av_info av = {0};
@@ -169,14 +180,16 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
         stats[k].cpu_cost = calloc((size_t)frames, sizeof(double));
         if (!stats[k].cost || !stats[k].cpu_cost) { perror("frame times"); return 2; }
         if (path && *path) {
-            stats[k].per_frame = calloc((size_t)frames, 2 * sizeof(unsigned));
+            stats[k].per_frame = calloc(total, sizeof(unsigned));
             if (!stats[k].per_frame) { perror("sample counts"); return 2; }
         }
     }
 
-    for (unsigned f = 0; f < 2u * (unsigned)frames; f++) {
-        controls(f);
-        bool timed = f >= (unsigned)frames;
+    for (unsigned f = 0; f < total; f++) {
+        if (axes) stick = axes + 2u * f;
+        if (trace) pad = trace[f];
+        else controls(f);
+        bool timed = f >= warm;
         for (unsigned j = 0; j < count; j++) {
             unsigned k = count == 1 ? 0 : (f & 1) ^ j;
             struct audit *s = &stats[k];
@@ -188,11 +201,11 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
                 double elapsed = seconds(CLOCK_MONOTONIC) - start;
                 double cpu = seconds(CLOCK_PROCESS_CPUTIME_ID) - start_cpu;
                 s->cpu += cpu;
-                s->cpu_cost[f - (unsigned)frames] = cpu * 1000;
+                s->cpu_cost[f - warm] = cpu * 1000;
                 s->cpu_late += cpu > 1.0 / s->fps;
                 s->wall_only += elapsed > 1.0 / s->fps && cpu <= 1.0 / s->fps;
                 s->wall += elapsed;
-                s->cost[f - (unsigned)frames] = elapsed * 1000;
+                s->cost[f - warm] = elapsed * 1000;
                 s->late += elapsed > 1.0 / s->fps;
             }
             if (s->per_frame) s->per_frame[f] = delivered;
@@ -207,17 +220,22 @@ static int audit_runs(struct core *cores, unsigned count, int frames, const char
         }
     }
 
+    stick = NULL;
+    free(axes);
+    free(trace);
     /* Keep both clocks paired by frame. All logging follows the timed
      * runs and precedes the independent percentile sorts. */
     if (path && *path) {
         FILE *rows = fopen(path, "wx");
         if (!rows) { perror(path); return 2; }
-        fprintf(rows, "frame\tcore\twall_ms\tcpu_ms\twarmup_samples\tframe_samples\n");
+        fprintf(rows, "frame\tcore\twall_ms\tcpu_ms\t%sframe_samples\n", warm ? "warmup_samples\t" : "");
         for (int i = 0; i < frames; i++)
-            for (unsigned k = 0; k < count; k++)
-                fprintf(rows, "%u\t%u\t%.7f\t%.7f\t%u\t%u\n", (unsigned)frames + (unsigned)i, k + 1,
-                        stats[k].cost[i], stats[k].cpu_cost[i],
-                        stats[k].per_frame[i], stats[k].per_frame[(size_t)frames + i]);
+            for (unsigned k = 0; k < count; k++) {
+                fprintf(rows, "%u\t%u\t%.7f\t%.7f\t", warm + (unsigned)i, k + 1,
+                        stats[k].cost[i], stats[k].cpu_cost[i]);
+                if (warm) fprintf(rows, "%u\t", stats[k].per_frame[i]);
+                fprintf(rows, "%u\n", stats[k].per_frame[warm + i]);
+            }
         bool failed = ferror(rows);
         if (fclose(rows) || failed) {
             fprintf(stderr, "could not write frame costs to %s\n", path);
@@ -322,6 +340,13 @@ int main(int argc, char **argv) {
     bool trace = getenv("FRAME_TIMES") && !strcmp(getenv("FRAME_TIMES"), "1");
     bool audit = getenv("AV_SYNC") && !strcmp(getenv("AV_SYNC"), "1");
     const char *rows = getenv("AV_ROWS");
+    bool from_boot = getenv("AV_FROM_BOOT") && !strcmp(getenv("AV_FROM_BOOT"), "1");
+    bool replay = (getenv("PAD_TRACE") && *getenv("PAD_TRACE")) ||
+                  (getenv("AXIS_TRACE") && *getenv("AXIS_TRACE"));
+    if ((from_boot && !audit) || (replay && !from_boot)) {
+        fprintf(stderr, "input replay requires AV_FROM_BOOT=1 and AV_SYNC=1\n");
+        return 2;
+    }
     if (!audit && rows && *rows) {
         fprintf(stderr, "AV_ROWS requires AV_SYNC\n"); return 2;
     }
@@ -343,7 +368,7 @@ int main(int argc, char **argv) {
     if (audit) {
         struct core cores[2] = {c};
         if (pair && *pair) cores[1] = open_core(pair, &game, c.run);
-        return audit_runs(cores, pair && *pair ? 2 : 1, frames, rows);
+        return audit_runs(cores, pair && *pair ? 2 : 1, frames, rows, from_boot);
     }
     if (pair && *pair) {
         struct core other = open_core(pair, &game, c.run);

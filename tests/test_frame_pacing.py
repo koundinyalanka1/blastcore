@@ -130,6 +130,23 @@ class FramePacing(unittest.TestCase):
         self.assertEqual(result["wins"]["wall"], [True, False])
         self.assertFalse(result["ahead"])
 
+    def test_window_checks_both_orders_and_final_short_block(self):
+        self.write(self.paths[2:], True, slow=True)
+        _, result = self.run_check("--window", "2")
+        wall = result["candidate"]["wall"]["blocks"]
+        self.assertEqual(wall, dict(windows=2, wins_both=1, combined_wins=1,
+                                    min_pct=-38.09524, worst_start=5))
+        self.assertEqual(result["candidate"]["cpu"]["blocks"]["wins_both"], 2)
+        # Both orders are ahead overall, but the first block ties in one order.
+        self.write(self.paths[2:], True)
+        summary, trace = self.paths[2:]
+        trace.write_text(trace.read_text().replace("3\t2\t21\t", "3\t2\t23\t")
+                         .replace("4\t2\t6\t", "4\t2\t4\t"))
+        self.assertEqual(self.run_check("--require-ahead")[0], 0)
+        status, result = self.run_check("--window", "1", "--require-ahead")
+        self.assertEqual(status, 1)
+        self.assertEqual(result["candidate"]["wall"]["blocks"]["combined_wins"], 3)
+
     def test_candidate_av_failure_in_second_slot(self):
         for kw in ({"drift": 0.042}, {"dropped": 1}):
             with self.subTest(kw=kw):

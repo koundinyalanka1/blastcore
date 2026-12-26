@@ -43,9 +43,12 @@ fi
 # The cache depends on everything that changes the base build's hashes.
 # Include the harness source and the actual base library. A revised
 # hashing algorithm must never be compared against a previous run's output.
+trace_hash= axis_hash=
+if [ -n "${AXIS_TRACE:-}" ]; then axis_hash=$(git hash-object -- "$AXIS_TRACE"); fi
+if [ -n "${PAD_TRACE:-}" ]; then trace_hash=$(git hash-object -- "$PAD_TRACE"); fi
 key=$(printf '%s\0' "$base" "$frames" "${CONTROLS:-}" "${SEED:-}" "${OPTS:-}" "${BITMASKS:-}" \
     "${STATE_EVERY:-}" "${REWIND:-}" "${SKIP:-}" "${HASH_STATE:-}" "${FMT:-}" "${HASH_AS:-}" \
-    "$(git hash-object tests/core_hash.c)" "$(git hash-object "$old")" | git hash-object --stdin)
+    "$trace_hash" "$axis_hash" "$(git hash-object tests/pad_trace.h)" "$(git hash-object tests/core_hash.c)" "$(git hash-object "$old")" | git hash-object --stdin)
 cache=$dir/cache-${base:0:12}-$key out=$dir/run-$key
 rm -rf "$out"
 mkdir -p "$cache" "$out"

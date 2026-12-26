@@ -2,6 +2,8 @@
  * (a speed-up, a refactor) leaves every output bit identical: two builds of
  * the core must print identical files (scripts/check-exact.sh compares them).
  * Usage: core_hash core.so rom frames
+ *        core_hash --write-pad rom frames > script.pad
+ * The second form exports the scripted inputs without loading a core.
  *
  * Each frame prints one line "frame video audio memory": FNV-1a hashes of the
  * exact bytes of the picture (with its size and pitch-free rows; a skipped
@@ -13,6 +15,8 @@
  * that asks for a light gun on port 1 gets core_diff's trigger and sweeping
  * aim. A pointer on port 1 touches the same aim while button 1 (B) is held.
  * OPTS="key=value;..." answers those core options (others get the default).
+ * PAD_TRACE=file overrides the joypad script with one little-endian u16 per frame.
+ * AXIS_TRACE=file supplies signed little-endian left-stick X,Y per frame.
  * BITMASKS=1 advertises the libretro joypad mask query to the core.
  * STATE_EVERY=n saves and reloads a state after every n-th frame, and
  * REWIND=a,b saves after frame a and loads that state after frame b, as a
@@ -25,6 +29,11 @@
  * Exit status 1 if the ROM does not load or a state call fails.
  */
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include "pad_trace.h"
+
+static const uint16_t *stick;
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -165,12 +174,13 @@ static int16_t aim(unsigned n, unsigned period) {
     return (int16_t)((long)t * 0xfffe / period - 0x7fff);
 }
 static int16_t input(unsigned port, unsigned device, unsigned index, unsigned id) {
-    (void)index;
     if (port) return 0;
     switch (device & 0xff) {
     case 1: /* RETRO_DEVICE_JOYPAD */
         if (id == 256) return (int16_t)pad_now; /* RETRO_DEVICE_ID_JOYPAD_MASK */
         return id < 16 && (pad_now >> id & 1);
+    case 5: /* RETRO_DEVICE_ANALOG, left stick */
+        return stick && !index && id < 2 ? (int16_t)stick[id] : 0;
     case 4: /* RETRO_DEVICE_LIGHTGUN */
         switch (id) {
         case 2: return pad_now >> PB & 1;
@@ -201,20 +211,36 @@ static int pixel_format(const char *name) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s core.so rom frames\n", argv[0]); return 2; }
+    if (argc != 4) { fprintf(stderr, "usage: %s core.so|--write-pad rom frames\n", argv[0]); return 2; }
     requested = pixel_format(getenv("FMT"));
     hash_as = pixel_format(getenv("HASH_AS"));
     if (hash_as != -1 && (requested != XRGB8888 || hash_as == XRGB8888)) {
         fprintf(stderr, "HASH_AS needs FMT=xrgb8888 and a 16-bit destination\n");
         return 2;
     }
-    unsigned frames = (unsigned)atoi(argv[3]);
+    char *end;
+    errno = 0;
+    unsigned long count = strtoul(argv[3], &end, 10);
+    if (errno || !count || count > INT_MAX || *end || argv[3][0] == '-') {
+        fprintf(stderr, "invalid frame count\n");
+        return 2;
+    }
+    unsigned frames = (unsigned)count;
     const char *ext = strrchr(argv[2], '.');
     bool ms = ext && (!strcasecmp(ext, ".sms") || !strcasecmp(ext, ".gg") || !strcasecmp(ext, ".sg") || !strcasecmp(ext, ".sc"));
     const char *ctl = getenv("CONTROLS");
     if (!ctl || !strcmp(ctl, "auto")) controls = !ms ? SYS_MD : !strcasecmp(ext, ".gg") ? SYS_GG : SYS_SMS;
     else controls = !strcmp(ctl, "md") ? SYS_MD : !strcmp(ctl, "sms") ? SYS_SMS : !strcmp(ctl, "gg") ? SYS_GG : SYS_OFF;
     if (getenv("SEED")) seed = strtoull(getenv("SEED"), NULL, 0);
+    if (!strcmp(argv[1], "--write-pad")) {
+        for (unsigned n = 1; n <= frames; ++n) {
+            unsigned mask = script(controls, n);
+            if (putchar(mask & 255) == EOF || putchar(mask >> 8) == EOF) return 2;
+        }
+        return fflush(stdout) == 0 ? 0 : 2;
+    }
+    uint16_t *trace = input_trace("PAD_TRACE", frames);
+    uint16_t *axes = input_trace("AXIS_TRACE", 2u * frames);
     if (getenv("SKIP")) skip_every = (unsigned)atoi(getenv("SKIP"));
     bool hash_state = getenv("HASH_STATE") && atoi(getenv("HASH_STATE"));
 
@@ -260,7 +286,8 @@ int main(int argc, char **argv) {
     void *state = NULL, *rewind = NULL, *whole = NULL;
     for (unsigned n = 1; n <= frames; ++n) {
         frame_now = n;
-        pad_now = script(controls, n);
+        if (axes) stick = axes + 2u * (n - 1);
+        pad_now = trace ? trace[n - 1] : script(controls, n);
         video_hash = audio_hash = 1469598103934665603ULL;
         run();
         uint64_t memory_hash = 1469598103934665603ULL;
@@ -288,5 +315,8 @@ int main(int argc, char **argv) {
         printf("%u %016llx %016llx %016llx\n", n, (unsigned long long)video_hash,
                (unsigned long long)audio_hash, (unsigned long long)memory_hash);
     }
+    stick = NULL;
+    free(axes);
+    free(trace);
     return 0;
 }

@@ -233,6 +233,11 @@ pub struct Vdp {
     pub pal: bool,
     pub line: u16,
     pub frame: Vec<u32>,
+    /// Borrowed from the libretro session for one unfiltered RGB565 frame.
+    #[cfg(feature = "libretro")]
+    pub(crate) direct: Vec<u16>,
+    #[cfg(feature = "libretro")]
+    lut565: [u16; 256],
     /// Last active scanline before palette lookup, for HBlank remapping.
     /// Bits 0..5 select a colour (0 for R7), bits 6..7 its intensity.
     last_px: [u8; MAX_W],
@@ -328,6 +333,10 @@ impl Vdp {
             hint_counter: 0xff,
             pal,
             line: 0,
+            #[cfg(feature = "libretro")]
+            direct: Vec::new(),
+            #[cfg(feature = "libretro")]
+            lut565: [0; 256],
             frame: vec![0; MAX_W * MAX_H],
             last_px: [0; MAX_W],
             last_px_line: u16::MAX,
@@ -1052,9 +1061,18 @@ impl Vdp {
                 let row = line as usize * MAX_W;
                 let bg =
                     self.palette[rgb(self.cram[(self.regs[7] & 0x3f) as usize] & self.cram_mask())];
-                self.frame[row + from..row + to].fill(bg);
+                self.fill_pixels(row + from..row + to, bg);
             }
         }
+    }
+
+    fn fill_pixels(&mut self, range: std::ops::Range<usize>, bg: u32) {
+        #[cfg(feature = "libretro")]
+        if !self.direct.is_empty() {
+            self.direct[range].fill(crate::palette::rgb565(bg));
+            return;
+        }
+        self.frame[range].fill(bg);
     }
 
     /// Re-evaluates `frame` pixels on `line` from `last_px` tags using current CRAM/R7.
@@ -1062,6 +1080,20 @@ impl Vdp {
         let row = line as usize * MAX_W;
         let mask = self.cram_mask();
         let bgc = self.cram[(self.regs[7] & 0x3f) as usize] & mask;
+        #[cfg(feature = "libretro")]
+        if !self.direct.is_empty() {
+            // An R12 write can change the mode after this line was
+            // composed. Use the saved intensities, not the current mode.
+            let used = self.last_px[..self.width].iter().fold(0, |a, b| a | b);
+            if used < 64 {
+                self.refresh_colors(mask, 1);
+                self.expand_direct::<64>(row, bgc);
+            } else {
+                self.refresh_colors(mask, 3);
+                self.expand_direct::<192>(row, bgc);
+            }
+            return;
+        }
         for x in 0..self.width {
             let tag = self.last_px[x] as usize;
             let index = tag & 63;
@@ -1094,7 +1126,7 @@ impl Vdp {
                     let row = self.line as usize * MAX_W;
                     let bg = self.palette
                         [rgb(self.cram[(self.regs[7] & 0x3f) as usize] & self.cram_mask())];
-                    self.frame[row..row + MAX_W].fill(bg);
+                    self.fill_pixels(row..row + MAX_W, bg);
                 } else {
                     self.remap_line_pixels(self.line);
                 }
@@ -1120,6 +1152,56 @@ impl Vdp {
         if self.regs[0] & 4 != 0 { 0xeee } else { 0x222 }
     }
 
+    fn refresh_colors(&mut self, mask: u16, blocks: u8) {
+        // The colours of the 64 CRAM entries by intensity, worked out again
+        // only when CRAM, its mask or the blocks this line needs change.
+        // The scheduler owns CRAM across the active lines. Every port or
+        // DMA write passes through store. Standalone lines can follow a
+        // direct edit of the public array, so always refresh them.
+        if self.colors_blocks < blocks || self.colors_mask != mask || !self.background.active() {
+            #[cfg(feature = "libretro")]
+            if !self.direct.is_empty() {
+                // Store intensity banks in HBlank tag order. A direct
+                // frame never needs the intermediate 32-bit palette.
+                for m in 0..blocks as usize {
+                    let bank = &mut self.lut565[m * 64..m * 64 + 64];
+                    let colors = &self.palette[m * 512..m * 512 + 512];
+                    for (dst, &v) in bank.iter_mut().zip(&self.cram) {
+                        *dst = crate::palette::rgb565(colors[rgb(v & mask)]);
+                    }
+                }
+                self.colors_mask = mask;
+                self.colors_blocks = blocks;
+                return;
+            }
+            // Shadow/highlight pixels encode shadow, normal and highlight
+            // as 0, 1 and 2, while the palette stores normal first.
+            for m in 0..blocks as usize {
+                let block = &self.palette[m * 512..m * 512 + 512];
+                let start = [64, 0, 128][m];
+                for (c, &v) in self.sh_colors[start..start + 64].iter_mut().zip(&self.cram) {
+                    *c = block[rgb(v & mask)];
+                }
+            }
+            self.lut[..64].copy_from_slice(&self.sh_colors[64..128]);
+            self.colors_mask = mask;
+            self.colors_blocks = blocks;
+        }
+    }
+
+    #[cfg(feature = "libretro")]
+    fn expand_direct<const COLORS: usize>(&mut self, row: usize, bgc: u16) {
+        let index = rgb(bgc);
+        for bank in 0..COLORS / 64 {
+            self.lut565[bank * 64] = crate::palette::rgb565(self.palette[bank * 512 + index]);
+        }
+        crate::palette::expand565::<COLORS>(
+            &mut self.direct[row..row + self.width],
+            &self.last_px[..self.width],
+            &self.lut565,
+        );
+    }
+
     fn render(&mut self, line: u16) {
         if self.skip_render {
             // Nothing is shown: only the sprite pass runs, for the collision
@@ -1140,7 +1222,7 @@ impl Vdp {
             #[cfg(feature = "gpgx-parity")]
             self.gpgx_lb[32..32 + w].fill(false);
             self.last_px[..MAX_W].fill(0);
-            self.frame[row..row + MAX_W].fill(bg);
+            self.fill_pixels(row..row + MAX_W, bg);
             return;
         }
         let im2 = self.im2;
@@ -1162,26 +1244,7 @@ impl Vdp {
         }
         let sh = self.regs[12] & 8 != 0;
         let blank_left = self.regs[0] & 0x20 != 0;
-        // The colours of the 64 CRAM entries by intensity, worked out again
-        // only when CRAM, its mask or the blocks this line needs change.
-        let blocks = if sh { 3 } else { 1 };
-        // The scheduler owns CRAM across the active lines. Every port or
-        // DMA write passes through store. Standalone lines can follow a
-        // direct edit of the public array, so always refresh them.
-        if self.colors_blocks < blocks || self.colors_mask != mask || !self.background.active() {
-            // Shadow/highlight pixels encode shadow, normal and highlight
-            // as 0, 1 and 2, while the palette stores normal first.
-            for m in 0..blocks as usize {
-                let block = &self.palette[m * 512..m * 512 + 512];
-                let start = [64, 0, 128][m];
-                for (c, &v) in self.sh_colors[start..start + 64].iter_mut().zip(&self.cram) {
-                    *c = block[rgb(v & mask)];
-                }
-            }
-            self.lut[..64].copy_from_slice(&self.sh_colors[64..128]);
-            self.colors_mask = mask;
-            self.colors_blocks = blocks;
-        }
+        self.refresh_colors(mask, if sh { 3 } else { 1 });
         let frame = &mut self.frame[row..row + w];
         let tags = &mut self.last_px[..w];
         if !sh {
@@ -1209,6 +1272,14 @@ impl Vdp {
                         let planes = over(a[x], b[x]);
                         tags[x] = opaque_over(s[x], planes) & 63;
                     }
+                }
+                #[cfg(feature = "libretro")]
+                if !self.direct.is_empty() {
+                    if blank_left {
+                        tags[..8].fill(0);
+                    }
+                    self.expand_direct::<64>(row, bgc);
+                    return;
                 }
                 crate::palette::expand(frame, tags, &self.lut);
             }
@@ -1246,6 +1317,19 @@ impl Vdp {
                         let bg = t.sh_bg[(b[x] as usize) << 7 | a[x] as usize];
                         tags[x] = t.sh_merge[(bg as usize) << 7 | ps as usize];
                     }
+                }
+                #[cfg(feature = "libretro")]
+                if !self.direct.is_empty() {
+                    // The merge table numbers shadow before normal. The
+                    // HBlank tags and the direct palette put normal first.
+                    for tag in tags.iter_mut() {
+                        *tag ^= u8::from(*tag < 128) << 6;
+                    }
+                    if blank_left {
+                        tags[..8].fill(0);
+                    }
+                    self.expand_direct::<192>(row, bgc);
+                    return;
                 }
                 for (pixel, tag) in frame.iter_mut().zip(tags.iter_mut()) {
                     let c = *tag as usize;
@@ -2733,6 +2817,55 @@ mod cell_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(all(feature = "libretro", not(target_arch = "arm")))]
+    #[test]
+    fn direct_rgb565_matches_cram_writes_and_hblank_intensity_changes() {
+        let mut seed = 0x7e19_7a11;
+        let mut rgb = noisy_vdp(&mut seed);
+        let mut native = rgb.clone();
+        native.direct = vec![0; MAX_W * 240];
+        for width in [256, 320] {
+            for v in [&mut rgb, &mut native] {
+                v.width = width;
+                v.regs[12] = u8::from(width == 320);
+                v.begin_line(224, true);
+                v.background.begin(&v.vram[..], 512);
+            }
+            for line in 0..64 {
+                let color = xorshift(&mut seed) as u16;
+                for remap in [false, true] {
+                    for v in [&mut rgb, &mut native] {
+                        v.regs[7] = (line & 63) as u8;
+                        if remap {
+                            v.regs[12] ^= 8;
+                            v.code = 3;
+                            v.addr = line * 2;
+                            v.store(color);
+                            v.remap_line_pixels(line);
+                        } else {
+                            if line % 3 == 0 {
+                                v.regs[0] ^= 0x24;
+                            }
+                            v.render(line);
+                        }
+                    }
+                    let start = line as usize * MAX_W;
+                    let row = start..start + width;
+                    assert_eq!(native.last_px, rgb.last_px);
+                    assert!(
+                        native.direct[row.clone()]
+                            .iter()
+                            .zip(&rgb.frame[row])
+                            .all(|(&actual, &p)| actual == crate::palette::rgb565(p)),
+                        "line {line} width {width} remap {remap}"
+                    );
+                }
+            }
+            rgb.background.end();
+            native.background.end();
         }
     }
 

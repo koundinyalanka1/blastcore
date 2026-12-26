@@ -48,27 +48,35 @@ def check_samples(core, trace):
         raise ValueError(f"audio clock disagrees with {trace}")
 
 
-def capture(summary, trace):
+def capture(summary, trace, window=0):
     with summary.open(encoding="utf-8-sig", newline="") as stream:
         cores = list(csv.DictReader(stream, delimiter="\t"))
     if [row["core"] for row in cores] != ["1", "2"]:
         raise ValueError(f"{summary} needs one row for each core")
     n = count(cores[0], "timed")
-    if not n or any(count(r, "timed") != n or count(r, "frames") != 2 * n for r in cores):
+    total = count(cores[0], "frames")
+    warm = total - n
+    if not n or warm not in (0, n) or any(
+            count(r, "timed") != n or count(r, "frames") != total for r in cores):
         raise ValueError(f"inconsistent frame counts in {summary}")
     with trace.open(encoding="utf-8-sig", newline="") as stream:
         rows = csv.DictReader(stream, delimiter="\t")
         sample_keys = ("warmup_samples", "frame_samples")
         present = set(sample_keys).intersection(rows.fieldnames or ())
-        if present and len(present) != len(sample_keys):
+        if not warm:
+            sample_keys = ("frame_samples",)
+        if (present or not warm) and present != set(sample_keys):
             raise ValueError(f"incomplete sample columns in {trace}")
         for core in cores:
             if present:
-                core["delivery"] = (array("I"), array("I"))
+                core["delivery"] = tuple(array("I") for _ in sample_keys)
             core["late"] = {"wall": set(), "cpu": set()}
             core["budget"] = 1000 / number(core, "target_fps", positive=True)
             core["totals"] = {"wall": 0.0, "cpu": 0.0}
-        for frame in range(n, 2 * n):
+            if window:
+                blocks = (n + window - 1) // window
+                core["windows"] = {key: [0.0] * blocks for key in ("wall", "cpu")}
+        for frame in range(warm, total):
             for core in cores:
                 row = next(rows, None)
                 if not row or row["core"] != core["core"] or count(row, "frame") != frame:
@@ -82,6 +90,8 @@ def capture(summary, trace):
                 for clock in ("wall", "cpu"):
                     cost = number(row, clock + "_ms")
                     core["totals"][clock] += cost
+                    if window:
+                        core["windows"][clock][(frame - warm) // window] += cost
                     if cost > core["budget"]:
                         core["late"][clock].add(frame)
         if next(rows, None) is not None:
@@ -107,7 +117,7 @@ def capture(summary, trace):
 
 
 def compare(first, second):
-    if any(first[k] != second[k] for k in ("timed", "target_fps", "sample_hz")):
+    if any(first[k] != second[k] for k in ("frames", "timed", "target_fps", "sample_hz")):
         raise ValueError("timing or run length changed between orders")
     hz = number(first, "sample_hz", positive=True)
     samples = [count(r, "samples") for r in (first, second)]
@@ -138,17 +148,41 @@ def compare(first, second):
     return result
 
 
-def audit(forward, first_rows, reverse, second_rows):
+def window_stats(clock, window, a, b, c, d):
+    # Combine equal stretches from the two orders by total elapsed time,
+    # including any shorter final stretch. Also count independent wins.
+    gains = []
+    both = 0
+    for x, y, u, v in zip(*(r["windows"][clock] for r in (a, b, c, d))):
+        if min(x + u, y + v) <= 0:
+            raise ValueError(f"empty {clock} time window")
+        gains.append(100 * ((y + v) / (x + u) - 1))
+        both += x < y and u < v
+    worst = min(gains)
+    start = int(a["frames"]) - int(a["timed"]) + gains.index(worst) * window
+    return dict(windows=len(gains), wins_both=both, combined_wins=sum(g > 0 for g in gains),
+                min_pct=round(worst, 5), worst_start=start)
+
+
+def audit(forward, first_rows, reverse, second_rows, window=0):
+    if window < 0:
+        raise ValueError("window must be nonnegative")
     if forward.samefile(reverse) or first_rows.samefile(second_rows):
         raise ValueError("use independent captures in opposite orders")
-    a, b = capture(forward, first_rows)
-    d, c = capture(reverse, second_rows)
+    a, b = capture(forward, first_rows, window)
+    d, c = capture(reverse, second_rows, window)
     candidate, reference = compare(a, c), compare(b, d)
     wins = {}
     for clock in ("wall", "cpu"):
+        if window:
+            candidate[clock]["blocks"] = window_stats(clock, window, a, b, c, d)
         wins[clock] = [x > y for x, y in zip(candidate[clock]["fps"], reference[clock]["fps"])]
+    ahead = all(wins["wall"])
+    if window:
+        blocks = candidate["wall"]["blocks"]
+        ahead &= blocks["wins_both"] == blocks["windows"]
     return dict(timed_per_order=int(a["timed"]), candidate=candidate, reference=reference,
-                wins=wins, ahead=all(wins["wall"]))
+                wins=wins, ahead=ahead)
 
 
 def main():
@@ -158,10 +192,12 @@ def main():
     parser.add_argument("reverse", type=Path, help="summary with the reference first")
     parser.add_argument("reverse_rows", type=Path, help="corresponding AV_ROWS file")
     parser.add_argument("--require-ahead", action="store_true",
-                        help="also fail unless the candidate leads in elapsed FPS in both orders")
+                        help="require elapsed FPS wins in both orders and every requested window")
+    parser.add_argument("--window", type=int, default=0,
+                        help="also compare consecutive blocks of this many timed frames")
     args = parser.parse_args()
     try:
-        result = audit(args.forward, args.forward_rows, args.reverse, args.reverse_rows)
+        result = audit(args.forward, args.forward_rows, args.reverse, args.reverse_rows, args.window)
     except (OSError, KeyError, TypeError, ValueError, csv.Error) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, allow_nan=False))

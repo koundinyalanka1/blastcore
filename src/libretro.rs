@@ -108,6 +108,8 @@ struct Session {
     packed: Vec<u32>,
     /// Output pixels when converting to RGB565 / 0RGB1555.
     video: Vec<u8>,
+    /// Only present during plain RGB565 output. Never included in a save state.
+    direct: Vec<u16>,
     /// Frames skipped in a row by frameskip.
     skipped: u16,
     /// Minimum audio latency to report from the next `retro_run`.
@@ -939,6 +941,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 max_height,
                 packed: Vec::new(),
                 video: Vec::new(),
+                direct: Vec::new(),
                 skipped: 0,
                 latency: Some(latency),
                 geometry: (0, 0, 0.0),
@@ -1471,13 +1474,29 @@ pub extern "C" fn retro_run() {
                                 .map_or((-1000, -1000), |(x, y)| (x + left as i16, y + top as i16));
                         }
                     }
+                    let direct = format == FORMAT_RGB565
+                        && !cfg!(target_arch = "arm")
+                        && !s.settings.lcd
+                        && !s.settings.gun_cursor
+                        && !s.settings.double_field
+                        && s.settings.ntsc == ntsc::Ntsc::Disabled;
                     let audio = if s.halted {
                         Vec::new()
                     } else {
                         s.cheats.apply_ram(&mut s.machine);
                         // A skipped frame is run but not drawn.
                         s.machine.set_draw(!skip);
-                        s.machine.run(pads, pointer)
+                        if direct && !skip {
+                            // The cropped origin can start partway into a scanline.
+                            // Keep a full final pitch readable from that origin.
+                            s.direct.resize(MAX_W * (crate::genesis::vdp::MAX_H + 1), 0);
+                            s.swap_direct();
+                        }
+                        let audio = s.machine.run(pads, pointer);
+                        if direct && !skip {
+                            s.swap_direct();
+                        }
+                        audio
                     };
                     if let Some(m) = &mut s.cd {
                         m.refresh(&s.machine);
@@ -1512,6 +1531,15 @@ pub extern "C" fn retro_run() {
                     let cursor = s.settings.gun_cursor && guns.iter().any(|g| g.aim.is_some());
                     let (video, pitch) = if skip {
                         (ptr::null(), output_w * bpp)
+                    } else if direct && !s.direct.is_empty() {
+                        let offset = match &s.machine {
+                            Machine::Ms(m) => {
+                                let (x, y, ..) = sms_view(m, &s.settings);
+                                y * MAX_W + x
+                            }
+                            Machine::Md(_) => 0,
+                        };
+                        (s.direct[offset..].as_ptr().cast(), MAX_W * 2)
                     } else {
                         let (src, st) = if s.settings.lcd {
                             ghost_into(source, stride, w, output_h, &mut s.lcd);
@@ -1635,6 +1663,14 @@ pub extern "C" fn retro_get_region() -> c_uint {
 }
 
 impl Session {
+    fn swap_direct(&mut self) {
+        let dest = match &mut self.machine {
+            Machine::Md(g) => &mut g.hw.vdp.direct,
+            Machine::Ms(m) => &mut m.hw.vdp.direct,
+        };
+        std::mem::swap(dest, &mut self.direct);
+    }
+
     fn serialized_size(&self) -> usize {
         self.state_size
             + if self.disks.is_some() {

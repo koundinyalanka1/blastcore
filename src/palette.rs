@@ -2,6 +2,129 @@
 //! indices 0..=63 with its backdrop at 0. The 8-bit VDPs also use 64 for
 //! the backdrop. Entries 0..=63 share their high byte (0xff or 0).
 
+/// The unfiltered libretro path can expand the VDP's tags directly
+/// into the negotiated 16-bit display buffer.
+#[cfg(feature = "libretro")]
+#[inline]
+pub(crate) fn rgb565(p: u32) -> u16 {
+    (((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f)) as u16
+}
+
+#[cfg(feature = "libretro")]
+#[inline]
+pub(crate) fn expand565<const COLORS: usize>(out: &mut [u16], tags: &[u8], lut: &[u16; 256]) {
+    assert_eq!(out.len(), tags.len());
+    #[cfg(target_arch = "x86_64")]
+    if COLORS == 16 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: the CPU supports SSSE3 and the lengths match.
+        unsafe { expand_tms565(out, tags, lut) };
+        return;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        use std::arch::aarch64::*;
+        debug_assert!(matches!(COLORS, 16 | 32 | 64 | 192));
+        debug_assert!(tags.iter().all(|&t| match COLORS {
+            16 => lut[t as usize] == lut[(t & 15) as usize],
+            32 => t < 32 || t == 64,
+            _ => (t as usize) < COLORS,
+        }));
+        let (blocks, tail) = out.as_chunks_mut::<16>();
+        let (src, rest) = tags.as_chunks::<16>();
+        // SAFETY: each table load reads 16 of the first 192 u16 entries.
+        // Each iteration reads 16 tags and writes 16 whole pixels.
+        // The byte loads and stores accept unaligned addresses.
+        unsafe {
+            let at = |i| vld2q_u8(lut.as_ptr().add(i).cast());
+            let a = at(0);
+            let b = at(16);
+            let c = at(32);
+            let d = at(48);
+            // Only shadow/highlight needs the other two banks. For
+            // smaller constant palettes these loads are compiled out.
+            let [e, f, g, h] = [64, 80, 96, 112].map(at);
+            let [i, j, k, l] = [128, 144, 160, 176].map(at);
+            let [lo, hi] = lut[64].to_le_bytes().map(|v| vdupq_n_u8(v));
+            for (dst, ids) in blocks.iter_mut().zip(src) {
+                let x = vld1q_u8(ids.as_ptr());
+                let pixels = match COLORS {
+                    16 => {
+                        let t = vandq_u8(x, vdupq_n_u8(15));
+                        uint8x16x2_t(vqtbl1q_u8(a.0, t), vqtbl1q_u8(a.1, t))
+                    }
+                    32 => uint8x16x2_t(
+                        vqtbx2q_u8(lo, uint8x16x2_t(a.0, b.0), x),
+                        vqtbx2q_u8(hi, uint8x16x2_t(a.1, b.1), x),
+                    ),
+                    192 => {
+                        let shadow = vsubq_u8(x, vdupq_n_u8(64));
+                        let highlight = vsubq_u8(x, vdupq_n_u8(128));
+                        let lo = vqtbl4q_u8(uint8x16x4_t(a.0, b.0, c.0, d.0), x);
+                        let hi = vqtbl4q_u8(uint8x16x4_t(a.1, b.1, c.1, d.1), x);
+                        let lo = vqtbx4q_u8(lo, uint8x16x4_t(e.0, f.0, g.0, h.0), shadow);
+                        let hi = vqtbx4q_u8(hi, uint8x16x4_t(e.1, f.1, g.1, h.1), shadow);
+                        uint8x16x2_t(
+                            vqtbx4q_u8(lo, uint8x16x4_t(i.0, j.0, k.0, l.0), highlight),
+                            vqtbx4q_u8(hi, uint8x16x4_t(i.1, j.1, k.1, l.1), highlight),
+                        )
+                    }
+                    _ => uint8x16x2_t(
+                        vqtbl4q_u8(uint8x16x4_t(a.0, b.0, c.0, d.0), x),
+                        vqtbl4q_u8(uint8x16x4_t(a.1, b.1, c.1, d.1), x),
+                    ),
+                };
+                vst2q_u8(dst.as_mut_ptr().cast(), pixels);
+            }
+        }
+        for (dst, &tag) in tail.iter_mut().zip(rest) {
+            *dst = lut[tag as usize];
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    for (dst, &tag) in out.iter_mut().zip(tags) {
+        *dst = lut[tag as usize];
+    }
+}
+
+/// Look up both bytes of a TMS colour in parallel. Tile, sprite and
+/// backdrop tags all address the same repeating 16-entry palette.
+#[cfg(all(feature = "libretro", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn expand_tms565(out: &mut [u16], tags: &[u8], lut: &[u16; 256]) {
+    use std::arch::x86_64::*;
+    let (blocks, tail) = out.as_chunks_mut::<16>();
+    let (src, rest) = tags.as_chunks::<16>();
+    // SAFETY: the two palette loads read the first 16 u16 entries.
+    // Each unaligned block access covers 16 tags or 8 of 16 pixels.
+    unsafe {
+        let pal = lut.as_ptr().cast::<__m128i>();
+        let order = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let a = _mm_shuffle_epi8(_mm_loadu_si128(pal), order);
+        let b = _mm_shuffle_epi8(_mm_loadu_si128(pal.add(1)), order);
+        let low = _mm_unpacklo_epi64(a, b);
+        let high = _mm_unpackhi_epi64(a, b);
+        for (dst, ids) in blocks.iter_mut().zip(src) {
+            let x = _mm_and_si128(_mm_loadu_si128(ids.as_ptr().cast()), _mm_set1_epi8(15));
+            let lo = _mm_shuffle_epi8(low, x);
+            let hi = _mm_shuffle_epi8(high, x);
+            let p = dst.as_mut_ptr().cast::<__m128i>();
+            _mm_storeu_si128(p, _mm_unpacklo_epi8(lo, hi));
+            _mm_storeu_si128(p.add(1), _mm_unpackhi_epi8(lo, hi));
+        }
+    }
+    for (dst, &tag) in tail.iter_mut().zip(rest) {
+        *dst = lut[tag as usize];
+    }
+}
+
 /// In TMS modes the sprite flag does not change the palette, and
 /// index 0 maps to the same backdrop as index 64.
 #[cfg(all(
@@ -314,4 +437,34 @@ fn sms_expansion_preserves_every_colour_and_backdrop() {
     expand_sms(&mut pixels[1..257], &indices, &lut);
     assert_eq!(pixels[1..257], indices.map(|x| lut[x as usize]));
     assert_eq!((pixels[0], pixels[257]), (0, 0));
+}
+
+#[cfg(all(test, feature = "libretro"))]
+#[test]
+fn direct_rgb565_handles_sprites_backdrop_and_partial_vectors() {
+    fn check<const N: usize>() {
+        let colors: [u32; 256] = std::array::from_fn(|i| {
+            let index = if N == 32 && i == 64 { 64 } else { i % N };
+            (index as u32).wrapping_mul(0x9e37_79b9)
+        });
+        let tags: [u8; 319] = std::array::from_fn(|i| match N {
+            16 => i as u8, // TMS sprite flags do not affect the low nibble.
+            32 if i % 33 == 32 => 64,
+            _ => (i % N) as u8,
+        });
+        let mut pixels = [0xbeef; 321];
+        expand565::<N>(&mut pixels[1..320], &tags, &colors.map(rgb565));
+        assert_eq!((pixels[0], pixels[320]), (0xbeef, 0xbeef));
+        for (&tag, &pixel) in tags.iter().zip(&pixels[1..]) {
+            let [b, g, r, _] = colors[tag as usize].to_le_bytes();
+            assert_eq!(
+                pixel,
+                (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3)
+            );
+        }
+    }
+    check::<16>();
+    check::<32>();
+    check::<64>();
+    check::<192>();
 }
