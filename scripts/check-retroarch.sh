@@ -1,23 +1,47 @@
 #!/usr/bin/env bash
 # Optional frontend check: run the core in RetroArch (headless under Xvfb) on
 # each system's authored content, then use RetroArch network commands to save
-# a state and load it back. Skips if RetroArch is absent.
+# a state and load it back. Optionally pass local cartridge paths. Set
+# BLASTCORE_LIBRETRO to test a packaged core and its adjacent .info file.
 set -euo pipefail
 . scripts/env.sh
 if ! command -v retroarch >/dev/null || ! command -v xvfb-run >/dev/null; then
+    if [[ -n ${BLASTCORE_LIBRETRO:-} || $# -gt 0 ]]; then
+        echo "Missing retroarch or xvfb-run" >&2
+        exit 1
+    fi
     echo "SKIP: retroarch or xvfb-run not found"
     exit 0
 fi
-export CARGO_TARGET_DIR="$PWD/target/retroarch-build"
-cargo +stable build --locked --offline --features libretro --release --lib
+if [[ -n ${BLASTCORE_LIBRETRO:-} ]]; then
+    library=$BLASTCORE_LIBRETRO
+    metadata=$(dirname "$library")/blastcore_libretro.info
+else
+    export CARGO_TARGET_DIR="$PWD/target/retroarch-build"
+    cargo +stable build --locked --offline --features libretro --release --lib
+    library="$CARGO_TARGET_DIR/release/libblastcore.$DYLIB"
+    metadata=packaging/blastcore_libretro.info
+fi
 out="$PWD/target/retroarch-check"
 rm -rf "$out"
 mkdir -p "$out"/{content,saves,states,cores,info}
 # Install the core with its info file, as a frontend would: RetroArch 1.18
 # treats a core that has no matching info file as having no save states.
 core="$out/cores/blastcore_libretro.$DYLIB"
-cp "$CARGO_TARGET_DIR/release/libblastcore.$DYLIB" "$core"
-cp packaging/blastcore_libretro.info "$out/info/"
+cp "$library" "$core"
+cp "$metadata" "$out/info/"
+# Use private copies and unique names. Never let the frontend write saves
+# beside a user's originals or conflate two games with the same basename.
+index=0
+for cart in "$@"; do
+    ext=${cart##*.}
+    case "${ext,,}" in
+        bin|gen|md|smd|sms|gg|sg|sc) ;;
+        *) echo "Expected a cartridge path" >&2; exit 2 ;;
+    esac
+    index=$((index + 1))
+    cp -- "$cart" "$out/content/cart$index.${ext,,}"
+done
 cp tests/roms/genesis_smoke.bin "$out/content/genesis.md"
 cp tests/roms/pico_smoke.bin "$out/content/pico.md"
 for sys in sms gg sg; do cp tests/roms/${sys}_smoke.bin "$out/content/$sys.$sys"; done

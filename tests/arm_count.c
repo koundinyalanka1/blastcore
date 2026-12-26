@@ -233,8 +233,10 @@ int main(int argc, char **argv) {
             }
             return 0;
         }
-        if (got != size || !retro_unserialize(state, got)) {
-            fprintf(stderr, "cannot load %s\n", argv[3]);
+        /* An older core may have written a different-sized state. As in
+         * RetroPal, let the reader validate the actual bytes on disk. */
+        if (!retro_unserialize(state, got)) {
+            fprintf(stderr, "cannot load %s (%zu bytes, current size %zu)\n", argv[3], got, size);
             return 2;
         }
         free(state);

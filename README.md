@@ -2,13 +2,20 @@
 
 A dependency-free Rust emulator of the Sega Mega Drive/Genesis, Sega CD, Pico, Master System, Game Gear and SG-1000. Genesis Plus GX is a behavioral reference; this is an independent implementation, not a port. Start with the [milestone roadmap](ROADMAP.md); [docs/SETUP.md](docs/SETUP.md) sets up macOS or Linux, and [AGENTS.md](AGENTS.md) summarizes how to continue the work.
 
-**Status: experimental playable Genesis libretro core.** `genesis::Genesis`
+## Get the libretro core
+
+Download a [GitHub release](https://github.com/koundinyalanka1/blastcore/releases)
+and follow [the installation guide](packaging/INSTALL.md). Release candidates
+include desktop RetroArch cores, Android libraries and an iOS XCFramework.
+RetroPal builds from a pinned commit. See the [release notes](packaging/RELEASE.md)
+for save compatibility and remaining qualification work.
+
+**Status — playable release candidate.** `genesis::Genesis`
 combines a 68000, Z80, VDP, YM2612, PSG, pads, SRAM, serial EEPROM, the SSF2
 mapper, the J-Cart and Virtua Racing's SVP chip. The libretro
 core outputs video, audio, input, SRAM and save states, and advertises
 RetroAchievements support. rcheevos maps its memory like Genesis Plus GX and
-awards an achievement offline. Compatibility with commercial games is not yet
-qualified. SG-1000, Master System and Game Gear (`src/sms/`) load by file
+awards an achievement offline. Commercial cartridge testing covers a limited sample. SG-1000, Master System and Game Gear (`src/sms/`) load by file
 extension; Pico cartridges are detected from the header (pen on the RetroPad
 pointer). Sega CD hardware (sub-CPU, gate array, PRG/word RAM, PCM) runs
 from the user's BIOS (`bios_CD_U.bin`, `_E` or `_J` in the frontend system

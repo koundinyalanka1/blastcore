@@ -403,6 +403,29 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-26 · First libretro release candidate (M12, M14)
+
+The shipping code at `68e8fd2` replaces the FM models used in the previous
+RetroPal pin `f84b280`. The new state sizes differ by −14 bytes for a Mega
+Drive sample and +26 bytes on the three 8-bit samples. The instruction-count
+host used to reject these before calling the reader. It now passes the actual
+length as RetroPal does. Building `tests/arm_count.c` with `-DHASH_AV` against
+both cores, saving at frame 60 and resuming for 10 frames passed once on each
+of the four systems. No core ABI or option changed.
+
+`BLASTCORE_LIBRETRO=<library> bash scripts/check-retroarch.sh <four cartridges>`
+on Linux with RetroArch 1.20.0, Xvfb, GL and null audio passed all 12 cases,
+including Sonic 2 (MD), Sonic Blast (SMS), Sonic Chaos (GG), Gulkave (SG),
+Pico and CD fixtures, and the disc 2 → 1 → 2 state check. The RetroPal native
+host also passed a Sonic 2 save, rewind and replay using its own callbacks.
+
+`scripts/package-libretro.py` stages an explicit file set. Desktop archives
+use a native C host to verify the version, extensions and all 25 entry points.
+Mobile archives reuse the output of `scripts/check-mobile.sh`. Candidate tags
+require baseline, Flutter, mobile and desktop jobs before publication. At
+this step cross-platform packages, live RetroAchievements, physical devices,
+and the Mac-only 3,154-file sweep were **not run**. Keep M12 open.
+
 ### 2026-12-26 · Any hack with a stale checksum runs
 
 Host: macOS 27.2 on Apple silicon, Rust 1.100. ROMs and results stay local.

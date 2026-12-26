@@ -1,0 +1,22 @@
+## Blastcore for RetroArch and RetroPal
+
+This is the first public release candidate. It includes the revised YM2612
+and YM2413 sound models, cartridge compatibility fixes and support for hacks
+that stop on a stale checksum. The separate diagnostic parity mode is disabled.
+
+- **RetroArch** — choose Windows x86-64, Linux x86-64 or arm64, or universal
+  macOS. Install both the library and the supplied core info file.
+- **Mobile developers** — Android libraries cover arm64-v8a, armeabi-v7a and
+  x86_64. The iOS XCFramework targets arm64 devices and simulators on iOS 15+.
+  RetroPal builds its signed packages from a pinned source revision.
+- **Upgrades** — back up saves before updating. Mega Drive states now use
+  format 20 and Master System states use format 14. Older builds cannot read
+  the new formats. Use the same core build on every netplay peer.
+
+See INSTALL.md in each archive for setup and SHA256SUMS for integrity checks.
+Supply your own games. Sega CD requires a BIOS. CHD and 32X are unsupported.
+
+**Qualification limits** — real cartridge coverage includes Mega Drive, Master
+System, Game Gear and SG-1000. Pico and Sega CD were exercised with project
+fixtures. Offline RetroAchievements checks do not establish a live award.
+Physical phone and TV qualification and live achievements remain open.

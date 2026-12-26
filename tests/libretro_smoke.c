@@ -9,7 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 typedef bool (*environment_cb)(unsigned, void *);
 typedef void (*video_cb)(const void *, unsigned, unsigned, size_t);
@@ -101,17 +106,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s core.so tests/roms/genesis_smoke.bin\n", argv[0]);
         return EXIT_FAILURE;
     }
+#ifdef _WIN32
+    HMODULE library = LoadLibraryA(argv[1]);
+    if (!library) { fprintf(stderr, "LoadLibrary: %lu\n", GetLastError()); return EXIT_FAILURE; }
+#define LOOKUP(name) FARPROC symbol = GetProcAddress(library, name)
+#else
     void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) { fprintf(stderr, "dlopen: %s\n", dlerror()); return EXIT_FAILURE; }
+#define LOOKUP(name) void *symbol = dlsym(library, name)
+#endif
     unsigned resolved = 0;
 #define RESOLVE(ret, name, args) do { \
-        void *symbol = dlsym(library, #name); \
+        LOOKUP(#name); \
         if (!symbol) { fprintf(stderr, "Missing %s\n", #name); return EXIT_FAILURE; } \
         memcpy(&api.name, &symbol, sizeof(symbol)); \
         ++resolved; \
     } while (0);
     API_FUNCTIONS(RESOLVE)
 #undef RESOLVE
+#undef LOOKUP
     REQUIRE(resolved == 25 && api.retro_api_version() == 1);
 
     static uint8_t rom[1 << 20];
@@ -124,6 +137,10 @@ int main(int argc, char **argv) {
     struct system_info info;
     api.retro_get_system_info(&info);
     CHECK(strcmp(info.library_name, "Blastcore") == 0 && !info.need_fullpath);
+    const char *version = getenv("EXPECTED_CORE_VERSION");
+    if (version) CHECK(info.library_version && strcmp(info.library_version, version) == 0);
+    const char *extensions = getenv("EXPECTED_CORE_EXTENSIONS");
+    if (extensions) CHECK(info.valid_extensions && strcmp(info.valid_extensions, extensions) == 0);
     CHECK(info.valid_extensions != NULL && strstr(info.valid_extensions, "m3u") != NULL);
     api.retro_set_environment(environment);
     api.retro_set_video_refresh(video);
@@ -184,7 +201,11 @@ int main(int argc, char **argv) {
     api.retro_unload_game();
     api.retro_deinit();
     free(state); free(ram_after);
+#ifdef _WIN32
+    CHECK(FreeLibrary(library));
+#else
     CHECK(dlclose(library) == 0);
+#endif
     if (failures) { fprintf(stderr, "%u libretro checks failed\n", failures); return EXIT_FAILURE; }
     printf("PASS: 25 symbols; smoke ROM video/audio/input/RAM/SRAM/save state through the C ABI; "
            "achievements advertised.\n");
