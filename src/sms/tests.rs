@@ -675,6 +675,78 @@ fn psg_mix_has_gpgx_level_and_no_dc() {
     assert!(mean.abs() < 50, "mean {mean}");
 }
 
+/// GPGX moves a level written between two PSG ticks to the next one, which
+/// swallows a short pulse and stretches or trims the others.
+#[test]
+fn a_psg_level_sounds_from_the_clock_of_its_write() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    m.hw.instr = (0, true); // the writes come in the first clock
+    for v in [0x8f, 0x3f] {
+        m.hw.psg.write(v); // tone 0 at the lowest pitch, still silent
+    }
+    for (clocks, volume) in [(16 * 40 + 4, 0x90), (8, 0x9f)] {
+        m.hw.audio_write = Some(AudioWrite::Psg(volume));
+        m.sound_write(clocks, 0, 1, 0);
+    }
+    m.clock_audio(SAMPLE_CYCLES * 40);
+    let heard = m.audio.iter().any(|&s| s != 0);
+    assert_eq!(heard, !cfg!(feature = "gpgx-parity"));
+}
+
+/// GPGX mutes the FM sound back to the last write to the chip.
+#[test]
+fn an_fm_mute_spares_the_sound_before_it() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    m.set_fm(Some(true));
+    m.hp.bypass = true;
+    m.hw.audio_control = 1;
+    for (reg, value) in [(0x30, 0x30), (0x10, 0x80), (0x20, 0x19)] {
+        m.hw.fm.set(reg, value);
+    }
+    m.clock_audio(SAMPLE_CYCLES * 400);
+    m.audio.clear();
+    m.hw.instr = (0, true); // the write comes in the first clock
+    m.hw.audio_write = Some(AudioWrite::Control(0));
+    m.sound_write(SAMPLE_CYCLES * 400, 0, 1, 0);
+    m.clock_audio(SAMPLE_CYCLES * 400);
+    let heard: Vec<bool> = m
+        .audio
+        .chunks(80)
+        .map(|part| part.iter().any(|&s| s != 0))
+        .collect();
+    // The filters hold the sound back by a few samples.
+    assert_eq!(heard.len(), 20);
+    assert!(heard[..10].iter().all(|&h| h), "{heard:?}");
+    assert!(heard[11..].iter().all(|&h| !h), "{heard:?}");
+}
+
+/// GPGX drops what its FM chip ran past the end of a frame for a write in the
+/// frame's last instruction, but the chip has moved on.
+#[test]
+fn the_fm_chip_keeps_time_across_frames() {
+    let mut rom = vec![0; 0x8000];
+    // DI / LD A,$30 / loop: OUT ($F0),A / OUT ($F1),A / JR loop
+    rom[..9].copy_from_slice(&[0xf3, 0x3e, 0x30, 0xd3, 0xf0, 0xd3, 0xf1, 0x18, 0xfa]);
+    let mut m = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    m.set_fm(Some(true));
+    let clocks = |m: &Sms| {
+        let mut w = StateWriter::new();
+        m.hw.fm.save(&mut w);
+        // After the 64 registers, their length and the address.
+        let samples = u32::from_le_bytes(w.buf[69..73].try_into().unwrap());
+        u64::from(samples) * 72 + u64::from(m.hw.fm_cycles)
+    };
+    run(&mut m, 2);
+    let start = (clocks(&m), m.z80.cycles);
+    run(&mut m, 60);
+    let (fm, cpu) = (clocks(&m) - start.0, m.z80.cycles - start.1);
+    if cfg!(feature = "gpgx-parity") {
+        assert!((cpu + 4..cpu + 60 * 6 * 4).contains(&fm), "{fm} {cpu}");
+    } else {
+        assert_eq!(fm, cpu);
+    }
+}
+
 #[test]
 fn psg_tones_have_gpgx_treble() {
     use crate::chips::treble::{GPGX_PSG_TONES, tone_amplitude};
@@ -706,14 +778,11 @@ fn fm_tones_have_gpgx_treble_and_damaged_mix_state_is_rejected() {
     m.set_fm(Some(true));
     m.hw.audio_control = 1;
     for (i, v) in [0x21, 0x23, 0x3f, 0, 0, 0xf0, 0, 0].into_iter().enumerate() {
-        m.hw.fm.address = i as u8;
-        m.hw.fm.write(v);
+        m.hw.fm.set(i as u8, v);
     }
     for (fnum, want) in [(14, 4079.9), (220, 3211.4), (439, 2182.8)] {
-        m.hw.fm.address = 0x10;
-        m.hw.fm.write(fnum as u8);
-        m.hw.fm.address = 0x20;
-        m.hw.fm.write(0x1e | (fnum >> 8) as u8);
+        m.hw.fm.set(0x10, fnum as u8);
+        m.hw.fm.set(0x20, 0x1e | (fnum >> 8) as u8);
         m.audio.clear();
         m.clock_audio(SAMPLE_CYCLES * 12_000);
         let left: Vec<f64> = m
@@ -735,6 +804,43 @@ fn fm_tones_have_gpgx_treble_and_damaged_mix_state_is_rejected() {
     assert_eq!(m.save_state(), good);
 }
 
+/// The state of `m`, with the FM chip as versions before 14 stored it.
+fn state_with_old_fm(m: &Sms) -> Vec<u8> {
+    let (mut new, mut old) = (StateWriter::new(), StateWriter::new());
+    m.hw.fm.save(&mut new);
+    m.hw.fm.save_v13(&mut old);
+    let mut state = m.save_state();
+    let at = state
+        .windows(new.buf.len())
+        .position(|w| w == new.buf.as_slice())
+        .expect("FM bytes in the state");
+    state.splice(at..at + new.buf.len(), old.buf);
+    state
+}
+
+#[test]
+fn state_of_version_13_loads_with_its_fm_layout() {
+    let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    m.set_fm(Some(true));
+    m.hw.audio_control = 1;
+    for (reg, value) in [(0x33, 0x10), (0x13, 0xa3), (0x23, 0x19)] {
+        m.hw.fm.set(reg, value);
+    }
+    run(&mut m, 2);
+    let mut old = state_with_old_fm(&m);
+    let mut n = Sms::new(Model::MasterSystem, SMS, false).unwrap();
+    n.set_fm(Some(true));
+    assert!(!n.load_state(&old), "a version 14 state has another layout");
+    old[7] = 13;
+    assert!(n.load_state(&old));
+    m.audio.clear();
+    for m in [&mut m, &mut n] {
+        run(m, 2);
+    }
+    assert!(m.audio.iter().any(|&s| s != 0));
+    assert_eq!(m.audio, n.audio);
+}
+
 #[test]
 fn state_of_version_12_loads_without_the_treble_filter() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
@@ -743,7 +849,7 @@ fn state_of_version_12_loads_without_the_treble_filter() {
         m.hw.psg.write(v); // a tone, so the filter has a history
     }
     run(&mut m, 2);
-    let mut old = m.save_state();
+    let mut old = state_with_old_fm(&m);
     old.truncate(old.len() - (treble::TAPS - 1) * 8 - (treble::DELAY * 8 + 1));
     old[7] = 13;
     let mut n = Sms::new(Model::MasterSystem, SMS, false).unwrap();
@@ -764,7 +870,7 @@ fn state_of_version_12_loads_without_the_treble_filter() {
 fn state_of_version_7_loads_without_the_output_filter() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     run(&mut m, 3);
-    let mut old = m.save_state();
+    let mut old = state_with_old_fm(&m);
     // Strip the 2-byte Z80 MEMPTR now inside Z80::save().
     let mut z = StateWriter::new();
     m.z80.save(&mut z);
@@ -806,7 +912,7 @@ fn state_of_version_7_loads_without_the_output_filter() {
     );
     // Versions 6-8 keep a first-frame flag before the frame count and FM.
     let mut fm = StateWriter::new();
-    m.hw.fm.save(&mut fm);
+    m.hw.fm.save_v13(&mut fm);
     let at = old.len() - fm.buf.len() - 6 - 8;
     old.insert(at, 0);
     old[7] = 7;
@@ -825,6 +931,7 @@ fn cart(console: Console, board: Board) -> carts::Cart {
         fm: false,
         glasses: false,
         device: None,
+        high_ix: false,
     }
 }
 
@@ -1198,6 +1305,25 @@ fn sg1000_cartridge_ram_and_console_ram_sizes() {
     assert_eq!(m.hw.vdp.view(), (0, 0, 256, 192));
 }
 
+/// The SG-1000 II cartridges in the database run on clones of the SG-1000
+/// (Q*bert on the Othello Multivision), so they keep its discrete SN76489AN.
+#[test]
+fn every_sg1000_console_has_the_discrete_psg() {
+    let consoles = [Console::Sg1000, Console::Sg1000II, Console::Sg1000IIRam];
+    for (n, console) in consoles.into_iter().enumerate() {
+        let m = with(Model::Sg1000, SG, cart(console, Board::NoMapper));
+        // GPGX has the integrated chip in every console but the SG-1000.
+        let discrete = n == 0 || !cfg!(feature = "gpgx-parity");
+        assert_eq!(m.hw.psg.discrete, discrete, "{console:?}");
+    }
+    let sms = with(
+        Model::MasterSystem,
+        SMS,
+        cart(Console::MasterSystem, Board::Sega),
+    );
+    assert!(!sms.hw.psg.discrete);
+}
+
 #[test]
 fn roms_without_a_mapper_mirror_like_gpgx() {
     // Each byte holds its 1 KiB page number.
@@ -1260,6 +1386,14 @@ fn game_gear_runs_sms_mode_cartridges_like_a_master_system() {
     m.hw.buttons[0] = 0;
     run(&mut m, 1);
     assert_eq!(m.hw.ram[3], 1, "Start is Pause");
+}
+
+#[test]
+fn a_loader_that_needs_a_high_ix_gets_it_at_power_on() {
+    let mut c = cart(Console::GameGear, Board::Sega);
+    assert_eq!(with(Model::GameGear, SMS, c).z80.ix, 0);
+    c.high_ix = true;
+    assert_eq!(with(Model::GameGear, SMS, c).z80.ix, 0xffff);
 }
 
 #[test]
@@ -1767,6 +1901,30 @@ fn a_status_read_on_the_line_boundary_cancels_the_line_interrupt() {
         m.hw.ram[0] = 0;
         m.run_frame();
         assert_eq!(m.hw.ram[0], taken as u8, "first instruction {first:02x?}");
+    }
+}
+
+/// A Game Gear loop polling START reads the frame's pads from its first
+/// instruction on. GPGX runs that instruction ahead of the frame's input when
+/// a line interrupt falls exactly on the frame's start (Super Smash T.V.).
+#[test]
+fn the_first_instruction_of_a_frame_reads_its_pads() {
+    let parity = cfg!(feature = "gpgx-parity");
+    // $0000: IN A,($00); $0002: LD ($C000),A; $0005: JR $0005.
+    let mut rom = vec![0u8; 0x8000];
+    rom[..7].copy_from_slice(&[0xdb, 0x00, 0x32, 0x00, 0xc0, 0x18, 0xfe]);
+    for (hint, late) in [(false, false), (true, parity)] {
+        let mut m = Sms::new(Model::GameGear, &rom, false).unwrap();
+        // The line counter is 0, so it underflows on the frame's first line.
+        let v = &mut m.hw.vdp;
+        (v.regs[0], v.regs[1], v.regs[10]) = (4 | (u8::from(hint) << 4), 0x40, 0);
+        let total = v.total_lines();
+        v.start_line(total - 1, false);
+        m.debt = 0;
+        (m.z80.pc, m.z80.iff1) = (0, false);
+        m.hw.buttons[0] = button::START;
+        m.run_frame();
+        assert_eq!(m.hw.ram[0] & 0x80 != 0, late, "line interrupt {hint}");
     }
 }
 

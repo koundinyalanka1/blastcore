@@ -14,10 +14,10 @@
 //! opcode fetches and the cycle count ([`Z80::repeats`]), every later pass
 //! repeats it in the same time, up to the call's target or the first pass
 //! that would read a new status (`Hw::ym_status_change`). The loop then
-//! advances the clock, R and the cycle count over those passes and runs the
-//! rest as usual; a status read only brings the YM2612 up to date, which its
-//! next access does as well. A counted delay changes its counter, so it has
-//! a check of its own ([`Z80::delay_passes`]). The Z80 reports the
+//! advances the clock, R and the cycle count over those passes, makes their
+//! last reads of the YM2612, which leave it as all of them would, and runs
+//! the rest as usual. A counted delay changes its counter, so it has a check
+//! of its own ([`Z80::delay_passes`]). The Z80 reports the
 //! instructions a pass can end with, a short jump back or a step spent
 //! halted ([`Z80Bus::jumped_back`]), and the pass being checked runs on a
 //! bus of its own that notes what it does ([`PassBus`]), so the other
@@ -93,8 +93,9 @@ impl Rejected {
 /// What the pass being checked did that can rule it out.
 struct PassLog {
     /// An access with an effect but a Z80 RAM write, a read of the VDP or
-    /// of 68000 memory, a read of a new YM2612 status, an access to R or
-    /// more changed bytes than `WRITES`.
+    /// of 68000 memory, a read of a new YM2612 status or of what its other
+    /// ports still have of the last, an access to R or more changed bytes
+    /// than `WRITES`.
     touched: bool,
     /// The Z80 RAM bytes the pass changed, as offsets, with their values
     /// before it: the first `changed`.
@@ -103,6 +104,8 @@ struct PassLog {
     /// The YM2612 status the pass read and the frame master clock of its
     /// latest read.
     polled: Option<(u8, u32)>,
+    /// Its latest read of another YM2612 port, with that port.
+    other: Option<(u8, u32)>,
 }
 
 impl PassLog {
@@ -112,6 +115,7 @@ impl PassLog {
             writes: [(0, 0); WRITES],
             changed: 0,
             polled: None,
+            other: None,
         }
     }
 
@@ -135,13 +139,25 @@ impl PassLog {
             .all(|&(a, v)| zram[a as usize] == v)
     }
 
-    /// A YM2612 status read of `v` at frame master clock `t`.
-    fn poll(&mut self, v: u8, t: u32) {
+    /// A read of `v` from YM2612 port `port` at frame master clock `t`.
+    fn read_ym(&mut self, port: u8, v: u8, t: u32) {
+        if port != 0 {
+            // The last status read, until it fades.
+            self.touched |= v != 0;
+            self.other = Some((port, t));
+            return;
+        }
         match self.polled {
             Some((first, _)) if first != v => self.touched = true,
             Some((first, _)) => self.polled = Some((first, t)),
             None => self.polled = Some((v, t)),
         }
+    }
+
+    /// The pass's last reads of the YM2612: each port with its time.
+    fn ym_reads(&self) -> impl Iterator<Item = (u8, u32)> {
+        let polled = self.polled.map(|(_, t)| (0, t));
+        polled.into_iter().chain(self.other)
     }
 }
 
@@ -202,8 +218,8 @@ impl PassBus<'_> {
         if a <= 0x7eff {
             let t = self.hw.ym_time(true);
             let v = self.hw.z80_area_read(a as u32, true);
-            if a < 0x6000 && a & 3 == 0 {
-                self.log.poll(v, t);
+            if a < 0x6000 {
+                self.log.read_ym((a & 3) as u8, v, t);
             }
             return v;
         }
@@ -351,6 +367,9 @@ impl ZLoop {
                     if n > 0 {
                         let m1 = cpu.r.wrapping_sub(self.start.r);
                         cpu.repeat_passes(n, m1, cpu.cycles - self.start.cycles);
+                        for (port, at) in log.ym_reads() {
+                            hw.read_ym(port, at + n * pass);
+                        }
                         self.count_skip();
                     }
                     return t + n * pass - mclk;

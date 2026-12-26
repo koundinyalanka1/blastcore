@@ -469,6 +469,35 @@ fn audio_mix_has_gpgx_levels_and_no_dc() {
     assert!(mean.abs() < 50, "mean {mean}");
 }
 
+/// `g`'s state as version 19 had it: the YM2612 between two whole samples,
+/// with its registers apart and BUSY for `busy` master clocks from there on.
+fn state_of_version_19(g: &mut Genesis, busy: u32) -> Vec<u8> {
+    g.hw.end_ym_samples(1);
+    g.hw.ym.flush();
+    let mut state = g.save_state();
+    state[7] = 0x13;
+    let start = g.hw.snd.ym_next - YM_DIV;
+    let written = |write: &mut dyn FnMut(&mut StateWriter)| {
+        let mut w = StateWriter::new();
+        write(&mut w);
+        w.buf
+    };
+    let mut clocks = [g.cpu_mclk, g.z80_mclk, g.hw.snd.ym_next, g.hw.snd.psg_next];
+    let new_clocks = written(&mut |w| clocks.iter().for_each(|&v| w.u32(v)));
+    clocks[2] = start;
+    let old_clocks = written(&mut |w| clocks.iter().for_each(|&v| w.u32(v)));
+    let new_ym = written(&mut |w| g.hw.ym.save(w));
+    let old_ym = written(&mut |w| {
+        g.hw.ym.save_old(w, 19);
+        w.u32(start + busy);
+    });
+    for (new, old) in [(new_ym, old_ym), (new_clocks, old_clocks)] {
+        let at = state.windows(new.len()).position(|w| w == new).unwrap();
+        state.splice(at..at + new.len(), old);
+    }
+    state
+}
+
 #[test]
 fn state_of_version_18_loads_without_the_treble_filter() {
     let mut g = Genesis::new(SMOKE, None).unwrap();
@@ -486,11 +515,11 @@ fn state_of_version_18_loads_without_the_treble_filter() {
     };
     let fresh = Genesis::new(SMOKE, None).unwrap();
     assert_ne!(bytes(&g), bytes(&fresh));
-    let mut old = g.save_state();
+    let mut old = state_of_version_19(&mut g, 10 * YM_CLK);
     // The filter's history and the CD delay sit just before the sound clock's
     // state.
     let mut snd = StateWriter::new();
-    g.hw.snd.save(&mut snd);
+    g.hw.snd.save(&g.hw.ym.out, &mut snd);
     let len = bytes(&g).len();
     let at = old.len() - snd.buf.len() - len;
     old.drain(at..at + len);
@@ -500,6 +529,8 @@ fn state_of_version_18_loads_without_the_treble_filter() {
     assert!(h.load_state(&old));
     assert_eq!(h.hw.ram, g.hw.ram);
     assert_eq!(bytes(&h), bytes(&fresh));
+    assert_eq!(h.hw.snd.ym_next, g.hw.snd.ym_next);
+    assert_eq!((h.hw.ym.read(9, 0), h.hw.ym.read(10, 0)), (0x80, 0));
 }
 
 #[test]
@@ -646,10 +677,30 @@ fn batched_sound_matches_scanline_mixing_at_bus_boundaries() {
     }
 }
 
+/// Register 1 bit 3 gives 240 lines at 60 Hz too, as in GPGX.
+#[test]
+fn a_picture_has_240_lines_at_both_rates() {
+    for pal in [false, true] {
+        let mut g = Genesis::new(SMOKE, Some((true, pal))).unwrap();
+        g.run_frame();
+        g.run_frame();
+        assert_eq!(g.hw.vdp.height, 224);
+        let vblanks = ram_word(&g, 0);
+        g.hw.vdp.regs[1] |= 8;
+        for _ in 0..3 {
+            g.run_frame();
+        }
+        assert_eq!(g.hw.vdp.height, 240);
+        assert_eq!(g.hw.vdp.total_lines(), if pal { 313 } else { 262 });
+        assert_eq!(ram_word(&g, 0), vblanks + 3, "one VBlank interrupt a frame");
+    }
+}
+
 #[test]
 fn sound_chips_run_to_each_access() {
-    // A DAC stream written twice a line keeps both values, and a YM2612
-    // write takes effect at the sample that starts at or after it.
+    // A DAC stream written twice a line keeps both values, and a level
+    // sounds from the first sample on whose DAC slot (cycles 4 to 7) it
+    // comes before.
     let mut g = Genesis::new(SMOKE, None).unwrap();
     g.hp.bypass = true;
     g.hw.snd = SoundClock::new();
@@ -661,8 +712,8 @@ fn sound_chips_run_to_each_access() {
     };
     ym(&mut g, 0, 0x2b, 0x80); // DAC on
     ym(&mut g, 0, 0x2a, 0xff);
-    ym(&mut g, 2 * YM_DIV + 5, 0x2a, 0x00); // during sample 2: from sample 3
-    ym(&mut g, 4 * YM_DIV, 0x2a, 0xff); // at sample 4's start: from sample 4
+    ym(&mut g, 2 * YM_DIV + 5, 0x2a, 0x00); // from sample 2
+    ym(&mut g, 4 * YM_DIV + 7 * YM_CLK, 0x2a, 0xff); // from sample 5
     let delay = MIX_DELAY as u32;
     g.mix_audio((delay + 6) * YM_DIV);
     let left: Vec<i16> = g.audio.iter().step_by(2).copied().collect();
@@ -671,7 +722,7 @@ fn sound_chips_run_to_each_access() {
     let lo = 32 * (((-128 * 64) >> 5) - 3) + 20 * 32;
     assert_eq!(
         &left[delay as usize..delay as usize + 6],
-        [hi, hi, hi, lo, hi, hi]
+        [hi, hi, lo, lo, lo, hi]
     );
     // A PSG write from the 68000 first runs the PSG ticks before it.
     g.hw.line_cycle = (delay + 8) * YM_DIV;
@@ -705,6 +756,104 @@ fn region_overrides_and_sram_write_protect_follow_gpgx() {
     );
     cart.write_reg(0xa1_30f1, 0x00); // disable SRAM
     assert!(!cart.sram_enabled);
+}
+
+/// Dumps whose region letter was changed to U, and programs that run on one
+/// console only, start on the console they accept.
+#[test]
+fn altered_region_fields_are_restored() {
+    let parity = cfg!(feature = "gpgx-parity");
+    let console = |(chk, sum), field: &[u8; 4]| {
+        let mut rom = vec![0u8; 0x4000];
+        rom[0x1f0..0x1f4].copy_from_slice(field);
+        let g = Genesis::new(&with_checksums(rom, chk, sum, 0x300), None).unwrap();
+        let header = g.hw.cart.read8(0x1f0);
+        (header, g.hw.io.export, g.pal(), g.hw.io.version() & 15)
+    };
+    for (sums, right, export, pal) in [
+        ((0xf418, 0xf418), b'E', true, true),   // The Chaos Engine
+        ((0x77ae, 0xa95f), b'J', false, false), // Monster World IV [T+Eng]
+        ((0x4184, 0x4184), b'E', true, false),  // Blades of Vengeance: EJU
+    ] {
+        let want = if parity {
+            (b'U', true, false, 0)
+        } else {
+            (right, export, pal, 0)
+        };
+        assert_eq!(console(sums, b"UJE "), want, "{sums:04X?}");
+    }
+    // A cartridge that shares only one of the two sums keeps its field.
+    assert_eq!(console((0xf418, 1), b"U   "), (b'U', true, false, 0));
+    // Demolition Man (Beta) wants a console with a boot ROM.
+    let version = u8::from(!parity);
+    let beta = console((0xef34, 0xef34), b"U   ");
+    assert_eq!(beta, (b'U', true, false, version));
+}
+
+/// The mapper takes its bit from D0-D7. Premier Manager writes the byte 0 to
+/// $A130F0 before it uses its backup RAM and $FF after, so an even byte must
+/// not switch the RAM (GPGX, and the parity build with it, loses the saves).
+#[test]
+fn a_byte_written_to_an_even_mapper_address_does_not_switch_backup_ram() {
+    let rom = rom_with_header(0x2_0000, b"GM 00000000-00", b"PLAIN");
+    let mut g = Genesis::new(&rom, None).unwrap();
+    let mut bus = main_bus(&mut g);
+    bus.write8(0xa1_30f0, 0);
+    bus.write8(0x20_0001, 0x5a);
+    let kept = !cfg!(feature = "gpgx-parity");
+    assert_eq!(bus.read8(0x20_0001) == 0x5a, kept);
+    // A word has the bit on D0, whatever the address.
+    bus.write16(0xa1_30f0, 1);
+    bus.write8(0x20_0001, 0x5a);
+    assert_eq!(bus.read8(0x20_0001), 0x5a);
+    bus.write16(0xa1_30f0, 0);
+    assert_ne!(bus.read8(0x20_0001), 0x5a);
+}
+
+/// Mode 4 ignores the registers above 10. A program that sets some of them
+/// before it chooses a mode is heard all the same, because the boot ROM leaves
+/// the VDP in mode 5 (Flavio's DMA Test, FMLITE; GPGX starts in mode 4).
+#[test]
+fn registers_above_10_are_open_until_register_1_is_written() {
+    let mut g = Genesis::new(SMOKE, None).unwrap();
+    let vdp = &mut g.hw.vdp;
+    vdp.write_ctrl(0x8f02, 0);
+    assert_eq!(vdp.regs[15] == 2, !cfg!(feature = "gpgx-parity"));
+    vdp.write_ctrl(0x8104, 0); // Mode 5.
+    vdp.write_ctrl(0x8f04, 0);
+    assert_eq!(vdp.regs[15], 4);
+    vdp.write_ctrl(0x8100, 0); // Mode 4.
+    vdp.write_ctrl(0x8f06, 0);
+    assert_eq!(vdp.regs[15], 4);
+}
+
+/// Many games add themselves up and stop if the header has another sum. A
+/// known dump with an old one gets its own; every other keeps the header it has,
+/// since some need the wrong sum (five dumps had their game's test reversed).
+#[test]
+fn a_known_dump_gets_the_checksum_its_game_looks_for() {
+    let header = |chk, sum| {
+        let g = Genesis::new(&with_checksums(vec![0; 0x4000], chk, sum, 0x300), None).unwrap();
+        u16::from_be_bytes([g.hw.cart.read8(0x18e), g.hw.cart.read8(0x18f)])
+    };
+    let parity = cfg!(feature = "gpgx-parity");
+    let thunder_force_3 = if parity { 0x4a20 } else { 0x0678 };
+    assert_eq!(header(0x4a20, 0x0678), thunder_force_3);
+    assert_eq!(header(0x4a20, 0x0679), 0x4a20);
+    assert_eq!(header(0xb7e0, 0x3432), 0xb7e0); // Flicky [p1]
+}
+
+/// A '6' in the header's I/O field asks for a 6-button pad. Without a header
+/// it is part of something else, and the pad gets three buttons.
+#[test]
+fn only_a_header_asks_for_a_six_button_pad() {
+    let mut rom = rom_with_header(0x4000, b"GM 00000000-00", b"PADS");
+    assert!(!Genesis::new(&rom, None).unwrap().hw.io.six_default);
+    rom[0x190..0x192].copy_from_slice(b"J6");
+    assert!(Genesis::new(&rom, None).unwrap().hw.io.six_default);
+    rom[0x100..0x110].fill(0x4e);
+    let parity = cfg!(feature = "gpgx-parity");
+    assert_eq!(Genesis::new(&rom, None).unwrap().hw.io.six_default, parity);
 }
 
 #[test]
@@ -1645,18 +1794,14 @@ fn z80_psg_write_applies_68k_bus_access_wait_before_ticking_psg() {
 }
 
 #[test]
-fn only_a_ym2612_data_write_brings_the_chip_up_to_date() {
-    // Nikkan Sports Pro Yakyuu Van's driver writes the address of register
-    // $27 just past the frame end; rendering there would slip a sample.
-    let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
-    g.hw.frame_mclk = 0;
-    g.hw.snd.ym_next = 0;
-    g.hw.snd.ym_out.clear();
-    g.hw.z80_cycle = 2 * YM_DIV + 1;
-    ZBus(&mut g.hw).write(0x4000, 0x27);
-    assert_eq!((g.hw.snd.ym_next, g.hw.snd.ym_out.len()), (0, 0));
-    ZBus(&mut g.hw).write(0x4001, 0x00);
-    assert_eq!((g.hw.snd.ym_next, g.hw.snd.ym_out.len()), (3 * YM_DIV, 3));
+fn a_ym2612_reset_begins_a_sample() {
+    // The one cut short is one of the output's if most of it is over.
+    for (cycles, samples) in [(0, 3), (12, 3), (13, 4), (23, 4)] {
+        let mut g = Genesis::new(SMOKE, None).unwrap();
+        let t = 3 * YM_DIV + cycles * YM_CLK;
+        g.hw.reset_ym(t);
+        assert_eq!((g.hw.snd.ym_next, g.hw.ym.out.len()), (t + YM_DIV, samples));
+    }
 }
 
 #[test]
@@ -1669,11 +1814,11 @@ fn mixer_keeps_unpaired_samples_in_order_at_either_clock_boundary() {
     single.audio.clear();
     for (fm, psg) in [(0, 3), (5, 0), (216, 218), (219, 217), (0, 2)] {
         let samples = |n: i32| (0..n).map(|i| (i * 37, -i * 3));
-        g.hw.snd.ym_out.extend(samples(fm));
+        g.hw.ym.out.extend(samples(fm));
         g.hw.snd.psg_out.extend(samples(psg));
         g.mix_audio(0);
         for v in samples(fm) {
-            single.hw.snd.ym_out.push(v);
+            single.hw.ym.out.push(v);
             single.mix_audio(0);
         }
         for v in samples(psg) {
@@ -1681,7 +1826,7 @@ fn mixer_keeps_unpaired_samples_in_order_at_either_clock_boundary() {
             single.mix_audio(0);
         }
         assert_eq!(g.audio, single.audio);
-        assert_eq!(g.hw.snd.ym_out, single.hw.snd.ym_out);
+        assert_eq!(g.hw.ym.out, single.hw.ym.out);
         assert_eq!(g.hw.snd.psg_out, single.hw.snd.psg_out);
         assert!(g.save_state() == single.save_state());
     }
@@ -1689,24 +1834,28 @@ fn mixer_keeps_unpaired_samples_in_order_at_either_clock_boundary() {
 
 #[test]
 fn dac_writes_split_constant_samples_at_the_exact_master_clock() {
-    let edge = 16 * YM_DIV;
-    for (time, before) in [(edge - 1, 16), (edge, 16), (edge + 1, 17)] {
+    // The DAC has cycles 4 to 7 of a sample. A write up to the start of
+    // cycle 3 comes before its slot, one after that of cycle 6 too late.
+    let start = 16 * YM_DIV;
+    for (time, before) in [
+        (start - 1, 16),
+        (start + 3 * YM_CLK, 16),
+        (start + 6 * YM_CLK + 1, 17),
+        (start + YM_DIV, 17),
+    ] {
         let mut g = Genesis::new(SMOKE, None).unwrap();
         let hw = &mut g.hw;
-        hw.frame_mclk = 0;
-        hw.snd.ym_next = 0;
-        hw.snd.ym_out.clear();
-        hw.ym.write(0, 0x2b);
-        hw.ym.write(1, 0x80);
+        hw.ym.write(0, 0, 0x2b);
+        hw.ym.write(0, 1, 0x80);
         hw.z80_instr = 0x4000;
         hw.z80_cycle = time;
         ZBus(hw).write(0x4000, 0x2a);
         ZBus(hw).write(0x4001, 0x81);
-        assert_eq!(hw.snd.ym_out.len(), before);
         hw.ym_to(32 * YM_DIV);
-        assert_eq!(hw.snd.ym_next, 32 * YM_DIV);
-        assert_eq!(hw.snd.ym_out.len(), 32);
-        for (i, &sample) in hw.snd.ym_out.iter().enumerate() {
+        assert_eq!(hw.snd.ym_next, 33 * YM_DIV);
+        hw.ym.flush();
+        assert_eq!(hw.ym.out.len(), 32);
+        for (i, &sample) in hw.ym.out.iter().enumerate() {
             let level = if i < before { 24 } else { 26 };
             assert_eq!(sample, (level, level), "write at {time}, sample {i}");
         }
@@ -1735,6 +1884,30 @@ fn z80_waits_for_a_dma_at_its_access_and_repeats_after_the_wait() {
     g.run_z80(g.z80_mclk + 1);
     assert_eq!(g.z80.pc, 2);
     assert_eq!(g.z80_mclk, 1120 + 16 * 15 + 3 * 15);
+}
+
+#[test]
+fn a_z80_read_after_ei_waits_from_its_access_with_the_interrupt_line_up() {
+    // `EI` then `LD A,(HL)` from the 68000 bank with an interrupt waiting
+    // (HardBall 3's sample player): the read still runs before the interrupt,
+    // so its 7 T-states pass before the access and none are left after it.
+    let mut g = Genesis::new(SMOKE, Some((true, false))).unwrap();
+    g.hw.frame_mclk = 0;
+    (g.hw.z80_reset, g.hw.z80_busreq) = (false, false);
+    g.hw.zram[..2].copy_from_slice(&[0xfb, 0x7e]);
+    g.z80.pc = 0;
+    g.z80.im = 1;
+    g.z80.sp = 0x1000;
+    g.z80.set_hl(0x8000);
+    g.z80_mclk = 0;
+    g.hw.z80_irq = true;
+    g.hw.dma_end = 1000;
+    g.run_z80(1);
+    assert_eq!((g.z80.pc, g.z80_mclk), (1, 4 * 15), "EI");
+    g.run_z80(4 * 15 + 1);
+    assert_eq!((g.z80.pc, g.z80_mclk), (2, 1000 + 3 * 15), "LD A,(HL)");
+    g.run_z80(1000 + 3 * 15 + 1);
+    assert_eq!((g.z80.pc, g.z80_mclk), (0x38, 1045 + 13 * 15), "IM 1");
 }
 
 #[test]
@@ -2209,6 +2382,32 @@ fn an_interrupt_an_sr_write_unmasks_is_taken_before_the_run_ends() {
 }
 
 #[test]
+fn a_vblank_enabled_at_the_end_of_a_frame_is_taken_in_that_frame() {
+    // Hellfire: $200 MOVE.W #$8174, (A5) enables a pending VBlank and ends
+    // past the frame's last line. GPGX runs the next instruction ($204 MOVE
+    // #$2500, SR) and enters the interrupt inside the write, so the wait for
+    // the E clock counts from this frame's start, not from the next one's.
+    let mut rom = vec![0u8; 0x400];
+    rom[0..4].copy_from_slice(&0x00ff_f000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    rom[0x78..0x7c].copy_from_slice(&0x0000_0220u32.to_be_bytes());
+    rom[0x200..0x20a]
+        .copy_from_slice(&[0x3a, 0xbc, 0x81, 0x74, 0x46, 0xfc, 0x25, 0x00, 0x60, 0xfe]);
+    rom[0x220..0x222].copy_from_slice(&[0x4e, 0x73]);
+    let mut g = Genesis::new(&rom, Some((true, false))).unwrap();
+    g.frame_line = 261;
+    g.cpu_mclk = LINE_MCLK - 5;
+    g.hw.refresh = 10_000;
+    g.cpu.a[5] = 0xc0_0004;
+    g.hw.vdp.regs[1] = 0x54;
+    g.hw.vdp.raise_vint();
+    g.run_until(LINE_MCLK);
+    assert_eq!(g.cpu.pc, 0x220, "VBlank entered in the same run");
+    let held_start = 261 * LINE_MCLK + LINE_MCLK - 5 + 12 * 7;
+    assert_eq!(g.hw.irq_mclk, i64::from(held_start));
+}
+
+#[test]
 fn a_move_l_enabling_a_pending_vblank_takes_it_with_its_own_start_phase() {
     // Flashback: $204 MOVE.L #$80048174, 4(A0) writes registers 0 and 1,
     // enabling a pending VBlank. GPGX lets no instruction through after a
@@ -2282,11 +2481,9 @@ fn an_sr_write_let_through_ahead_of_a_delayed_vblank() {
     g.hw.vdp.hint_pending = true;
     g.hw.vdp.raise_vint();
     let sp = g.cpu.a[7];
+    // The run ends after the VDP write only once the let-through instruction
+    // has run and the delayed interrupt has been entered.
     g.run_until(101);
-    // The run ends after the let-through instruction only once the delayed
-    // interrupt has been entered.
-    let end = g.cpu_mclk + 1;
-    g.run_until(end);
     assert_eq!(g.cpu.pc, 0x220, "in the VBlank handler");
     let parity = cfg!(feature = "gpgx-parity");
     assert_eq!(g.cpu.a[7], sp - if parity { 12 } else { 6 });
@@ -2513,6 +2710,29 @@ fn codemasters_jcart_pads_and_24c16_eeprom() {
     drive(&mut mm2, 1, 0);
     drive(&mut mm2, 1, 1); // STOP
     assert_eq!(mm2.sram[0x322], 0xe4);
+}
+
+/// Datel's two Pro Action Replays start with their stack in RAM of their own,
+/// above the 4 MiB of the game that they are plugged under. It has no battery.
+#[test]
+fn an_action_replay_has_ram_of_its_own() {
+    for base in [0x42_0000u32, 0x60_0000] {
+        let mut rom = rom_with_header(0x2_0000, b"GM 31415926-54", b"");
+        rom[..4].copy_from_slice(&(base + 0x5dc).to_be_bytes());
+        let mut g = Genesis::new(&rom, None).unwrap();
+        let mut bus = main_bus(&mut g);
+        bus.write16(base, 0x1234);
+        bus.write8(base + 0xffff, 0x56);
+        bus.write8(base + 0x1_0000, 0x78);
+        assert_eq!(bus.read16(base), 0x1234);
+        assert_eq!(bus.read8(base + 0xffff), 0x56);
+        assert_ne!(bus.read8(base + 0x1_0000), 0x78);
+        assert!(g.hw.cart.battery_ram().is_none());
+        let state = g.save_state();
+        let mut h = Genesis::new(&rom, None).unwrap();
+        assert!(h.load_state(&state));
+        assert_eq!(main_bus(&mut h).read16(base), 0x1234);
+    }
 }
 
 #[test]
@@ -2753,7 +2973,7 @@ fn z80_wait_loops_fast_forward_exactly() {
     let set_de = |g: &mut Genesis| g.z80.set_de(0x1800);
     let none = |_: &mut Genesis| {};
     type Setup = fn(&mut Genesis);
-    let loops: [(&[u8], Setup, bool); 23] = [
+    let loops: [(&[u8], Setup, bool); 25] = [
         // NOP; JP $0000.
         (&[0x00, 0xc3, 0x00, 0x00], none, true),
         // LD A,D; OR E; JR Z,*-2 with DE clear.
@@ -2849,6 +3069,18 @@ fn z80_wait_loops_fast_forward_exactly() {
             ],
             none,
             true,
+        ),
+        // LD A,($4001); RLCA; JR NC,*-4: a port that has no status to give.
+        (&[0x3a, 0x01, 0x40, 0x07, 0x30, 0xfa], none, true),
+        // A YM2612 data write and LD A,($4000); then LD A,($4001); RLCA;
+        // JR C,*-4 for as long as that port gives the status last read.
+        (
+            &[
+                0x3e, 0x2b, 0x32, 0x00, 0x40, 0x32, 0x01, 0x40, 0x3a, 0x00, 0x40, 0x3a, 0x01, 0x40,
+                0x07, 0x38, 0xfa, 0x18, 0xfe,
+            ],
+            none,
+            false,
         ),
         // LD A,($8000): a 68000-bus read through the bank window; JR $-3.
         (&[0x3a, 0x00, 0x80, 0x18, 0xfb], none, false),
@@ -2964,10 +3196,7 @@ fn z80_loop_calls(
         target += (600 + call * 337 % 1700) * scale;
         g.hw.z80_irq = call % 7 == 3;
         g.run_z80(target);
-        // The YM2612 runs only when accessed, and a skipped poll does not
-        // access it: bring it up to date in both runs, as its next access
-        // or the frame's end does.
-        g.hw.ym_to(g.hw.frame_mclk + g.z80_mclk);
+        g.hw.ym.flush();
         states.push((g.z80_mclk, g.save_state()));
     }
     (states, g.zloop.skipped)

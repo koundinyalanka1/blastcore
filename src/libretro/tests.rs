@@ -2136,6 +2136,8 @@ mod discs {
         let ram = retro_get_memory_data(SYSTEM_RAM);
         let bram = retro_get_memory_data(SAVE_RAM).cast::<u8>();
         assert!(!bram.is_null());
+        // The first frame formats the empty backup RAM.
+        retro_run();
         // SAFETY: mapped BRAM spans 8 KiB until unload.
         unsafe { *bram.add(99) = 0x52 };
         let state = snapshot();

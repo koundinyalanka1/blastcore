@@ -65,6 +65,10 @@ the tool measures the last 64 ms of each stereo channel in both cores:
    triangular bands from 50 Hz to 16 kHz. The bands are 40 Hz apart up to
    about 330 Hz, then a sixth of an octave (about two semitones) apart.
 
+Energy counts from 50 Hz on and in full from 90 Hz. With a sharp edge, a loud
+wave below 50 Hz would leak a different amount past it in each core, as their
+output rates put the spectral lines at slightly different frequencies.
+
 A constant volume difference is reported once, as `gain_db`: the median level
 difference (ours minus GPGX) over frames where both cores are audible. Our
 levels are corrected by that gain before frames are judged. A frame then
@@ -132,6 +136,7 @@ Environment:
 | `CONTROLS=auto\|md\|sms\|gg\|off` | Controller script. The default, `auto`, picks it from the ROM extension. |
 | `SEED=n` | Varies the play phase (default 1). |
 | `INPUT="first-last:id;..."` | Replaces the script: holds RetroPad button `id` (0 B, 1 Y, 2 Select, 3 Start, 4–7 Up/Down/Left/Right, 8 A, 9 X, 10 L, 11 R) for frames `first..last`. The earlier 600-frame sweeps used `300-305:3;500-505:3;700-705:8;900-905:3;1100-1105:8;1200-1260:7`. |
+| `OPTIONS="name=value;..."` | Sets core options by the part of their key after `blastcore_` or `genesis_plus_gx_`, in whichever core has them. `ym2612=nuked (ym2612)` ([Mega Drive](#ym2612-against-the-die-read-core)) and `ym2413_core=nuked` ([Master System](#ym2413-against-the-die-read-core)) pick GPGX's FM chips that were read from the die. `core_diff` alone uses GPGX's defaults; the sweeps pick the die-read chips. |
 | `DUMP="n,n,..."`, `DUMP_DIR=dir` | Writes `dir/ours_n.ppm` and `dir/ref_n.ppm` for those frames. |
 | `WAV_DIR=dir` | Writes `dir/ours.wav` and `dir/ref.wav`, each at its core's own rate. |
 | `AUDIO_LOG=file` | Writes `frame channel our_level ref_level shape` for every frame, with our level corrected by the gain. Use it to calibrate the thresholds. |
@@ -177,12 +182,18 @@ the mean gain.
 | `LAST=1` | Keeps each ROM's last frame as PPMs under `target/sweep_<tag>/`. |
 | `QUIET=1` | Drops the progress lines. |
 | `CONTROLS`, `SEED`, `INPUT`, `AUDIO_*` | Passed to `core_diff`. |
+| `OPTIONS` | Passed to `core_diff`. Since 2026-12-26 the default is `ym2612=nuked (ym2612);ym2413_core=nuked`, GPGX's die-read FM chips. `OPTIONS=` (empty) gives GPGX's own defaults, which every sweep of the shipping build up to `tset3` used. The audio columns of the two kinds are not comparable, so do not mix them in `BASE`. |
 
 At 10,000 frames (2 min 47 s of play), a Mega Drive game takes about 17 s and
 a Master System game about 7 s on an Apple M-series CPU. The 127 homebrew
 ROMs take 3 minutes on 12 cores. The first differing frame is the most useful
 number: after a divergence, the counts mostly measure how long the game kept
-running apart.
+running apart. Those times are for GPGX's default chips. With its die-read
+YM2612, GPGX runs about four times as many instructions per Mega Drive frame.
+
+A sweep keeps every CPU busy for an hour or more. On a laptop, set `JOBS=2` or
+so: the development MacBook restarted at least twice while about eight of these
+processes ran (2026-12-26, cause unknown).
 
 `bash scripts/check-homebrew.sh` runs this sweep over `local-media/roms`
 (10,000 frames, tag `homebrew`). It also writes each ROM's last frame and a
@@ -257,6 +268,71 @@ The largest difference in the 2026-12-12 sweep was 0.10 dB for YM2413 and
 0.17 dB overall. This measures steady tones. Instruments, envelopes, rhythm
 and transitions need their own tests. Sega CD PCM and CD-DA still take only
 the delay because GPGX renders them without its band-limited kernel.
+
+## YM2413 against the die-read core
+
+GPGX has two YM2413 cores. The default, MAME's, approximates the chip; the
+other, Nuked OPLL, was read from the chip's die and runs it operator by
+operator. Compare the FM sound of a Master System game with that one:
+
+```sh
+OPTIONS="ym2413_core=nuked" target/core_diff target/work_par.dylib \
+  local-media/gpgx_ref.dylib game.sms 10000
+```
+
+`src/chips/ym2413.rs` is an independent model that works out a whole sample
+at a time. It puts out the same samples as Nuked OPLL for every register
+script tried so far:
+
+- 23 scripts for single instruments and drums;
+- eight recorded games of 1.6 to 1.9 million samples each;
+- 640 random scripts of 300,000 samples with writes in any operator's turn;
+- 300 random scripts of 120,000 samples in which some values follow each
+  other without a new address, as R-Type's do.
+
+`random_writes_sound_like_the_die_read_chip` keeps the hash of one more. The
+model leaves out the test register `$0F`, and allows for one change per
+register within a sample.
+
+Of the 262 Master System games in the test set, 47 play FM notes in 10,000
+frames of scripted play. All 47 match a GPGX with its DC step and its late
+mute corrected (both below) in every frame. Seven also match it as it is, and
+the other 40 differ in 1 to 11 frames each, 129 in all.
+
+## YM2612 against the die-read core
+
+GPGX has two YM2612 cores as well. The default, derived from MAME's,
+approximates the chip; the other, Nuked OPN2, was read from the die and runs
+each of the 24 cycles of a sample. Compare the FM sound of a Mega Drive game
+with that one:
+
+```sh
+OPTIONS="ym2612=nuked (ym2612)" target/core_diff target/work_par.dylib \
+  local-media/gpgx_ref.dylib game.md 10000
+```
+
+The gain column then shows about -0.3 dB, because GPGX mixes this core a
+little louder than its default one. `core_diff` allows for that.
+
+`src/chips/ym2612.rs` is an independent model. It plays long stretches at
+once, and goes turn by turn through a sample in which a register, a key or a
+mode of the DAC changes. It puts out the same samples as Nuked OPN2, and gives
+the same status reads, for every script tried with the final code:
+
+- 900 random scripts of 211,000 samples, with writes and reads in any cycle;
+- every access that Combat Cars makes in 3,000 frames (2.2 million samples).
+
+Earlier versions of the model also matched on 5,800 more random scripts and on
+a recording of Battletech (1.2 million samples).
+`random_accesses_sound_like_the_die_read_chip` keeps the hash of one script.
+
+**Not modelled:** the test register `$21`, and the bits of the test register
+`$2C` other than 3 (the DAC's ninth bit) and 5 (the DAC in all slots). In 4,000
+frames of each Mega Drive ROM of the test set, none writes anything but 0 to
+`$21`, and the other bits of `$2C` that some games set have no effect.
+
+The [parity results](#parity-builds-gpgx-parity) list what still differs in
+games. All of it comes from GPGX's code around the chip.
 
 ## 68000 address errors
 
@@ -374,6 +450,29 @@ python3 scripts/compare-z80-trace.py target/gpgx.txt target/ours.txt [--no-a]
 The script drops our entry just before an interrupt vector (`$0038`/`$0066`),
 because GPGX logs the PC after accepting the interrupt. It prints the
 surrounding instructions from both traces.
+
+## Mega Drive traces
+
+The same `trace` build logs these on the Mega Drive. Frames count from zero.
+`MD_68KTRACE_FRAMES=first-last` limits all of them except the Z80's, which
+takes `SMS_ZTRACE_FRAMES`.
+
+| Variable | Each line |
+| --- | --- |
+| `MD_68KTRACE=file` | 68000 instruction: `PC frame line clock`, with the master clock counted from the start of the line. `MD_68KTRACE_REGS=1` appends D0–D7, A0–A7 and SR. |
+| `SMS_ZTRACE=file` | Z80 instruction, as above |
+| `MD_FMLOG=file` | YM2612 access by either CPU: `frame clock w port value` for a write and `frame clock r port status` for a read of any of the four ports. The clock counts from the start of the frame. The first accesses of a frame can carry the number of the one before. |
+| `MD_WATCH=address`, `MD_WATCH_LOG=file` | 68000 write to that byte of work RAM: `frame PC clock value` |
+| `Z80_WATCH=address`, `Z80_WATCH_LOG=file` | Write to that byte of Z80 RAM by either CPU (fields in `src/trace.rs`) |
+
+For the GPGX side, add a hook to the loop of `m68k_run()` in
+`local-media/gpgx/core/m68k/m68kcpu.c` that prints the same fields, with the
+precautions above: `v_counter` is the line and `m68k.cycles - mcycles_vdp` the
+clock. Then list the first difference:
+
+```sh
+python3 scripts/compare-68k-trace.py target/gpgx.txt target/ours.txt
+```
 
 ## Exact comparison between builds (`scripts/check-exact.sh`)
 
@@ -853,20 +952,45 @@ records the case here so sweeps do not treat it as a regression:
 | Z80 `R` increment on INT/NMI acknowledge | 12 SMS `LD A, R` RNG titles (`cix`, `2048sanqui`, `bocksbirthday2003`, `racerrebooted`, `versus`, `picross`, `cye`, `waimanu`, `bocksbirthday2011ii`, `astroswab`, `blockquest`, `smschip8`) and `Missile Defense 3-D` | Real Z80 increments `R` on every M1 cycle including INT/NMI acknowledge; GPGX's MAME Z80 (`z80.c:3235, 3463`) omits `R++`, leaving `LD A, R` off by 1 per interrupt (verified on `cix.sms` frame 15 RAM `$000F`: `0B` vs `0A`). | `cpu::z80::tests::z80_im1_interrupt_waits_one_instruction_after_ei` |
 | SMS ROM mirroring for non-power-of-two sizes | `sms/io.sms` (38,937 bytes) | GPGX `sms_cart.c:1094` computes `i % (slot.pages - 0x20)` instead of `(i - 0x20) % (slot.pages - 0x20)`, mis-mapping `$8000-$BFFF` (`37 % 7 = 2` instead of `5`) and crashing `io.sms` before clearing `$C000`. | `sms::tests::roms_without_a_mapper_mirror_like_gpgx` |
 | SMS 224-line mode switch in the same frame | `sms/gemitas.sms` | ROM writes `R0=$06` and `R1=$30` in frame 7; GPGX `libretro/libretro.c:3965` assigns `bitmap.viewport.changed = 9` instead of `|= 9`, clearing bit 1 and breaking the 224-line viewport switch. | `sms::tests::mode4_height_fine_hscroll_scol_and_hblank_redraws` |
-| YM2612 frame-boundary sample slip | Mega Drive FM audio-only titles (`Animaniacs (E)`, `Batman & Robin`, `Maou Renjishi`, `Lemmings (E)`, `Fatal Labyrinth`, etc.) | GPGX `core/sound/sound.c:477-520`: late-frame YM2612 accesses push `fm_cycles_start` past `frame_cycles`, and `sound_update()` discards the extra `fm_buffer[N]` sample and resets `fm_cycles_start = 0`, slipping 1 FM sample (~1,008 MCLK) every ~14 NTSC / ~28 PAL frames. Blastcore runs `SoundClock` continuously without dropping boundary samples. | `genesis::tests::sound_chips_run_to_each_access` |
+| YM2612 frame-boundary sample slip | Mega Drive FM audio-only titles (`Animaniacs (E)`, `Batman & Robin`, `Maou Renjishi`, `Lemmings (E)`, `Fatal Labyrinth`, etc.) | GPGX `core/sound/sound.c:477-520`: late-frame YM2612 accesses push `fm_cycles_start` past `frame_cycles`, and `sound_update()` discards the extra `fm_buffer[N]` sample and resets `fm_cycles_start = 0`, slipping 1 FM sample (~1,008 MCLK) every ~14 NTSC / ~28 PAL frames. With its die-read core, GPGX slips by single cycles of the chip (42 MCLK). Blastcore runs `SoundClock` continuously without dropping boundary samples. | `genesis::tests::sound_chips_run_to_each_access` |
 | Z80 `INI`/`IND`/`INIR`/`INDR` +4 T-state double-count | `King's Quest - Quest for the Crown (USA).sms` (`ram@240` on Button 2) | Real Z80 takes 16 T-states for `INI`/`IND` and 21/16 for repeating/final `INIR`/`INDR`. GPGX `core/z80/z80.c:281,356,1279,1342` sets `cc_ed[0xa2/0xaa/0xb2/0xba]` to `16*15` MCLK and also adds `CC(ex, 0xa2/0xaa)` (`+4*15`), charging 20/25 T-states. | `cpu::z80::tests::z80_zex` (`zexall` 67/67) |
-| 68000 odd-PC address error | Broken translations jumping to odd PCs (e.g. `Translations/Prince of Persia (U) [T+Rus].bin` at `$057E4B`) | Real 68000 traps vector 3 (Address Error) on an odd instruction fetch. GPGX `core/m68k/m68kconf.h:73` compiles Musashi with `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` and continues executing at an odd PC. | `tests::misaligned_and_unmapped_fetches_do_not_advance_pc` |
+| 68000 odd-PC address error | `Translations/Prince of Persia (U) [T+Rus].bin` (at `$057E4B`), `Star Control (U) (REV 03) [a2][x].bin`, `Pretty Girl Mahjongg (Chinese).bin`, `Jantei Monogatari (J) [a1].bin`, `NHL 95 Elitserien (E) [c][!].bin` | Real 68000 traps vector 3 (Address Error) on an odd instruction fetch. GPGX `core/m68k/m68kconf.h:73` compiles Musashi with `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` and continues executing at an odd PC. | `tests::misaligned_and_unmapped_fetches_do_not_advance_pc` |
 | Level-2 EXT IRQ ack preserves pending H-INT | `Lethal Enforcers II - Gun Fighters (UJ) [!].bin` (`ram@803` when sweeping gun aim hits line 204) | On real VDP hardware, acknowledging a level-2 external (light-gun) interrupt clears only EXT and leaves a pending H-INT latched. GPGX `core/vdp_ctrl.c:1531-1569` (`vdp_68k_irq_ack(int int_level)`) ignores `int_level`, so a level-2 ack falls into its `else` branch and clears `hint_pending = 0`, dropping the next frame's line-261 H-INT. | `genesis::tests::level2_ext_ack_preserves_pending_hint` |
 | Master System line interrupt raised on a line boundary, cancelled by a status read in the next instruction | `sms/porkpolis.sms` (`ram@24`: a return address on the stack at `$DFEE`) | When the line counter underflows with the Z80 exactly on the line boundary, GPGX `core/system.c:1204-1208` and `:1404-1408` (`system_frame_sms`) runs one more instruction (`z80_run(Z80.cycles + 1)`), then sets `Z80.irq_state = ASSERT_LINE` whatever that instruction did. If it read the status port, `vdp_z80_ctrl_r` (`core/vdp_ctrl.c:1438-1441`) has just cleared `hint_pending` and the IRQ, so GPGX takes an interrupt with none pending: Pork Polis's handler starts with `IN A,($BF)` on the boundary of line 182 and runs a second time after its `EI; RETI`. On the hardware the read, in that instruction's I/O cycle, clears the pending interrupt before the Z80 samples its interrupt input on the last cycle. | `sms::tests::a_status_read_on_the_line_boundary_cancels_the_line_interrupt` |
 | 68000 address error: bits 15-5 of the stacked status word, and the exception's time | `md/pingouinbleu.bin` (`ram@1181`) and `md/returntogenesis.bin` (`ram@5415`). Under the scripted controls both crash into an "ADDRESS ERROR !" screen in both cores, at the same PC, and print the status word as `FUNC` (Pingouin Bleu: `$D075` here, `$0015` in GPGX) | The SingleStepTests/m68000 vectors, generated with MAME's microcoded 68000, stack the opcode's bits 15-5 above R/W, I/N and the function code (`$5655` for `ADDQ.W #3,(A0)`, `$5650`, at an odd address), and take 58 to 80 cycles: the instruction's cycles up to the access that faults, then the exception. GPGX `core/m68k/m68kcpu.h:1240-1252` (`m68ki_stack_frame_buserr`) leaves those bits clear. Its `:1380` charges 50 cycles less the instruction's table time ("undo the instruction's cycles"), but the `longjmp` out of the instruction already skipped that charge (`core/m68k/m68kcpu.c:311`), so an address error costs less than 50. Blastcore adds 50 to the cycles the instruction has used. Both cores stack all 32 bits of the access address. | `cpu::m68000::tests::an_address_error_stacks_the_whole_address_and_the_opcode_bits`; the double fault in `rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault`, plus [four exception probes](#68000-address-errors) |
 | 68000 `CHK` trap time for a negative Dn | None in the homebrew set | In the SingleStepTests/m68000 vectors (MAME's microcoded 68000) a trap takes 38 cycles plus the operand's when Dn is above the bound, or when Dn is negative and the bound less Dn overflows 16 bits, and 40 plus the operand's for any other negative Dn; all 1,523 `CHK` cases fit. GPGX `core/m68k/m68kops.h:5594-5599` (`m68k_op_chk_16_d` and the other modes) adds 2 cycles to its 38 (`core/m68k/m68kcpu.h:598`, vector 6) for every negative Dn, so it takes 40 for a negative Dn above a negative bound and where the subtraction overflows. | `cpu::m68000::tests::a_chk_trap_takes_38_or_40_cycles_by_how_it_compared` |
+| YM2413 sound | All 47 games of the commercial set that play FM music | GPGX's default core (`ym2413_core=mame`) approximates the envelopes, the rhythm section and the DAC. Its `nuked` core, read from the die, is the reference here ([above](#ym2413-against-the-die-read-core)). | `chips::ym2413::tests::random_writes_sound_like_the_die_read_chip` |
+| YM2413 register writes that the next address overtakes | `Shinobi (USA) (Rev-A).sms` (`audio@2399`) and other games with its sound driver | A channel takes up `$10-$38` once per sample, in the turn of its number, so a new address that comes first cancels the value. Yamaha asks for 84 clocks between writes. Shinobi's key-off loop leaves 72, and in GPGX's Nuked core a key-off then gets lost now and again, leaving its note to sound for about a second. The default core keeps every write, and so does Blastcore. Whether a console loses them depends on how the Z80 and the chip line up to the clock, for which there is no evidence yet. | `chips::ym2413::tests::a_write_reaches_each_operator_in_its_turn` |
+| YM2413 frame-boundary slip | `Galaxy Force (USA).sms`, `After Burner (USA).sms`, `Aztec Adventure (USA).sms` | As with the YM2612 above: when the last instruction of a frame writes to the chip past the frame's end, GPGX's `sound_update` (`core/sound/sound.c:513-520`) drops what the chip already ran, so the chip is 2 or 3 operators ahead from then on. | `sms::tests::the_fm_chip_keeps_time_across_frames` |
+| FM mute at the time of its write | `Space Harrier 3-D (USA).sms` (`audio@1403`) | Neither YM2413 core of GPGX runs the chip up to a write of the audio control port (`core/sound/sound.c:170-177`, `:278`), so switching FM off or on takes effect from the last FM write: 0.6 of a frame early here. | `sms::tests::an_fm_mute_spares_the_sound_before_it` |
+| No DC step when FM is switched on | 40 of the 47 FM games, 1–9 frames each | GPGX's Nuked path sums the DAC with its idle level (`core/sound/sound.c:246-253`), so switching FM on moves the output by 576, a click that the high-pass filter then drains. Blastcore counts from the idle level. | `chips::ym2413::tests::random_writes_sound_like_the_die_read_chip` |
+| PSG levels change at the write | `Blade Eagle 3-D (USA).sms` (436 frames from 74), `Double Hawk`, `Dynamite Dux`, `Rambo III`, `Captain Silver`, `Bomber Raid` (1–5 frames each) | GPGX moves a volume, noise or Game Gear stereo write to the chip's next 16-clock tick (`core/sound/psg.c:311-429`), so a short pulse comes out up to a tick longer or shorter, or not at all. | `sms::tests::a_psg_level_sounds_from_the_clock_of_its_write` |
+| SG-1000 II cartridges use the discrete PSG | `Q-bert (Japan) (OM).sg` (`audio@418`) | GPGX picks the SN76489AN only for `SYSTEM_SG` (`core/sound/sound.c:366`), and its database marks this Othello Multivision cartridge `SYSTEM_SGII`, so it gets the Sega VDP's PSG with another noise register. The Multivision is a licensed SG-1000 with a TMS9918-family VDP, which has no PSG inside. That its separate chip is an SN76489AN is inferred, not checked on a board. | `sms::tests::every_sg1000_console_has_the_discrete_psg` |
+| YM2612 sound and status | Most Mega Drive games, against GPGX's default core | That core approximates the chip. Two of its faults: a CSM key-on blocks the keys of every channel (`core/sound/ym2612.c:644`, `:679`; `Bonkers (JUE) [!].bin`), and vibrato in channel 3's special mode detunes all four operators by the channel's key code (`:1490-1495`; `Aladdin`, `Vectorman 2`, `X-Men 2`, `Spot Goes to Hollywood`, `Troy Aikman NFL Football`). It also takes up registers, and changes the busy and timer flags, at other clocks, which reaches the RAM of games that wait for them. Its `nuked` core, read from the die, is the reference here ([above](#ym2612-against-the-die-read-core)). | `chips::ym2612::tests::random_accesses_sound_like_the_die_read_chip`, `a_csm_key_on_blocks_only_channel_3s_keys`, `vibrato_keeps_each_channel_3_operators_own_detune` |
+| The YM2612's DAC in all slots (`$2C` bit 5) | `Combat Cars` (2 dumps), `Universal Solder (U) [!].bin` | Their sound drivers set this test bit while the game is paused, which silences FM. GPGX's default core ignores the register, so held notes drone on through the pause. Its die-read core has the bit, and people who tried it on consoles report the same: [register `$2C`](https://gendev.spritesmind.net/forum/viewtopic.php?p=15103), [YM2612 documentation](https://gendev.spritesmind.net/forum/viewtopic.php?p=34253). One of them found that channel 5's panning has no effect in this mode; here it has, as in the die-read core. | `chips::ym2612::tests::a_test_bit_gives_the_dac_every_slot` |
+| Steps too large for the output | The same three dumps, at the pause (22 and 28 frames in 10,000 for the two games) | The DAC in all slots is 24 times as loud, so switching it moves the level by more than 16 bits. GPGX's renderer then overflows its 32-bit sums (`core/sound/blip_buf.c:72`, `:518`, `:571`), and its high-pass filter follows the clipped output (`:399-404`). Blastcore's follows the whole step. With both corrected in a local GPGX build, Combat Cars and Universal Soldier match in every frame. | None: the unit test above covers the chip alone |
+| Samples of the YM2612 after its reset | `Battletech (U) [!]`, `Chinese Chess (Unl)`, `Fire Mustang (J) [c][!]`, `Madden NFL 97 (F) [!]`, `Ottifants, The (G) (Beta)`, `Tecmo Super Hockey (U) [!]` (2 to 15 frames each); homebrew `projectmd` (76 frames) and `tgunii` (22) | With the die-read core only. GPGX adds up 24 cycles for a sample, and `YM3438_Reset` (`core/sound/sound.c:208-215`) restarts the chip but not that count, so from then on each sum mixes two samples. With the count restarted in a local GPGX build, all eight match in every frame. | `chips::ym2612::tests::reset_plays_what_has_ended_and_clears_the_rest` |
+| Bytes written to even mapper addresses | `Premier Manager (E) [!].bin`, `Hybrid Front, The (J) [a1].bin` (`audio@369`) | The mapper's registers sit on D0–D7, the half of the bus that a byte written to an even address does not strobe. GPGX passes the byte on whatever its address (`core/mem68k.c:967-971`, `core/cart_hw/md_cart.c:2287-2311`). Premier Manager writes 0 to `$A130F0` before it uses its backup RAM and `$FF` after, so GPGX hides the RAM just when the game wants it. | `genesis::tests::a_byte_written_to_an_even_mapper_address_does_not_switch_backup_ram` |
+| 64 KiB pages selected by writes to `$A13000-$A1305F` | `Olympic Gold - Barcelona 92 (U) [a1][c][!].bin` (`ram@1281`), `Sega Channel (JUE).bin` (`ram@10`) | GPGX gives every cartridge that its database does not know the mapper of multi-game cartridges (`core/cart_hw/md_cart.c:2290-2298`), and maps any page. These two have no such mapper, and in GPGX they go on in the middle of other data. Blastcore maps a page only if it starts with a reset vector into the ROM. | `genesis::tests::the_multi_game_mapper_switches_only_to_a_page_with_a_reset_vector` |
+| 68000 address error in or after an exception handler | `FELIZ 2005!.bin` (`video@381`), `Dr. Robotnik's Mean Bean Machine (J) [x].bin` (`ram@1325`) | A 68000 halts if a second address error strikes while it still processes the first, before the handler's first instruction (M68000 User's Manual, 5.4.4 and 6.3.10). The status word's I/N bit likewise marks accesses of exception processing, not of the handler's instructions (6.3.9.1). GPGX remembers both until the next `RTE` (`core/m68k/m68kcpu.h:1345`, `:1366-1372`). FELIZ 2005! restarts from its handler without one and stays halted there after its second error. | `cpu::m68000::tests::a_second_address_error_without_an_rte_between_is_taken`, `an_address_error_in_a_handler_is_an_instructions` |
+| Game Gear games converted to the Master System | The eight `GG2SMS` conversions in `gg/Hacks` (Berlin no Kabe, Frogger, Pac-Man, Pop Breaker, Power Strike II) | Their palettes hold Master System colours, and they read Start through the Pause button's NMI. GPGX's database does not list them, so it runs them as Game Gear cartridges: wrong colours, no Start, and a blank screen in Pop Breaker. Blastcore runs them in the Game Gear's own Master System mode. | `sms::carts::tests::cartridges_gpgx_does_not_know` |
+| A cartridge that sets the Sega mapper's bank shift by accident | `Shining Force Gaiden - Final Conflict (J) [T+Eng29Nov2005_SFC].gg` | The translation writes `$06` to `$FFFC`, whose bits 0-1 shift the page numbers, and goes on in the wrong pages. GPGX's database already leaves the shift out for another build of the same translation (CRC `23BAC434`). No other ROM of the commercial set turns the shift on. | `sms::carts::tests::cartridges_gpgx_does_not_know` |
+| Z80 IX at power-on, for one cartridge | The same translation | Only AF and SP have a known value at power-on, `$FFFF`; the other registers hold anything, and Sean Young's *The Undocumented Z80 Documented* (section 2.4) advises `$FFFF` for them too. GPGX clears them (`core/z80/z80.c:3386-3388`), and so does Blastcore for every other cartridge: most games push IX before they load it, so another value would only make their stacks differ. This loader returns to an address made of A and F, whose code gives control back only if IX is high. | `sms::tests::a_loader_that_needs_a_high_ix_gets_it_at_power_on` |
+| VDP registers above 10 before register 1 is first written | In `md/Homebrew`: `Flavio's DMA Test`, `GYM Player` and `Raster Effects Test`, `Joystick Test Program`, `Sample Program - Indian Picture`, `Hentai Collection 1`; and `FMLITE.BIN` | Mode 4 ignores these registers, but the boot ROM of most consoles starts a program in mode 5, so one that writes them first is heard. GPGX starts in mode 4 unless its boot ROM option is on (`core/vdp_ctrl.c:462-470`, `:1586`), and shows nothing or stripes. The DMA test prints what a Genesis does, and Blastcore does the same. The rest of the boot ROM's settings are left out, as they would move the first VBlank of hundreds of games. | `genesis::tests::registers_above_10_are_open_until_register_1_is_written` |
+| 6-button pad: when it forgets the pulses of TH | `Joystick Test Program (PD).bin`; `Samurai Shodown (U) [!].bin` (one frame of RAM) | The pad forgets them a time after the first one: 1.6 to 1.8 ms, measured by Ein Terakawa (*Interface Protocol of SEGA MegaDrive's 6-Button-Controller*). GPGX counts 27 line ends, and starts again at every pulse (`core/input_hw/gamepad.c:195-201`), so a program that reads the pad without a pause gets other buttons. Blastcore's pads take 1.73 ms, at any point of a line. The test program prints what it read on a Genesis, and its three screens now agree. | `genesis::io::tests::six_button_count_ends_a_time_after_its_first_pulse`, `six_button_mark_lasts_as_long_as_on_a_console` |
+| Pad of a cartridge without a header | `Zany Golf (U) (REV 00) [c][!].bin` | GPGX connects a 6-button pad if the header's I/O field has a `6` (`core/loadrom.c:290-296`, `core/input_hw/input.c:85`). This cartridge has program code there, and reads the pad as one with three buttons, so X, Y, Z and Mode come out as directions. Blastcore looks only in a header that names SEGA. | `genesis::tests::only_a_header_asks_for_a_six_button_pad` |
+| Region field, or console version, of known dumps | 12 dumps: `Monster World IV (J) [Pal]` and its translations `[T+Eng1.02]` and `[T-Eng_partial]`, `Sonic 2 Delta II v0.8` and `v0.9`, `Shinobi 3 (U) [T+Por]`, `Demolition Man (Beta)`, `blades_of_vengeance`, `chaos_engine`, `fifa_97`, `pebble_beach_golf`, `smurfs` | Each refuses, or crashes on, the console that its header asks for, mostly because the field's first letter was changed to `U`. Blastcore restores the field, and gives `Demolition Man (Beta)` a console of version 1. GPGX has such a list (`core/loadrom.c`, `get_region`) without these. | `genesis::tests::altered_region_fields_are_restored` |
+| Checksum of known hacks, translations and bad dumps | 20 dumps, such as `Contra - Hard Corps (U) [T+Rus]`, `Streets of Rage 2 (U) [T+Rus]` and `Thunder Force III (U)` (`STALE_CHECKSUMS` in `src/genesis/cart.rs`) | The game adds up its ROM and stops because the header still has an old sum. That happens on a console too. Blastcore gives these dumps the right sum, and no others: 27 of the 772 dumps with a wrong one stop working with the right one. | `genesis::tests::a_known_dump_gets_the_checksum_its_game_looks_for` |
+| The RAM of an Action Replay | `Pro Action Replay.bin`, `Pro Action Replay 2 V2.1.bin` | The device's own program keeps its stack and variables in RAM at `$420000` or `$600000`, on the cartridge. GPGX leaves writes there without a handler, and crashes. Blastcore puts 64 KiB there for a ROM whose first stack pointer lies in `$00400000-$007FFFFF`, and both menus work. No other ROM of the set has one there: seven come close, but with a top byte of `$44` or `$4E`. The codes that they patch into a game on top are not emulated. | `genesis::tests::an_action_replay_has_ram_of_its_own` |
 
 ### Parity builds (`gpgx-parity`)
 
 The `gpgx-parity` Cargo feature makes a diagnostic build reproduce GPGX
 behaviours that Blastcore deliberately does not share, so that a sweep shows
 only the divergences nobody has explained yet. Never ship a core built with
-it. Sweep with it by passing the library as `sweep-gpgx.sh`'s fourth argument:
+it. Compare it with GPGX's die-read FM chips, as the sweeps do by default:
+since 2026-12-26 it no longer has the faults of GPGX's default YM2612.
+Sweep with it by passing the library as `sweep-gpgx.sh`'s fourth argument:
 
 ```sh
 cargo build --release --offline --features libretro,gpgx-parity --lib --target-dir target/parity
@@ -886,12 +1010,67 @@ bash scripts/sweep-gpgx.sh local-media/roms 10000 par target/sweep_par.so
 | 68000: divide by zero clears only C (the 68000 also clears V, sets Z and, for `DIVU`, copies bit 31 of the dividend into N); `DIVS` of `$80000000` by −1 gives a zero quotient instead of an overflow | `src/cpu/m68000.rs` |
 | Mega Drive: Musashi checks for an interrupt right after an SR write with the level from before a VDP write inside that instruction | `src/genesis/mod.rs` (`writes_sr`) |
 | Mega Drive: simultaneous VDP interrupt levels are ORed (2 and 4 make 6) instead of giving the higher | `src/genesis/mod.rs` (`irq_event`) |
-| Mega Drive: the YM2612 frame-boundary sample slip (table above) | `src/genesis/mod.rs` (`gpgx_slip`) |
+| Mega Drive: the YM2612 frame-boundary slip (table above), in cycles of the chip as with GPGX's die-read core | `src/genesis/mod.rs` (`gpgx_slip`) |
 | Mega Drive: sprite pixels off the screen edges collide with stale `linebuf[0]` markers (Madou Monogatari I) | `src/genesis/vdp.rs` (`gpgx_lb`) |
 | Sega CD: the CD clocks per line are truncated to an integer (796 sub-CPU cycles on NTSC, 803.5 on PAL) | `src/scd/mod.rs` (`rate`) |
 | 68000: an address error stacks a status word with bits 15-5 clear and takes 50 cycles less the instruction's table time (table above) | `src/cpu/m68000.rs` (`address_error`) |
 | 68000: a `CHK` trap takes 40 cycles plus the operand's for every negative Dn, otherwise 38 (table above) | `src/cpu/m68000.rs` (`chk`) |
+| YM2413: a value is lost if the next address comes before its channel takes it up (table above; GPGX's Nuked core only) | `src/chips/ym2413.rs` (`undo`) |
+| Master System: the YM2413 frame-boundary slip (table above) | `src/sms/mod.rs` (`gpgx_slip`) |
+| PSG levels change at the next tick (table above). The Mega Drive keeps the shipping timing: the other one changes none of the 36 games there that differ in audio alone. | `src/chips/psg.rs` (`held`) |
+| SG-1000 II: the integrated PSG (table above) | `src/sms/mod.rs` (`gpgx_sg2`) |
+| Master System and Game Gear: with a line interrupt due at the very start of a frame's first line, one instruction still sees the last frame's pads (`Super Smash T.V. (U) [!].gg`, `ram@6015`) | `src/sms/mod.rs` (`last_pads`) |
+| Mega Drive: a byte written to an even mapper address reaches the mapper (table above) | `src/genesis/mod.rs` (`write8_full`) |
+| 68000: an address error halts when another came since the last `RTE`, and is marked "not an instruction" in any handler (table above) | `src/cpu/m68000.rs` (`Musashi`) |
+| Master System and Game Gear: only the cartridges of GPGX's own database get special treatment (table above) | `src/sms/carts.rs` (`MORE_CARTS`) |
+| Mega Drive: mode 4 ignores registers above 10 from power-on (table above) | `src/genesis/vdp.rs` (`MODE_UNSET`) |
+| 6-button pad: every pulse of TH starts the time again (table above) | `src/genesis/io.rs` (`count_rise`) |
+| Mega Drive: the region field, the checksum and a `6` in the I/O field count as they are (table above) | `src/genesis/cart.rs` (`Cart::new`), `src/genesis/mod.rs` (`Genesis::new`) |
 
 The other entries in the table above (the trace exception, SMS ROM mirroring,
-the odd-PC address error and the level-2 EXT acknowledge) are not reproduced,
+the odd-PC address error, the level-2 EXT acknowledge, the page mapper at
+`$A13000`, the YM2413's DC step and late mute, GPGX's default YM2612, its count
+of cycles after a YM2612 reset, and its renderer's limits) are not reproduced,
 so ROMs that depend on them still differ in a parity build.
+
+In the sweep of 2026-12-25 (`tset4p`, 10,000 frames of scripted play per ROM)
+3,078 of the 3,154 ROMs of the commercial set match GPGX in every frame of
+video, audio and work RAM. The other 76 have known reasons:
+
+| ROMs | What differs | Reason |
+| --- | --- | --- |
+| 40 Master System games with FM music | Audio, in 1 to 11 frames each | GPGX's DC step and late mute (table above). With both corrected in a local GPGX build, all 40 match. |
+| `Beavis and Butt-Head (Beta)`, `Bootloader`, `Command & Conquer (Beta)`, `Pro Action Replay`, `Pro Action Replay 2 V2.1`, `Sega Subor System Cartridge`, `SegaCD 68k BIOS (U)`, and in `Homebrew` `Fairlight Rip Intro 2`, `Magical Rip Intro 2` and `6`, `Pong Masters Intro 1`, `Scoopex Rip Intro 1` | No result | GPGX itself crashes. |
+| `Prince of Persia (U) [T+Rus]`, `Star Control (U) (REV 03) [a2][x]`, `Pretty Girl Mahjongg (Chinese)`, `Jantei Monogatari (J) [a1]`, `NHL 95 Elitserien (E) [c][!]` | RAM first | GPGX runs on at an odd PC (table above). |
+| `Olympic Gold - Barcelona 92 (U) [a1][c][!]`, `Sega Channel (JUE)` | RAM first | The page mapper at `$A13000` (table above). |
+| 12 Mega CD BIOS images, run as cartridges | RAM; the video too in four | GPGX runs the main CPU a line ahead of the CD's and cuts polling loops short, so counters in such loops end up a few steps apart. |
+| `Sonic the Hedgehog 2 - Ultimate Hack` `[a1]`, `[a2]`, `[a3]`, `[a7]` | Four bytes of RAM | Corrupt dumps, whose first instruction faults and whose handler returns to it. GPGX runs two more instructions after it halts the CPU. |
+| `Thunder Force II (E)` | RAM from frame 420 | A bad dump that crashes in both cores. |
+
+`tset4p` compared the Mega Drive with GPGX's default YM2612, whose two faults
+the parity build then still copied. With the new `ym2612.rs` against the
+die-read YM2612, **1,839 of the 2,293 Mega Drive ROMs** have run so far
+(2026-12-26, 10,000 frames each; the other 454 were **not run**). Of those,
+1,797 match in every frame. Of the 42 others, 35 are in the table above, and
+the video and RAM of the other seven match:
+
+| ROMs | What differs | Reason |
+| --- | --- | --- |
+| `Battletech (U) [!]`, `Chinese Chess (Unl)`, `Fire Mustang (J) [c][!]`, `Madden NFL 97 (F) [!]`, `Ottifants, The (G) (Beta)`, `Tecmo Super Hockey (U) [!]` | Audio, in 2 to 15 frames each | GPGX's count of cycles after a YM2612 reset (table of deliberate differences) |
+| `Combat Cars (JUE) [!]`, and `Universal Solder (U) [!]` when run alone | Audio, in 22 and 28 frames | GPGX's renderer at the pause (same table) |
+
+The first 1,644 of them ran before the DAC in all slots was added. Only
+`Combat Cars` and `Universal Solder` use that, and both were run again.
+
+### Choices that a console does not share
+
+Blastcore follows GPGX in two places where a console does something else, as
+the difference helps the player. (In a third, the checksums in the table above,
+it helps where GPGX does not.)
+
+- **240 lines at 60 Hz.** A Mega Drive set to 240 lines at 60 Hz never reaches
+  its vertical sync, and the picture rolls. Both cores show a steady picture of
+  240 lines (`genesis::tests::a_picture_has_240_lines_at_both_rates`).
+- **New backup RAM is formatted.** A Sega CD leaves an empty backup RAM for its
+  BIOS or a game to format. Both cores format it at power-on
+  (`scd::tests::backup_ram_without_a_volume_is_formatted_at_power_on`).

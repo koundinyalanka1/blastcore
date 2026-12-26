@@ -145,6 +145,20 @@ pub struct M68000 {
     /// A `base_cycles` trial: in a `gpgx-parity` build its address errors
     /// (branches to odd addresses) must not ask for the table being built.
     trial: bool,
+    #[cfg(feature = "gpgx-parity")]
+    musashi: Musashi,
+}
+
+/// What GPGX's 68000 (Musashi) remembers of an exception until the next RTE,
+/// where a real one is done once it has fetched the vector. Not saved.
+#[cfg(feature = "gpgx-parity")]
+#[derive(Clone, Debug, Default)]
+struct Musashi {
+    /// An address error: the next one halts.
+    faulted: bool,
+    /// An interrupt or trap: an address error's status word then says that
+    /// no instruction was being processed.
+    handling: bool,
 }
 
 fn sext8(v: u32) -> u32 {
@@ -234,6 +248,10 @@ impl M68000 {
         self.ipl_prev = 0;
         self.ir = 0;
         self.trace_pending = false;
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.musashi = Musashi::default();
+        }
         self.total_cycles += 40;
     }
 
@@ -635,6 +653,10 @@ impl M68000 {
 
     fn exception<B: M68kBus>(&mut self, bus: &mut B, vector: u32) -> R<()> {
         self.trace_pending = false;
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.musashi.handling = true;
+        }
         let old = self.sr;
         self.set_sr((old | 0x2000) & !0x8000);
         let r = (|| -> R<()> {
@@ -670,6 +692,11 @@ impl M68000 {
         };
         let old = self.sr;
         self.set_sr((old | 0x2000) & !0x8000);
+        #[cfg(feature = "gpgx-parity")]
+        if !self.trial && std::mem::replace(&mut self.musashi.faulted, true) {
+            self.halted = true;
+            return;
+        }
         let fc = if old & 0x2000 != 0 { 4 } else { 0 } | if e.program { 2 } else { 1 };
         // Bits 15-5 of the status word repeat the opcode's (MAME's microcoded
         // 68000, in SingleStepTests); Musashi, and so GPGX, leaves them clear.
@@ -687,6 +714,11 @@ impl M68000 {
             0
         } else {
             ir & 0xffe0
+        };
+        #[cfg(feature = "gpgx-parity")]
+        let e = AddressError {
+            not_inst: e.not_inst | self.musashi.handling,
+            ..e
         };
         let status =
             opcode | if e.write { 0 } else { 0x10 } | if e.not_inst { 0x08 } else { 0 } | fc;
@@ -853,6 +885,10 @@ impl M68000 {
 
     fn interrupt<B: M68kBus>(&mut self, bus: &mut B, level: u8) {
         self.trace_pending = false;
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.musashi.handling = true;
+        }
         self.cycles += 44;
         let old = self.sr;
         let vector = bus.irq_ack(level).map_or(24 + u32::from(level), u32::from);
@@ -1334,6 +1370,10 @@ impl M68000 {
                 }
                 let sr = self.pop(bus, 2)? as u16;
                 let pc = self.pop(bus, 4)?;
+                #[cfg(feature = "gpgx-parity")]
+                {
+                    self.musashi = Musashi::default();
+                }
                 self.set_sr(sr);
                 self.cycles += 16;
                 return self.jump(pc);
@@ -2270,7 +2310,8 @@ impl M68000 {
             if mode == 1 && sz == 1 {
                 return self.illegal(bus);
             }
-            let s = self.read_ea(bus, mode, reg, sz)?;
+            let src = self.ea(bus, mode, reg, sz)?;
+            let s = self.read_op(bus, src, sz)?;
             self.cycles += Self::ea_time(mode, reg, long) + if long { 2 } else { 0 };
             self.sub(s, self.d[rx], sz, false, false, true);
             return Ok(());

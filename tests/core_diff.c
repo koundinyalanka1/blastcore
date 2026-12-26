@@ -18,7 +18,8 @@
  * offset is reported on stderr instead): its level in dBFS, and its spectrum
  * as the share of energy in overlapping triangular bands centred from 50 Hz to
  * 16 kHz (40 Hz apart up to about 330 Hz, then a sixth of an octave, about two
- * semitones). The overall gain difference is
+ * semitones). Energy counts from 50 Hz on, in full from 90 Hz. The overall gain
+ * difference is
  * reported separately: level_db is the median level difference (ours minus
  * ref) over frames where both are audible (above AUDIO_FLOOR, -60 dBFS), and
  * our levels are corrected by it before frames are compared. A channel then
@@ -45,6 +46,9 @@
  * PORTS=1,0,0,0 for one player). Unset, no port is declared and each core
  * keeps its own default, which in GPGX includes the light gun it picks from
  * the cartridge header (Menacer and Justifier games).
+ * OPTIONS="name=value;..." sets core options by the part of their key after the
+ * core's prefix, in whichever core has them: OPTIONS="ym2413_core=nuked"
+ * compares our FM sound with GPGX's Nuked OPLL instead of its default MAME one.
  * INPUT="first-last:id;..." replaces the script and holds RetroPad button `id`
  * (0 B, 1 Y, 2 Select, 3 Start, 4-7 Up/Down/Left/Right, 8 A, 9 X, 10 L, 11 R)
  * for those frames.
@@ -110,14 +114,40 @@ static bool touchscreen;
 static const char *render_mode;
 static const char *sysdir = "target"; /* SYSTEM_DIR overrides */
 
-/* Core options are left at the cores' defaults (no value), except the light
- * gun input (GPGX reads a missing value as "touchscreen", while a frontend
- * passes the option's declared default, "lightgun") and optional RENDER. */
+/* OPTIONS="name=value;..." sets core options in either core, by the part of
+ * their key after "genesis_plus_gx_" or "blastcore_". */
+#define NOPTIONS 32
+static struct { char *name, *value; } options[NOPTIONS];
+static unsigned noptions;
+static void parse_options(const char *s) {
+    char *copy = strdup(s);
+    for (char *p = strtok(copy, ";"); p && noptions < NOPTIONS; p = strtok(NULL, ";")) {
+        char *eq = strchr(p, '=');
+        if (!eq) { fprintf(stderr, "OPTIONS: no value in \"%s\"\n", p); exit(2); }
+        *eq = 0;
+        options[noptions].name = p;
+        options[noptions++].value = eq + 1;
+    }
+}
+static const char *option(const char *key) {
+    static const char *const prefix[] = {"genesis_plus_gx_", "blastcore_"};
+    for (unsigned i = 0; i < 2; ++i)
+        if (!strncmp(key, prefix[i], strlen(prefix[i])))
+            for (unsigned k = 0; k < noptions; ++k)
+                if (!strcmp(key + strlen(prefix[i]), options[k].name)) return options[k].value;
+    return NULL;
+}
+
+/* Core options are left at the cores' defaults (no value), except those in
+ * OPTIONS, the light gun input (GPGX reads a missing value as "touchscreen",
+ * while a frontend passes the option's declared default, "lightgun") and
+ * optional RENDER. */
 static bool env(unsigned cmd, void *data) {
     switch (cmd) {
     case 15: { /* GET_VARIABLE */
         struct { const char *key, *value; } *v = data;
         size_t n = strlen(v->key);
+        if ((v->value = option(v->key))) return true;
         if (n >= 10 && !strcmp(v->key + n - 10, "_gun_input")) {
             v->value = touchscreen ? "touchscreen" : "lightgun";
             return true;
@@ -267,6 +297,9 @@ static bool measure(const struct core *c, struct measure *m) {
         double lr = (re[k] + re[j]) / 2, li = (im[k] - im[j]) / 2;
         double rr = (im[k] + im[j]) / 2, ri = (re[j] - re[k]) / 2;
         double pl = lr * lr + li * li, pr = rr * rr + ri * ri, u = c->band_t[k];
+        /* Fade the lowest band in: with a hard edge at 50 Hz, a loud wave below
+         * it leaks into whichever bins each core's rate puts just above. */
+        if (b == 0) { pl *= u; pr *= u; }
         bp[0] += pl; bp[1] += pr;
         m->band[0][b] += pl * (1 - u); m->band[0][b + 1] += pl * u;
         m->band[1][b] += pr * (1 - u); m->band[1][b + 1] += pr * u;
@@ -458,6 +491,7 @@ int main(int argc, char **argv) {
     const char *gun_input = getenv("GUN_INPUT");
     touchscreen = gun_input && !strcmp(gun_input, "touchscreen");
     render_mode = getenv("RENDER");
+    if (getenv("OPTIONS")) parse_options(getenv("OPTIONS"));
     if (getenv("SYSTEM_DIR")) sysdir = getenv("SYSTEM_DIR");
     struct game_info g = { argv[3], rom, len, NULL };
     /* Our core runs .sms, .gg, .sg and .sc content on the Master System VDP

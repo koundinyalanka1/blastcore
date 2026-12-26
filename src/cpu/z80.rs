@@ -673,6 +673,12 @@ impl Z80 {
         self.cycles += cycles * u64::from(passes);
     }
 
+    /// Whether the next step runs an instruction before any interrupt: the
+    /// one after `EI`, or the rest of a prefix chain.
+    pub(crate) fn irq_held(&self) -> bool {
+        !self.halted && self.hold != 0
+    }
+
     pub(crate) fn can_poll(&self) -> bool {
         !self.halted && !self.nmi_pending && self.hold == 0 && !(self.irq && self.iff1)
     }

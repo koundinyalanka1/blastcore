@@ -39,13 +39,15 @@ const Z80_JUMPED_BACK: u32 = 2;
 /// Samples by which the mix lags the sound chips: the PSG's band-limited steps
 /// (and the FM's matching delay), then the treble filter.
 const MIX_DELAY: usize = blip::DELAY + treble::DELAY;
-const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x13";
-/// Earlier versions: 18 without the treble filter's history and the Sega
-/// CD's audio delay, 17 also without the multi-game mapper's page,
+const STATE_MAGIC: &[u8; 8] = b"SMGEN\x00\x00\x14";
+/// Earlier versions: 19 with the YM2612 between two whole samples and its
+/// BUSY time apart, 18 also without the treble filter's history and the
+/// Sega CD's audio delay, 17 also without the multi-game mapper's page,
 /// 16 also without I2C EEPROM / J-Cart state,
 /// 15 without band-limited PSG and full YM2612 state,
 /// 14 also without the Z80 MEMPTR, 13 also without the sound clock,
 /// 12 also without the output filter.
+const STATE_MAGIC_13: &[u8; 8] = b"SMGEN\x00\x00\x13";
 const STATE_MAGIC_12: &[u8; 8] = b"SMGEN\x00\x00\x12";
 const STATE_MAGIC_11: &[u8; 8] = b"SMGEN\x00\x00\x11";
 const STATE_MAGIC_10: &[u8; 8] = b"SMGEN\x00\x00\x10";
@@ -56,13 +58,13 @@ const STATE_MAGIC_0C: &[u8; 8] = b"SMGEN\x00\x00\x0c";
 
 /// The YM2612 and the PSG run to each CPU access of either chip, as GPGX's
 /// `fm_update` and `psg_update` do, and to each mixing boundary. A YM2612
-/// sample starts every `YM_DIV` and a PSG tick comes every `PSG_DIV` master
-/// clocks, counted from power-on; an access affects the samples and ticks
-/// from its time on. An output sample is mixed once both chips have passed
-/// it.
+/// cycle takes `YM_CLK` and a sample `YM_DIV` master clocks, counted from the
+/// chip's last reset; a PSG tick comes every `PSG_DIV`, counted from
+/// power-on. An access affects the cycles and ticks from its time on. An
+/// output sample is mixed once both chips have passed it.
 #[derive(Clone, Debug)]
 struct SoundClock {
-    /// Frame-relative master clock at which the next YM2612 sample starts.
+    /// Frame-relative master clock at which the YM2612's sample at hand ends.
     ym_next: u32,
     /// Frame-relative master clock of the next PSG tick.
     psg_next: u32,
@@ -71,9 +73,9 @@ struct SoundClock {
     psg_blip: Blip,
     /// Delays FM output by `blip::DELAY` samples so it stays phase-aligned with `psg_blip`.
     fm_delay: Delay,
-    /// Contiguous sample blocks. Each mix consumes the shared prefix
-    /// and keeps only the samples by which one chip leads the other.
-    ym_out: Vec<(i32, i32)>,
+    /// The PSG's output samples, as `Ym2612::out` has the YM2612's. Each mix
+    /// consumes the shared prefix and keeps only the samples by which one
+    /// chip leads the other.
     psg_out: Vec<(i32, i32)>,
 }
 
@@ -87,28 +89,12 @@ const MIX_CAPACITY: usize = MIX_LINES * 4;
 impl SoundClock {
     fn new() -> Self {
         Self {
-            ym_next: 0,
+            ym_next: YM_DIV,
             psg_next: 0,
             psg_end: YM_DIV,
             psg_blip: Blip::new(),
             fm_delay: Delay::new(),
-            ym_out: Vec::with_capacity(MIX_CAPACITY),
             psg_out: Vec::with_capacity(MIX_CAPACITY),
-        }
-    }
-
-    /// GPGX `sound_update`: the YM2612 samples rendered at or after the
-    /// first sample time from the frame end `end` on (by an access made past
-    /// the end) are dropped and rendered again in the next frame, so the
-    /// chip, timers included, runs one sample ahead each time.
-    #[cfg(feature = "gpgx-parity")]
-    fn gpgx_slip(&mut self, end: u32) {
-        if self.ym_next >= end + YM_DIV {
-            let k = (self.ym_next - end) / YM_DIV;
-            for _ in 0..k {
-                self.ym_out.pop();
-            }
-            self.ym_next -= k * YM_DIV;
         }
     }
 
@@ -118,11 +104,11 @@ impl SoundClock {
         self.psg_end -= mclk;
     }
 
-    fn save(&self, w: &mut StateWriter) {
+    fn save(&self, ym_out: &[(i32, i32)], w: &mut StateWriter) {
         w.u32(self.psg_end);
         self.psg_blip.save(w);
         self.fm_delay.save(w);
-        for q in [&self.ym_out, &self.psg_out] {
+        for q in [ym_out, &self.psg_out] {
             w.u8(q.len() as u8);
             for i in 0..SOUND_QUEUE {
                 let (l, r) = q.get(i).copied().unwrap_or_default();
@@ -132,12 +118,12 @@ impl SoundClock {
         }
     }
 
-    fn load(&mut self, r: &mut StateReader) -> bool {
+    fn load(&mut self, ym_out: &mut Vec<(i32, i32)>, r: &mut StateReader) -> bool {
         self.psg_end = r.u32();
         self.psg_blip.load(r);
         self.fm_delay.load(r);
         let mut ok = true;
-        for q in [&mut self.ym_out, &mut self.psg_out] {
+        for q in [ym_out, &mut self.psg_out] {
             let n = r.u8() as usize;
             ok &= n <= SOUND_QUEUE;
             q.clear();
@@ -151,13 +137,13 @@ impl SoundClock {
         ok && self.psg_next < self.psg_end.saturating_add(PSG_DIV)
     }
 
-    fn load_legacy(&mut self, r: &mut StateReader) -> bool {
+    fn load_legacy(&mut self, ym_out: &mut Vec<(i32, i32)>, r: &mut StateReader) -> bool {
         self.psg_end = r.u32();
         let _ = (r.i32(), r.i32(), r.i32()); // legacy psg_sum
         self.psg_blip.clear();
         self.fm_delay.clear();
         let mut ok = true;
-        for q in [&mut self.ym_out, &mut self.psg_out] {
+        for q in [ym_out, &mut self.psg_out] {
             let n = r.u8() as usize;
             ok &= n <= SOUND_QUEUE;
             q.clear();
@@ -241,8 +227,6 @@ pub struct Hw {
     dma_end: u32,
     /// The Z80 waits for a 68000-memory DMA that runs past this line (GPGX `zstate & 4`).
     z80_dma_wait: bool,
-    /// Frame-relative master clock at which the YM2612 BUSY flag clears.
-    ym_busy: u32,
     /// Frame master clock that sets the interrupt acknowledge wait states
     /// (its E-clock phase is only worked out when an interrupt is taken).
     irq_mclk: i64,
@@ -336,28 +320,57 @@ impl Hw {
         }
     }
 
-    /// Run the YM2612 to frame master clock `t`: every sample that starts
-    /// before it (GPGX `fm_update`).
-    fn ym_to(&mut self, t: u32) {
-        let snd = &mut self.snd;
-        if snd.ym_next >= t {
-            return;
+    /// Run the YM2612 to an access at frame master clock `t`: end the
+    /// samples that are over by then (GPGX `fm_update`). Returns the cycle of
+    /// the sample at hand that the access comes before.
+    fn ym_to(&mut self, t: u32) -> u32 {
+        // In a sample's last cycle, that is the next one's first.
+        let over = (t + YM_CLK).saturating_sub(self.snd.ym_next);
+        if over > 0 {
+            self.end_ym_samples(over.div_ceil(YM_DIV));
         }
-        let span = t - snd.ym_next;
-        if span <= YM_DIV {
-            snd.ym_out.push(self.ym.clock());
-            snd.ym_next += YM_DIV;
-            return;
+        (t + YM_DIV)
+            .saturating_sub(self.snd.ym_next)
+            .div_ceil(YM_CLK)
+    }
+
+    fn end_ym_samples(&mut self, count: u32) {
+        self.snd.ym_next += count * YM_DIV;
+        self.ym.run(count);
+    }
+
+    /// The YM2612's reset pin at frame master clock `t`: a sample begins with
+    /// the next cycle. The one cut short counts as an output sample if most
+    /// of it is over.
+    fn reset_ym(&mut self, t: u32) {
+        let at = self.ym_to(t);
+        self.snd.ym_next += at * YM_CLK;
+        if self.ym_lead() < -(YM_DIV as i32) / 2 {
+            self.ym.run(1);
         }
-        let count = span.div_ceil(YM_DIV);
-        if count >= 4
-            && let Some(level) = self.ym.constant_span(count)
-        {
-            snd.ym_out.resize(snd.ym_out.len() + count as usize, level);
-        } else {
-            snd.ym_out.extend((0..count).map(|_| self.ym.clock()));
+        self.ym.reset();
+    }
+
+    /// How far ahead of the output's samples the YM2612's end, in master
+    /// clocks. They go together one by one.
+    fn ym_lead(&mut self) -> i32 {
+        self.ym.flush();
+        let samples = self.ym.out.len() as i32 - self.snd.psg_out.len() as i32;
+        self.snd.psg_end as i32 + samples * YM_DIV as i32 - self.snd.ym_next as i32
+    }
+
+    /// GPGX `sound_update`: the YM2612 cycles rendered from the frame end
+    /// `end` on (by an access made past it) are dropped and rendered again in
+    /// the next frame, so the chip, timers included, runs as many ahead each
+    /// time.
+    #[cfg(feature = "gpgx-parity")]
+    fn gpgx_slip(&mut self, end: u32) {
+        let left = (self.snd.ym_next - end) / YM_CLK;
+        let ahead = (self.ym.position() + left).saturating_sub(YM_DIV / YM_CLK);
+        self.snd.ym_next -= ahead * YM_CLK;
+        if self.ym_lead() > YM_DIV as i32 / 2 {
+            self.ym.out.pop();
         }
-        snd.ym_next += count * YM_DIV;
     }
 
     /// Run the PSG to frame master clock `t`: every tick before it (GPGX
@@ -700,33 +713,31 @@ impl Hw {
     fn z80_area_read(&mut self, a: u32, z80: bool) -> u8 {
         match a & 0x7fff {
             0..=0x3fff => self.zram[(a & 0x1fff) as usize],
-            // A discrete YM2612 drives status only at port 0, with BUSY held for
-            // 32 FM clocks after a data write (GPGX `YM2612_Read`).
-            0x4000..=0x5fff if a & 3 == 0 => {
+            0x4000..=0x5fff => {
                 let t = self.ym_time(z80);
-                self.ym_to(t);
-                self.ym.status() | if t < self.ym_busy { 0x80 } else { 0 }
+                let v = self.read_ym((a & 3) as u8, t);
+                #[cfg(feature = "trace")]
+                crate::trace::ym(true, a & 3, t, v);
+                v
             }
-            0x4000..=0x5fff => 0,
             _ => 0xff,
         }
+    }
+
+    /// A read of YM2612 port `port` at frame master clock `t`.
+    fn read_ym(&mut self, port: u8, t: u32) -> u8 {
+        let at = self.ym_to(t);
+        self.ym.read(at, port)
     }
 
     /// The frame master clock from which a YM2612 status read returns other
     /// than `v`, the status a read returned at the chip's current time: when
     /// BUSY clears or a timer sets its flag.
     fn ym_status_change(&self, v: u8) -> u32 {
-        let busy = if v & 0x80 != 0 {
-            self.ym_busy
-        } else {
-            u32::MAX
-        };
-        // A read runs the samples that start before it.
-        let flag = self
-            .ym
-            .samples_to_flag()
-            .map_or(u32::MAX, |j| self.snd.ym_next + j * YM_DIV + 1);
-        busy.min(flag)
+        // Reads after the cycle's start come before the next one.
+        self.ym.status_change(v).map_or(u32::MAX, |cycle| {
+            (self.snd.ym_next + cycle * YM_CLK + 1).saturating_sub(YM_DIV + YM_CLK)
+        })
     }
 
     /// The master clock at which a Z80 instruction (`instr`, as
@@ -780,16 +791,10 @@ impl Hw {
                 self.zram[(a & 0x1fff) as usize] = v
             }
             0x4000..=0x5fff => {
-                // Only a data write changes the sound, so only it brings the
-                // chip up to date (GPGX `YM2612_Write`): an address write
-                // just past the frame end must not render the next frame's
-                // first sample.
-                if a & 1 != 0 {
-                    let t = self.ym_time(z80);
-                    self.ym_to(t);
-                    self.ym_busy = (t.div_ceil(YM_CLK) + 32) * YM_CLK;
-                }
-                self.ym.write((a & 3) as u8, v)
+                #[cfg(feature = "trace")]
+                crate::trace::ym(false, a & 3, self.ym_time(z80), v);
+                let at = self.ym_to(self.ym_time(z80));
+                self.ym.write(at, (a & 3) as u8, v)
             }
             0x6000..=0x60ff => {
                 self.z80_bank = ((self.z80_bank >> 1) | ((v as u32 & 1) << 23)) & 0xff_8000;
@@ -801,9 +806,7 @@ impl Hw {
 
     fn set_z80_reset(&mut self, asserted: bool, z80: Option<&mut Z80>) {
         if asserted {
-            self.ym_to(self.frame_mclk + self.line_cycle);
-            self.ym.reset();
-            self.ym_busy = 0;
+            self.reset_ym(self.frame_mclk + self.line_cycle);
             if !self.z80_reset
                 && let Some(z) = z80
             {
@@ -1235,6 +1238,7 @@ impl MainBus<'_> {
         }
         match a {
             0..=0x3f_ffff => hw.cart.write8(a, v),
+            0x40_0000..=0x7f_ffff if hw.cart.sram_hit(a) => hw.cart.write8(a, v),
             0xa0_0000..=0xa0_ffff if hw.busack() => {}
             0xa0_0000..=0xa0_ffff => {
                 hw.z80_wait();
@@ -1250,7 +1254,13 @@ impl MainBus<'_> {
                     self.z80_ctl = 1 | u8::from(reset) << 1 | u8::from(on) << 2;
                 }
             }
-            0xa1_30f0..=0xa1_30ff if a & 1 != 0 => hw.cart.write_reg(a, v),
+            // The mapper is on D0-D7, so a byte written to an even address does
+            // not reach it. Premier Manager depends on that: it writes 0 to
+            // $A130F0 before it uses its backup RAM and $FF after. GPGX takes
+            // the 0 as $A130F1's, which hides the RAM.
+            0xa1_30f0..=0xa1_30ff if a & 1 != 0 || cfg!(feature = "gpgx-parity") => {
+                hw.cart.write_reg(a | 1, v)
+            }
             0xa1_3000..=0xa1_305f if !hw.cd_boot() => hw.cart.write_time(a),
             0xc0_0000..=0xdf_ffff if a & 0xe7_00e0 == 0xc0_0000 => {
                 hw.vdp_write(a, v as u16 * 0x101, true, a & 1 == 0)
@@ -1488,11 +1498,13 @@ impl Genesis {
         });
         let mut io = Io::new(export, pal);
         io.read_gun_profile(&cart.rom);
-        io.six_default = cart
-            .rom
-            .get(0x190..0x19e)
-            .is_some_and(|h| h.contains(&b'6'));
+        // The I/O field of a header, which names SEGA. Zany Golf (REV 00) has
+        // code there instead, and reads the pad as if it had three buttons.
+        let header = cart.rom[0x100..0x110].windows(4).any(|w| w == b"SEGA");
+        io.six_default =
+            cart.rom[0x190..0x19e].contains(&b'6') && (header || cfg!(feature = "gpgx-parity"));
         io.six_button = [io.six_default; 2];
+        io.revision = cart.console_version;
         let svp = svp::present(&cart.rom).then(|| Box::new(svp::Svp::new(&cart.rom)));
         let hw = Hw {
             ram: vec![0; 0x10000],
@@ -1522,7 +1534,6 @@ impl Genesis {
             z80_events: 0,
             dma_end: 0,
             z80_dma_wait: false,
-            ym_busy: 0,
             irq_mclk: 0,
             op: 0,
             irq_hold: None,
@@ -1635,7 +1646,6 @@ impl Genesis {
         self.hw.vdp = Vdp::new(pal);
         self.hw.vdp.sprite_limit = sprite_limit;
         self.hw.ym.reset();
-        self.hw.ym_busy = 0;
         self.hw.psg = Psg::new();
         self.hw.snd = SoundClock::new();
         let bypass = self.hp.bypass;
@@ -1716,8 +1726,7 @@ impl Genesis {
             let fetch = self.cpu.next_is_instruction();
             #[cfg(feature = "trace")]
             if fetch {
-                let (pc, line, mclk) = (self.cpu.pc, self.hw.vdp.line, self.cpu_mclk);
-                crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
+                crate::trace::m68k(self.frames, self.hw.vdp.line, self.cpu_mclk, &self.cpu);
             }
             if fetch && held.is_none() && self.cpu_mclk >= self.hw.refresh {
                 self.hw.refresh = self.cpu_mclk + REFRESH_MCLK;
@@ -1804,10 +1813,7 @@ impl Genesis {
         loop {
             debug_assert_eq!(ipl, bus.hw.vdp.ipl());
             #[cfg(feature = "trace")]
-            {
-                let (pc, line, mclk) = (self.cpu.pc, bus.hw.vdp.line, mclk);
-                crate::trace::m68k(self.frames, pc, line, mclk, &self.cpu.d, &self.cpu.a);
-            }
+            crate::trace::m68k(self.frames, bus.hw.vdp.line, mclk, &self.cpu);
             if mclk >= bus.hw.refresh {
                 bus.hw.refresh = mclk + REFRESH_MCLK;
                 mclk += 2 * 7;
@@ -1913,12 +1919,15 @@ impl Genesis {
             let now = self.hw.vdp.ipl();
             self.hw.irq_stale = (now != raised).then_some((raised, now));
         }
-        // GPGX takes an interrupt a VDP write raises inside that write
-        // (after the instruction it lets through), even past `target`.
-        if self.cpu_mclk >= target
-            && fetch
-            && (held.is_some() || mid || writes_sr(self.cpu.opcode()))
-        {
+        if self.cpu_mclk < target || !fetch {
+            return false;
+        }
+        // GPGX lets one instruction through and then takes the interrupt
+        // that a VDP write raises inside that write, even past `target`.
+        if self.hw.irq_hold.is_some() {
+            return true;
+        }
+        if held.is_some() || mid || writes_sr(self.cpu.opcode()) {
             let vdp = self.hw.vdp.ipl();
             let ipl = match self.hw.irq_stale {
                 Some((level, at)) if at == vdp => level,
@@ -1962,9 +1971,10 @@ impl Genesis {
                 crate::trace::z80(self.frames, z.pc, at, z.a, z.irq, z.iff1);
             }
             // A HALT, an interrupt being taken and code outside Z80 RAM
-            // access at the instruction's start.
+            // access at the instruction's start. The instruction after `EI`
+            // runs before the interrupt is taken.
             let z = &self.z80;
-            let instr = if z.halted | (z.irq & z.iff1) {
+            let instr = if z.halted | (z.irq & z.iff1) && !z.irq_held() {
                 u16::MAX
             } else {
                 z.pc
@@ -2024,9 +2034,7 @@ impl Genesis {
                     self.z80_mclk = resume;
                 }
                 if hw.z80_reset {
-                    hw.ym_to(hw.frame_mclk + t);
-                    hw.ym.reset();
-                    hw.ym_busy = 0;
+                    hw.reset_ym(hw.frame_mclk + t);
                 }
                 hw.z80_reset = false;
             }
@@ -2036,7 +2044,11 @@ impl Genesis {
     /// Run the sound chips to frame master clock `t` and mix every output
     /// sample both have passed.
     fn mix_audio(&mut self, t: u32) {
-        self.hw.ym_to(t);
+        if t >= self.hw.snd.ym_next {
+            let count = 1 + (t - self.hw.snd.ym_next) / YM_DIV;
+            self.hw.end_ym_samples(count);
+        }
+        self.hw.ym.flush();
         self.hw.psg_to(t);
         let rate = self.sample_rate() as u32;
         let taps = if self.hp.bypass {
@@ -2048,8 +2060,9 @@ impl Genesis {
         // damaged save state cannot panic a debug build.
         let add = |(a, b): (i32, i32), (c, d): (i32, i32)| (a.wrapping_add(c), b.wrapping_add(d));
         let snd = &mut self.hw.snd;
-        let n = snd.ym_out.len().min(snd.psg_out.len());
-        let samples = snd.ym_out.drain(..n).zip(snd.psg_out.drain(..n));
+        let ym_out = &mut self.hw.ym.out;
+        let n = ym_out.len().min(snd.psg_out.len());
+        let samples = ym_out.drain(..n).zip(snd.psg_out.drain(..n));
         for ((fl, fr), psg) in samples {
             // GPGX's levels, measured: 32 per YM2612 DAC step, 4,200 per PSG
             // channel at full volume (ROADMAP, 2026-12-04 audio entry).
@@ -2088,6 +2101,12 @@ impl Genesis {
             if pressed & button::Z != 0 {
                 p.page = (p.page + 1).min(7);
             }
+        }
+        if self.fresh
+            && let Some(s) = &mut self.hw.scd
+        {
+            // The frontend has loaded any saved backup RAM by now.
+            s.power_up_bram();
         }
         // Like GPGX, a frame runs from the VBlank line through the next active
         // display, so input polled here reaches the picture shown afterwards.
@@ -2156,9 +2175,8 @@ impl Genesis {
         }
         self.hw.vdp.background.end();
         #[cfg(feature = "gpgx-parity")]
-        self.hw.snd.gpgx_slip(total as u32 * LINE_MCLK);
+        self.hw.gpgx_slip(total as u32 * LINE_MCLK);
         self.hw.snd.rebase(total as u32 * LINE_MCLK);
-        self.hw.ym_busy = self.hw.ym_busy.saturating_sub(total as u32 * LINE_MCLK);
         self.hw.io.end_frame(total as u32 * LINE_MCLK);
         self.fresh = false;
         self.frames += 1;
@@ -2237,7 +2255,6 @@ impl Genesis {
         self.hw.vdp.save(&mut w);
         self.hw.psg.save(&mut w);
         self.hw.ym.save(&mut w);
-        w.u32(self.hw.ym_busy);
         w.u32(self.hw.frame_mclk);
         self.hw.io.save(&mut w);
         for b in [self.hw.z80_busreq, self.hw.z80_reset, self.hw.z80_irq] {
@@ -2272,7 +2289,7 @@ impl Genesis {
         self.hp.save(&mut w);
         self.treble.save(&mut w);
         self.cd_delay.save(&mut w);
-        self.hw.snd.save(&mut w);
+        self.hw.snd.save(&self.hw.ym.out, &mut w);
         if let Some(s) = &self.hw.svp {
             s.save(&mut w);
         }
@@ -2292,7 +2309,8 @@ impl Genesis {
 
     fn load_state_inner(&mut self, data: &[u8], allow_zero_pad: bool) -> bool {
         let version = match &data[..data.len().min(8)] {
-            m if m == STATE_MAGIC => 19,
+            m if m == STATE_MAGIC => 20,
+            m if m == STATE_MAGIC_13 => 19,
             m if m == STATE_MAGIC_12 => 18,
             m if m == STATE_MAGIC_11 => 17,
             m if m == STATE_MAGIC_10 => 16,
@@ -2337,12 +2355,13 @@ impl Genesis {
         let mut psg = self.hw.psg.clone();
         psg.load(&mut r);
         let mut ym = self.hw.ym.clone();
-        if version >= 16 {
-            ym.load(&mut r);
-        } else {
-            ym.load_legacy(&mut r);
+        match version {
+            20.. => ym.load(&mut r),
+            16.. => ym.load_whole_samples(&mut r),
+            _ => ym.load_legacy(&mut r),
         }
-        let (ym_busy, frame_mclk) = (r.u32(), r.u32());
+        let ym_busy = if version >= 20 { 0 } else { r.u32() };
+        let frame_mclk = r.u32();
         let mut io = self.hw.io.clone();
         if version >= 16 {
             io.load(&mut r);
@@ -2389,14 +2408,19 @@ impl Genesis {
         let mut snd = SoundClock::new();
         if version >= 16 {
             (snd.ym_next, snd.psg_next) = (clocks[2], clocks[3]);
-            if !snd.load(&mut r) {
+            if !snd.load(&mut ym.out, &mut r) {
                 return false;
             }
         } else if version >= 14 {
             (snd.ym_next, snd.psg_next) = (clocks[2], clocks[3]);
-            if !snd.load_legacy(&mut r) {
+            if !snd.load_legacy(&mut ym.out, &mut r) {
                 return false;
             }
+        }
+        if (14..20).contains(&version) {
+            // Those versions had the start of the next sample.
+            ym.set_busy(ym_busy.saturating_sub(snd.ym_next).div_ceil(YM_CLK));
+            snd.ym_next = snd.ym_next.saturating_add(YM_DIV);
         }
         if version == 15 {
             z80.wz = r.u16();
@@ -2429,7 +2453,7 @@ impl Genesis {
         self.treble = treble;
         self.cd_delay = cd_delay;
         self.hw.snd = snd;
-        (self.hw.ym_busy, self.hw.frame_mclk) = (ym_busy, frame_mclk);
+        self.hw.frame_mclk = frame_mclk;
         let (buttons, jcart_pads) = (self.hw.io.buttons, self.hw.io.jcart_pads);
         self.hw.io = io;
         self.hw.io.buttons = buttons;

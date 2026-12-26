@@ -4,7 +4,7 @@
 usage: scripts/compare-68k-trace.py gpgx.txt ours.txt
 
 Each line is `PC frame line cycle`, written before the instruction runs
-(docs/DIAGNOSTICS.md), and with MD_68KTRACE_REGS=1 then D0-D7 and A0-A7. An
+(docs/DIAGNOSTICS.md), and with MD_68KTRACE_REGS=1 then D0-D7, A0-A7 and SR. An
 entry that only one trace has is skipped when the next entries agree again:
 GPGX occasionally does not log an instruction. Prints the surrounding
 instructions of both traces with each one's cycles, and the registers that
@@ -47,7 +47,7 @@ def main():
             print(f"  {'gpgx':<30}  ours (cycles to the next entry)")
             for a, b in zip(show(gpgx, i), show(ours, j)):
                 print(f"{a:<32}| {b}")
-            names = [f"{r}{n}" for r in "DA" for n in range(8)]
+            names = [f"{r}{n}" for r in "DA" for n in range(8)] + ["SR"]
             for name, a, b in zip(names, gpgx[i][4:], ours[j][4:]):
                 if a != b:
                     print(f"  {name}: gpgx {a}, ours {b}")

@@ -8,6 +8,13 @@ pub const MAX_W: usize = 320;
 pub const MAX_H: usize = 240;
 pub const LINE_MCLK: u32 = 3420;
 
+/// The registers end at 23. This byte after them is 1 until the program first
+/// writes register 1. Mode 4, which a zero there selects, ignores registers
+/// above 10, but the boot ROM of most consoles starts a program in mode 5,
+/// and some set the others first (Flavio's DMA Test, FMLITE). GPGX shows
+/// nothing then.
+const MODE_UNSET: usize = 31;
+
 /// H counter by master clock within the line, for H32 and H40 (lines start
 /// where GPGX starts them, mid-HBlank). H32 counts every 20 clocks; H40 every
 /// 16, except during HSYNC, where the slower external pixel clock applies.
@@ -281,6 +288,7 @@ impl Vdp {
             regs: {
                 let mut r = [0; 32];
                 r[10] = 0xff;
+                r[MODE_UNSET] = u8::from(!cfg!(feature = "gpgx-parity"));
                 r
             },
             pending: false,
@@ -350,17 +358,14 @@ impl Vdp {
     pub fn odd_field(&self) -> bool {
         self.odd
     }
-    pub fn v30(&self) -> bool {
-        self.pal && self.regs[1] & 8 != 0
-    }
-    /// 192 lines until Mode 5 is enabled (the VDP powers up in Mode 4).
+    /// 192 lines until Mode 5 is enabled (the VDP powers up in Mode 4). A 60
+    /// Hz console loses vertical sync at 240 lines; GPGX shows them, so that a
+    /// PAL game run on one keeps its whole picture.
     pub fn active_lines(&self) -> u16 {
-        if self.regs[1] & 4 == 0 {
-            192
-        } else if self.v30() {
-            240
-        } else {
-            224
+        match self.regs[1] & 12 {
+            4 => 224,
+            12 => 240,
+            _ => 192,
         }
     }
     pub fn total_lines(&self) -> u16 {
@@ -573,7 +578,10 @@ impl Vdp {
             self.code = (self.code & 0x3c) | (v >> 14) as u8;
             if v & 0xc000 == 0x8000 {
                 let r = ((v >> 8) & 0x1f) as usize;
-                if self.mode5() || r <= 10 {
+                if r < 24 && (self.mode5() || r <= 10 || self.regs[MODE_UNSET] != 0) {
+                    if r == 1 {
+                        self.regs[MODE_UNSET] = 0;
+                    }
                     let old_r0 = self.regs[0];
                     let old_r12 = self.regs[12];
                     let mode5 = self.mode5();

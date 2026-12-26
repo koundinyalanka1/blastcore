@@ -365,32 +365,23 @@ treble filter; 118 in `hb_par`, before it and the 68000 address-error change).
 
 Work one accepted slice at a time, compare sweeps with the newest base of each
 set (homebrew: `hb_tr`, or `hb_trp` for a `gpgx-parity` build, both 2026-12-11
-on Linux, `hb_s5` on the macOS host; commercial: `tset2`), and record each
-slice in the log below. The
+on Linux, `hb_s5` on the macOS host; commercial: `tset3`, or `tset4p` for a
+`gpgx-parity` build, both 2026-12-25), and record each
+slice in the log below. Since 2026-12-26 the sweeps compare FM with GPGX's
+die-read chips, so their audio columns do not compare with those bases: set
+`OPTIONS=` to repeat an old one. The
 Phase 1–5 audit and the `tset1` triage (Slices 1–5 + M14h) reached `main` in
 `d261e77`; the log entries of 2026-12-10 to 2026-12-12 are merged into `main`
 (the last on 2026-12-12). For changes that must not alter the output
 (speed-ups, refactors), `bash scripts/check-exact.sh` compares every frame
 bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exact-comparison-between-builds-scriptscheck-exactsh)).
 
-1. **Remaining video-only outliers (only 9 ROMs across all 3,154!):**
-   - Mega Drive (4 ROMs, `r=0`): `Universal Driver Demo V4.0` (`v=1@44`), `Cool Spot (Beta)` (`v=2@438`), `Mick & Mack as the Global Gladiators (E)` (`v=1@8836`), `Ranger-X (U)` (`v=1@9604`).
-   - Master System / Game Gear (5 ROMs, `r=0`): `Excellent Dizzy Collection` SMS/GG (`v=2@2`), `Robocop versus The Terminator` GG (`v=4@4`), `Twisty by Charles MacDonald (PD)` GG (`v=9986@15`), `Phantasy Star - Retranslation` SMS (`v=2@2792`).
-   - SG-1000 already has **0** video-only failures.
-2. **Early Mega Drive RAM divergences (frames 2–255, licensed titles):**
-   - `Story of Thor (Beta)` (`r@7`), `Universal Soldier (U)` (`r@8`), `Wiz 'n' Liz (JUE)` (`r@9`), `Lost Vikings (E)` (`r@11`), `Robocop 3 (UE)` (`r@13`), `Mega SWIV (E)` (`r@16`), `Star Control (U) (REV 03)` (`r@4`), plus 17 frame-240–255 input-driven MD titles.
-   - Already diagnosed (skip as GPGX quirks): `Fatman (J)` / `Slaughter Sport` (`r=1@7`, GPGX `m68k_set_irq_delay` mid-`MOVE #$2000,SR` H-INT/VINT nesting), `Prince of Persia [T+Rus]` (`r@1`, GPGX `M68K_CHECK_PC_ADDRESS_ERROR OPT_OFF` in `docs/DIAGNOSTICS.md`), and the 4 `Sonic 2 - Ultimate Hack` ROMs (`r@1`, `v=0 a=0`).
-3. **8-bit (SMS / GG / SG-1000) early RAM and input-timing divergences:**
-   - GG/SMS frames 2–25: Compile cluster (`Madou Monogatari II/III`, `Puzlow Kids`, `Dr. Robotnik's Mean Bean Machine`, `Nazo Puyo 1/2` — verify `LD A, R` RNG vs VDP/timing), `Mortal Kombat` / `Mortal Kombat II` (`r@8`), `GP Rider` (`r@7`), `Power Strike II` (`r@15`), `Shadow of the Beast` (`r@18`), `Tintin au Tibet` (`r@21`), `Ultima IV` (`r@22`).
-   - SG-1000 frames 85–258 (13+ titles): `Hustle Chumy` (`r@85`), `Champion Boxing` (`r@92`), `C_So!` (`r@198`), `James Bond 007` (`r@240`), `Super Tank` / `Safari Hunting` (`r@241`), `Pachinko II` (`r@242`), `N-Sub` (`r@245`), `Rock n' Bolt` (`r@248`), `Orguss` (`r@252`), and `Flicky (Japan)` (`r@256 v@258`). Separate `LD A, R` RNG (known GPGX bug) from TMS9918 sprite/collision/VBlank/NMI timing.
-   - SMS qualification titles: `Micro Machines (Europe)` (`v@242 r@251`), `Ys - The Vanished Omens (USA)` (`a@15 r@303`), `Phantasy Star (USA) (Rev-A)` (`r@1660`, `v=0`).
-   - Also check the open M8u items (`2048 (grz)`, `Gau Dream`, `cix` audio@1374). Verify the first four zoom slots and leftmost Mode 4 collision on hardware. The December 12 controls sweep below leaves two differences to investigate.
-4. **Mega Drive and 8-bit audio-only clusters (700 MD, 22 SMS, 9 GG, 1 SG):**
-   - 257 of the 700 MD audio-only ROMs differ in ≤ 20 frames out of 10,000 (147 in ≤ 5 frames). The treble filter of 2026-12-11 removed a level difference above a few kHz on every system, so see which remain in the next commercial sweep (item 6) before you recalibrate `AUDIO_DB`/`AUDIO_SHAPE` with `AUDIO_LOG` and separate marginal high-frequency/note-attack differences and the documented upstream GPGX YM2612 frame-boundary slip (`Maou Renjishi`, `Lemmings (E)`, `Animaniacs`, etc.) from real chip/driver bugs (`Super Kick Off`, `Jurassic Park 2`, `Street Smart`, `American Gladiators`, SMS `Thunder Blade` `a=329@77`, `OutRun 3-D`, `Kenseiden`, `Cyborg Hunter`, SG `Q-bert` `a=830@438`).
-   - Homebrew that still differs in audio with a `gpgx-parity` build (`hb_trp`, 2026-12-11): Mega Drive `asciiwar` (`a=19@3648`) and Master System `blockquest` (`a=1@7070`). In `asciiwar`, an instrument keyed on channels 3 and 4 in frame 3636 (FB 5, algorithm 0; operator 2 DT 7 MUL 3, operator 3 DT 5 MUL 0, operator 4 SL 15 and D2R 29; written with bit 7 set in some registers, which both cores ignore) has harmonics up to 12 dB off GPGX's at the same levels. Both cores receive the same YM2612 writes at the same master clocks (scratch write logs, 2026-12-11), so compare the two operators' phase increments, envelopes and outputs sample by sample from that key-on.
-   - The YM2413 sine sweep now passes. Check envelopes, rhythm channels and instrument changes in music and compare timing before adjusting thresholds.
+1. **Finish the sweeps of the new YM2612.** The chip itself is done (2026-12-26, below). First run the 454 Mega Drive ROMs that the parity sweep has not reached, then a new base for the shipping build over all 3,154 ROMs, both with GPGX's die-read FM chips (the sweeps' new default). Use `JOBS=2` on the MacBook, which restarted at least twice under heavier sweeps.
+2. **Files that fail in both cores.** The survey of 2026-12-25 looked at the last picture of every file after 6,000 frames of scripted play. It cannot show a game that breaks later or needs a certain input. `Super 1998 Sonic 6` needs an unknown mapper.
+3. **Hardware checks still open:** the first four zoom slots and leftmost Mode 4 collision of the Master System VDP; what a console does with YM2413 writes that come too close together; the PSG of an Othello Multivision.
+4. **The parity sweep has no unexplained difference left** (`tset4p`, 2026-12-25, and the 1,839 Mega Drive ROMs run since against the die-read YM2612). Run it again after changes to timing, and look at any ROM that is not in the [lists](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity). In the homebrew set `returntogenesis`, `scorpionilluminati`, `io.sms`, and for a few frames `projectmd` and `tgunii`, still differ for known reasons. `asciiwar` is settled: it matches the die-read chip.
 5. **M14i (Cartridges/hardware) and M14k (Performance) for RetroPal G3/G4:**
-   - **M14i:** SVP done (2026-12-05). Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), unlicensed MD mappers/protections (`Sonic Jam 6`, `Whac-A-Critter`, `Rockman X3`, `Pocket Monsters 1/2`, `A Bug's Life`, `King of Fighters 98`, `Super Bubble Bobble`, `Super King Kong 99`, Realtec), SMS Korean/MSX/Zemina/4-Pak mappers, extensions (`mdx`/`68k`/`sgd`/`bms`), BIOS option, Power Base Converter & ROM database.
+   - **M14i:** the SVP, GPGX's unlicensed Mega Drive boards (`src/genesis/cart/db.rs`) and its Master System mappers (`src/sms/carts.rs`) are done. Open: Sonic & Knuckles lock-on (`sk.bin`/`sk2chip.bin`), the Game Genie and Action Replay with a game on top, extensions (`mdx`/`68k`/`sgd`/`bms`), the BIOS option and the Power Base Converter.
    - **M14k:** the render skip, the state loads without a ROM copy, the halved Mega Drive frame time (2026-12-05), `blastcore_render=double field`, NTSC/LCD/pack filter optimizations (−28% to −33%), RetroPal Mega Drive option exposure, and Sonic 2 / T5 Android & iOS verification (2026-12-06) are done. Open: physical TV/device qualification (T6) and `overclock`. Speed: on a Linux x86-64 cloud host with RetroPal's commercial test set (2026-12-15, at `c00a6f4`, after the wait-loop skip and the YM2612, memory, renderer and scheduler speed-ups), a Mega Drive frame takes 1.24 to 1.80 times GPGX's CPU time and a Master System, Game Gear or SG-1000 frame 1.54 to 2.13 times (medians of five runs; single runs vary by up to a quarter on that host). Earlier figures (2.0 to 2.4 and 1.5 to 2.0 times on the same games before those slices; 3.3 to 3.5 and 2.4 to 2.6 times with homebrew ROMs on 2026-12-11; about 2.2 and 5 times on Apple silicon on 2026-12-05) came from other hosts, games or revisions, so compare ratios only on one host.
    - **M14k speed, next (2026-12-20)**. Recheck the three Game Gear gaps on Linux AArch64 and the five Genesis gaps on Android AArch64 separately. Keep all 327 games in the regression sweep.
      1. Prioritize Comix Zone, Papi Commando Remix, VilQ Adventure, Virtua Worm 2 and MegaGames 3 in 1 on Android. Keep Error Rush in x86-64 checks. Check CPU and YM2612 costs and sprite-heavy frames. Keep tracking Sonic 3 deadline misses separately from average FPS.
@@ -398,19 +389,134 @@ bit for bit with the previous revision ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md#exa
      3. Use both library orders with `AV_SYNC=1 AV_ROWS=...`. Measure speaker and display timing, sustained power and temperature on low-end devices. Check signed builds and real Pico and Sega CD media with any required BIOSes.
    - **M14l:** Libretro M3U and disc controls work. Next verify RetroPal handling and continue Sega CD CHD, backup RAM options, audio controls and MSU-MD. M14j core input and RetroPal Sega touch forwarding are complete and verified in T4/T5.
 6. **Next commercial sweep and RetroPal qualification (`M14o`):**
-   - After the next batch of fixes, run `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3`.
+   - `BASE=<previous tag> bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 <tag>` sweeps the shipping build. For a parity sweep, build it first as [DIAGNOSTICS.md](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity) shows.
    - Build RetroPal's iOS Blastcore frameworks. RetroPal's `main` pins Blastcore `0b857b3` and ships Android jniLibs of that build since `9d5fdb9` (2026-12-18). Build the `iphoneos` frameworks on macOS and complete T6 physical-device qualification (arm64 Android phone, iPhone, iPad, Android TV including 32-bit ARM TV, 30-minute thermal/A-V listening check, and 10-minute two-device netplay).
    - For a later pin, rebuild RetroPal's Android jniLibs with `python3 scripts/core_builder.py build --platform android --core blastcore`, or with `CORE_FILTER=blastcore bash scripts/build_libretro_cores.sh --pinned` where the Obelisk submodule is not initialized. Both rewrite RetroPal's notices; commit the libraries with the pin. Pushing them needs `lfs.github.com` among the cloud environment's allowed hosts, because Git LFS confirms each upload there.
 7. **Known standing notes:**
    - `cpu::m68000::base_cycles` derives per-opcode cycles on a synthetic bus; validate data-dependent opcodes if a VDP-status trace points there.
    - Genesis Poker's RAM difference is expected (M8n).
-   - Deliberate hardware differences from GPGX `51348f6` (11 documented entries, including Lethal Enforcers II level-2 EXT IRQ ACK preserving pending H-INT, the Master System line interrupt that a status read on the line boundary cancels, the 68000 address-error status word and time, and the `CHK` trap time) are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6). A `gpgx-parity` build reproduces most of them, with other GPGX artifacts, for sweeps ([Parity builds](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)).
+   - Deliberate differences from GPGX `51348f6`, each with its games and its test, are tracked in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6). A `gpgx-parity` build reproduces most of them, with other GPGX artifacts, for sweeps ([Parity builds](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity)).
    - Rebuild the Android library and APK after any C ABI change (see `AGENTS.md`).
 
 **Historical verification:** the earlier M2d handoff passed 29 tests on Ubuntu.
 That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
+
+### 2026-12-26 · The YM2612 follows the die
+
+Host: macOS 27.2 on Apple silicon, Rust 1.100. ROMs and sweep results stay local.
+
+`src/chips/ym2612.rs` is a new, independent model of the chip, to the cycle.
+GPGX's default core approximates it; its slow `ym2612=nuked (ym2612)` option,
+read from the die, is the reference. The model puts out the same samples and
+status reads as that one, at a fraction of its cost.
+[DIAGNOSTICS.md](docs/DIAGNOSTICS.md#ym2612-against-the-die-read-core) says how
+to compare and what is left out.
+
+| Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| Samples and status reads as from the die: when each operator and channel takes up a register, the envelopes, LFO, timers and busy flag, the order of the sums, and the DAC. | Replays against Nuked OPN2 (local tools); `random_accesses_sound_like_the_die_read_chip` | 900 random scripts of 211,000 samples and 3,000 frames of Combat Cars: no sample and no read differs. Earlier versions matched on 5,800 more scripts and on Battletech, which was **not run** again. **Not modelled:** the test register `$21`, and the bits of `$2C` other than 3 and 5. |
+| `$2C` bit 5 gives the DAC all slots. Combat Cars and Universal Soldier silence their music with it during a pause; in GPGX's default core held notes drone on. | `a_test_bit_gives_the_dac_every_slot`; both games against the die-read core | Silent, as people report from consoles ([links](docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6)). **Not checked** on a console by us. |
+| The sweeps compare FM with GPGX's die-read chips by default (`OPTIONS` in `scripts/sweep-gpgx.sh`). | The sweeps below | Audio columns do not compare with `tset3` and earlier. |
+| The parity build no longer copies the two faults of GPGX's default YM2612. The frame-boundary slip now counts cycles of the chip. | Parity sweep, 10,000 frames per ROM, 1,839 of 2,293 Mega Drive ROMs | 1,797 match in every frame. The other 42 have known reasons: 35 as in `tset4p`, 6 a cycle count that GPGX does not restart with the chip, and Combat Cars, whose pause overflows GPGX's renderer. **Not run:** the other 454 ROMs. The first 1,644 ran before `$2C` bit 5 was added, which changes only the two games above. |
+| Homebrew Mega Drive set, parity build, before `$2C` bit 5. | `core_diff`, 10,000 frames each | 58 of 62 match, `asciiwar` among them. `projectmd` and `tgunii` match once GPGX's cycle count is corrected; `returntogenesis` and `scorpionilluminati` were known. |
+| Shipping build, before `$2C` bit 5, 78 Mega Drive games, 3,000 frames. | `core_diff` with the die-read YM2612 | 34 match in every frame, against 10 with the old model. The rest are deliberate differences or were **not looked into** one by one. |
+| Mega Drive states are version 20. Versions 14 to 19 still load. | `states_of_earlier_versions_play_on` | Pass. A note held across the load may differ in its last bits. Builds before this one cannot load the new states. |
+| Speed against the build of `tset3` | Instructions of a normal frame, frames 1,200 to 1,800 of 24 games (OS counters, Apple M4 Pro) | 17 Mega Drive games take 2.7 to 16.2% fewer; seven 8-bit games are unchanged (within 0.3%). Against GPGX with its default YM2612, a Mega Drive frame takes 0.47 to 0.83 times the instructions and 0.42 to 0.72 times the cycles. GPGX with its die-read chip takes 18 to 22 million instructions a frame, this build 1.3 to 4.2 million. |
+| Tone levels | `bash scripts/check-tones.sh` | Pass, 0.17 dB at most. |
+| Baseline and mobile cores | `bash scripts/check.sh`; `bash scripts/check-mobile.sh` | Pass: 353 library tests, 426 with all features, both demo lines and the C checks; the Android (arm64, armv7, x86-64), iOS and host cores. |
+| **Not run** | A sweep of the shipping build with this change; `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, `scripts/arm-count.sh` (Linux); Sega CD and Pico software; phones and TVs | The C ABI did not change. |
+
+### 2026-12-25 · Files that GPGX does not run, and the end of the parity sweep
+
+Host: macOS 27.2 on Apple silicon, Rust 1.100. ROMs and sweep results stay local.
+
+**Files that fail in both cores.** A comparison with GPGX counts these as
+matches. So the shipping build ran each of the 3,154 files of the commercial
+set alone for 6,000 frames, and the last picture of each was looked at; the
+Mega Drive files also ran with each region's console forced. Fifty files that
+GPGX does not run, or shows wrongly, now work:
+
+| Files | Reason | Fix |
+| ---: | --- | --- |
+| 20 Mega Drive | Hacks, translations and bad dumps whose game adds up the ROM and stops because the header still has an old sum | The right sum, for these dumps only (`STALE_CHECKSUMS`) |
+| 12 Mega Drive | The region field asks for a console that the game refuses or crashes on; one needs a console with a boot ROM | The original field, or version 1 of the console (`REGION_FIELDS`, `NEEDS_VERSION_1`) |
+| 7 Mega Drive homebrew | They write VDP registers above 10 before register 1 | The VDP hears them, as after the boot ROM (`MODE_UNSET`) |
+| 2 Mega Drive | Datel's Pro Action Replays keep their stack in RAM of their own; GPGX crashes | 64 KiB of it (`ACTION_REPLAY_RAM`). Their menus work; the codes they patch into a game are **not emulated**. |
+| 8 Game Gear | Conversions to the Master System that need its palette and Pause button | The Game Gear's Master System mode (`MORE_CARTS`) |
+| 1 Game Gear | A translation of Shining Force Gaiden that starts with IX high and sets the mapper's bank shift by accident | Both, for this dump only |
+
+What is left has other causes: bad dumps, missing hardware (X-Band,
+LaserActive, Sega Channel), hacks that crash on a console too, and `Super 1998
+Sonic 6`, whose mapper is **unknown**. 772 Mega Drive dumps have a wrong sum in
+their header. Correcting them all would break 27 and repair 20, so the list
+stays closed; a hack that is not on it still stops, as on a console.
+
+**Parity sweep (`tset4p`)**, as `tset3p` in the entry below, with the fixes of
+both entries and GPGX's Nuked YM2413 core for the Master System:
+
+| System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SG-1000 | 68 | 68 | 68 | 68 | 68 |
+| Master System | 262 | 222 | 262 | 222 | 262 |
+| Game Gear | 531 | 531 | 531 | 531 | 531 |
+| Mega Drive | 2,293 | 2,257 | 2,274 | 2,279 | 2,257 |
+
+The other 76 have [known reasons](docs/DIAGNOSTICS.md#parity-builds-gpgx-parity):
+two faults of GPGX in the sound of 40 Master System games, 12 files that crash
+it, and 24 more that run into something GPGX does not emulate or that no
+console would run.
+
+| Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| The Z80 instruction after an `EI` counts its bus wait from its access, also with an interrupt waiting. | `a_z80_read_after_ei_waits_from_its_access_with_the_interrupt_line_up`; HardBall 3 | HardBall 3 matches (it differed in 1,292 frames of sound and 425 of RAM). |
+| An interrupt raised by a VDP write is taken after one more instruction, also at the very end of a line. | `a_vblank_enabled_at_the_end_of_a_frame_is_taken_in_that_frame`; Hellfire (U) | Matches. |
+| A byte written to an even address of `$A130F0-$A130FF` does not reach the mapper. | `a_byte_written_to_an_even_mapper_address_does_not_switch_backup_ram`; Premier Manager | Its saves work. GPGX hides the RAM just when the game writes to it. |
+| A second 68000 address error is taken unless the first is still in progress. | `a_second_address_error_without_an_rte_between_is_taken`, `an_address_error_in_a_handler_is_an_instructions`; FELIZ 2005! | It restarts as its author meant, and stays halted in GPGX. |
+| 240 lines also at 60 Hz, as in GPGX. | `a_picture_has_240_lines_at_both_rates`; Robocop vs The Terminator (U) [T+Rus] | Matches. A console would lose vertical sync. |
+| Backup RAM of a Sega CD is formatted at power-on, as in GPGX. | `backup_ram_without_a_volume_is_formatted_at_power_on` | Pass. **Not checked** with a commercial game: the set has none. |
+| A 6-button pad forgets the pulses of TH 1.73 ms after the first, to the clock. GPGX counts line ends from the last. | `six_button_count_ends_a_time_after_its_first_pulse`, `six_button_mark_lasts_as_long_as_on_a_console`; Joystick Test Program | Its three screens agree with the values it prints for a Genesis: `0117` where a console's lie between `0110` and `0120`. Of the commercial games only one frame of Samurai Shodown changes. |
+| A `6` in the I/O field asks for a 6-button pad only in a header that names SEGA. | `only_a_header_asks_for_a_six_button_pad`; Zany Golf (REV 00) | It has code there, and reads a pad with three buttons. |
+| Two YM2612 faults of GPGX reproduced in the parity build only: CSM key-on, and vibrato in channel 3's special mode. | `a_csm_key_on_blocks_only_channel_3s_keys`, `vibrato_keeps_each_channel_3_operators_own_detune` | 13 games match. |
+| `core_diff` fades the lowest band in between 50 and 90 Hz. | The parity sweep | A sharp edge at 50 Hz made 20-odd games differ in a few frames each, by how the two output rates put a wave below 50 Hz. |
+| The YM2413 also takes two values for one register within a sample. | 300 random scripts, R-Type; `a_second_value_for_a_register_gets_there_a_turn_sooner` | R-Type, the last Master System game that differed for a reason of ours, matches GPGX with its two faults corrected. |
+| Shipping sweep `tset3`, 10,000 frames. | `BASE=tset2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset3` | 1,510 of 3,154 ROMs match GPGX in every frame (`tset2`: 1,263): 1,048 Mega Drive, 102 Master System, 336 Game Gear, 24 SG-1000. 210 differ earlier than in `tset2`. The parity build matches GPGX in 179 of those, so deliberate differences are the cause; 30 more are Master System games with FM music, and one is Sega Channel. |
+| Shipping builds before and after the fixes of this entry, in two steps. | Picture, sound and memory of every frame (`tests/core_hash.c`): 2,293 Mega Drive files for 3,000 frames, and the 861 others | Only the 50 files above change, and Zany Golf (REV 00) and one frame of Samurai Shodown (U). A first form of the pad's time also changed Ottifants (E) and True Lies (F); the exact one does not. |
+| Speed against `f84b280`, for this entry and the one below. | Instructions per frame of 24 games (`tests/core_bench.c`, 1,800 frames, Apple M4 Pro) | 17 Mega Drive games take 0.05 to 0.33% fewer. Seven 8-bit games without FM music take 0.05 to 0.30% more. |
+| Baseline and mobile cores. | `bash scripts/check.sh`; `bash scripts/check-mobile.sh` | Pass: 345 library tests, 418 with all features, both demo lines and the C checks; the Android (arm64, armv7, x86-64), iOS and host cores. |
+| **Not run** | `scripts/check-flutter.sh`, `scripts/check-retroarch.sh`, `scripts/arm-count.sh` (Linux) | The C ABI did not change. The register rule and the backup RAM were **not tried** with Sega CD or Pico software. |
+
+### 2026-12-25 · The YM2413 follows the die, and the whole test set in a parity build
+
+Host: macOS 27.2 on Apple silicon, Rust 1.100. ROMs and sweep results stay local.
+
+**Parity sweep of the commercial set (`tset3p`).** A `gpgx-parity` build of
+`f84b280` against GPGX `51348f6`, 10,000 frames of scripted play per ROM:
+
+| System | ROMs | Identical in video, audio and RAM | Video | Audio | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SG-1000 | 68 | 67 | 68 | 67 | 68 |
+| Master System | 262 | 223 | 262 | 223 | 262 |
+| Game Gear | 531 | 530 | 530 | 530 | 530 |
+| Mega Drive | 2,293 | 2,215 | 2,271 | 2,236 | 2,252 |
+
+GPGX itself crashes on 12 of the Mega Drive ROMs. These are parity figures: the
+shipping build differs in more games, by the documented GPGX faults that it
+does not share. The last such sweep of the shipping build is `tset2`.
+
+| Change | Check | Observed result and remaining limitation |
+| --- | --- | --- |
+| `core_diff` takes `OPTIONS="name=value;..."` for core options, so the FM sound can be compared with GPGX's Nuked OPLL instead of its default MAME core. | `OPTIONS="ym2413_core=nuked" target/core_diff ...` | Used for every FM figure below. |
+| `src/chips/ym2413.rs` rewritten as an independent model of the chip, a sample at a time: operator order, when each operator sees a write, the envelope generator, the rhythm section's phases and noise, and the DAC. | Replays against Nuked OPLL (local tools); `random_writes_sound_like_the_die_read_chip` | 23 instrument and drum scripts, seven recorded games of 1.9 million samples and 640 random scripts of 300,000 samples: no sample differs. **Not modelled:** the test register `$0F`. (Two values for one register within a sample came later the same day, above.) |
+| 39 games that set up the FM chip (36 of them play notes on it), parity build against GPGX with its Nuked core. The set has 47 games that play FM notes; [DIAGNOSTICS.md](docs/DIAGNOSTICS.md#ym2413-against-the-die-read-core) has the figures for all of them. | `core_diff`, 10,000 frames each | Differing audio frames fell from 22,529 with the old model to 100, all from two GPGX faults: a DC step as FM is switched on and a mute that reaches back in time. With those two corrected in a local GPGX build, all 39 games match in every frame. Against GPGX's default core 22,207 frames differ, as that core is itself an approximation. |
+| Two more GPGX faults reproduced in the parity build only: the YM2413 loses its place at the end of some frames, and PSG levels wait for the next tick. | Same; `the_fm_chip_keeps_time_across_frames`, `a_psg_level_sounds_from_the_clock_of_its_write`, `an_fm_mute_spares_the_sound_before_it` | They explained every difference left in nine games, among them the PSG-only ones in Double Hawk, Dynamite Dux and Rambo III. The PSG change also settled the homebrew game Block Quest. |
+| Q\*bert keeps the discrete SN76489AN of the SG-1000 in the shipping build. The parity build follows GPGX, which gives SG-1000 II cartridges the integrated chip. | `every_sg1000_console_has_the_discrete_psg`; `core_diff` | SG-1000: 68 of 68 identical in the parity build. The Othello Multivision's chip is inferred, **not checked** on a board. |
+| Master System states are version 14, with the new FM layout. Versions 6–13 still load. | `state_of_version_13_loads_with_its_fm_layout`, `a_version_13_state_plays_on` | Pass. A note held across the load may differ in its last bits. |
+| Speed. Envelopes that cannot move are skipped by one bit mask per timer step. | `CPU_TIME=1 PAIR=... target/core_bench`, 3,000 frames, both orders | The first exact version cost 57 ns a sample against 31 ns before; now 30.5 ns. Four FM games run 1–6% faster than at `f84b280`; Phantasy Star and Sonic the Hedgehog are unchanged. `scripts/arm-count.sh` was **not run** (Linux only). |
+| Nothing else changes. | `bash scripts/check-exact.sh roms.txt 3000` with 108 games of all four systems | 103 identical to `f84b280`; the other five are FM games and differ in audio only. |
+| Homebrew set, parity build. | `core_diff`, 10,000 frames each | 123 of 126 identical. `asciiwar`, `scorpionilluminati` and `io.sms` were known. |
+| Baseline | `bash scripts/check.sh` | Pass: 324 default and 397 all-feature library tests, libretro smoke, offline rcheevos and the RA client check. `scripts/check-mobile.sh`, `scripts/check-flutter.sh` and `scripts/check-retroarch.sh` were **not run**. |
 
 ### 2026-12-20 · Longer Genesis replays and release checkpoint (M14k)
 

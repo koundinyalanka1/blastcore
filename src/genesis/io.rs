@@ -60,8 +60,9 @@ pub struct Io {
     /// Serial registers $0F-$1F (TxData, RxData, S-Ctrl for each port).
     serial: [u8; 9],
     count: [u8; 2],
-    /// Lines since the last TH rise; the 6-button counter resets after 26.
-    timeout: [u8; 2],
+    /// Frame-relative master clock at which a 6-button pad forgets its count
+    /// of TH's rises (GPGX: the line ends left until then).
+    until: [u32; 2],
     /// Frame-relative master clock of the current access.
     pub now: u32,
     /// TH as seen by each pad and the time a 0->1 change via the pull-up
@@ -90,7 +91,7 @@ pub struct Io {
     /// 4-Way Play TH/TR/TL latch from port B and per-pad 6-button state.
     latch: u8,
     way_count: [u8; 4],
-    way_timeout: [u8; 4],
+    way_until: [u32; 4],
     way_th: [bool; 4],
     way_latency: [u32; 4],
     /// Sega Activator per port: `buttons` holds the 16 IR sensors; (TH/D0 state, step).
@@ -113,10 +114,36 @@ pub struct Io {
     pub pal: bool,
     /// Sega CD attached: clears the `!DISK` bit (bit 5) of the version register.
     pub scd: bool,
+    /// The console's version number, the version register's low bits: 0 before
+    /// the models with a boot ROM.
+    pub revision: u8,
 }
 
 /// Power-on serial registers: TxData $FF/$FF/$FB, the rest 0 (GPGX `io_reset`).
 const SERIAL_RESET: [u8; 9] = [0xff, 0, 0, 0xff, 0, 0, 0xfb, 0, 0];
+
+/// A 6-button pad of GPGX keeps its count for 27 line ends after the last of
+/// the four rises of TH.
+const GPGX_PAD: bool = cfg!(feature = "gpgx-parity");
+
+/// How long a 6-button pad keeps its count from the first rise of TH, in
+/// ninths of a line, so that what is left of it fits in a state's byte. A
+/// capacitor runs down in 1.6-1.8 ms (measured by Ein Terakawa, "Interface
+/// Protocol of SEGA MegaDrive's 6-Button-Controller"). This is 1.73 ms, the
+/// middle of what the Joystick Test Program (PD) prints for a Genesis.
+const PAD_TIME: u32 = if GPGX_PAD { 27 } else { 245 };
+const PAD_TICK: u32 = if GPGX_PAD { 1 } else { super::LINE_MCLK / 9 };
+
+/// What is left of the pads' times at the end of a frame, for a state.
+fn ticks_left<const N: usize>(until: [u32; N]) -> [u8; N] {
+    until.map(|t| (t / PAD_TICK).min(255) as u8)
+}
+
+fn read_ticks<const N: usize>(r: &mut StateReader) -> [u32; N] {
+    let mut left = [0; N];
+    r.bytes_into(&mut left);
+    left.map(|t| u32::from(t) * PAD_TICK)
+}
 
 impl Io {
     pub fn new(export: bool, pal: bool) -> Self {
@@ -131,6 +158,7 @@ impl Io {
             export,
             pal,
             scd: false,
+            revision: 0,
             ..Self::default()
         }
     }
@@ -140,14 +168,14 @@ impl Io {
         self.ctrl = [0; 3];
         self.serial = SERIAL_RESET;
         self.count = [0; 2];
-        self.timeout = [0; 2];
+        self.until = [0; 2];
         self.th = [true; 2];
         self.latency = [0; 2];
         self.mice = [Mouse::RESET; 2];
         self.team = [(0x60, 0); 2];
         self.latch = 0;
         self.way_count = [0; 4];
-        self.way_timeout = [0; 4];
+        self.way_until = [0; 4];
         self.way_th = [true; 4];
         self.way_latency = [0; 4];
         self.act = [(0x40, 0); 2];
@@ -160,6 +188,11 @@ impl Io {
     pub fn end_frame(&mut self, mclk: u32) {
         for l in self.latency.iter_mut().chain(&mut self.way_latency) {
             *l = l.saturating_sub(mclk);
+        }
+        if !GPGX_PAD {
+            for t in self.until.iter_mut().chain(&mut self.way_until) {
+                *t = t.saturating_sub(mclk);
+            }
         }
     }
 
@@ -174,8 +207,29 @@ impl Io {
 
     /// TH driven high as an output while the pad still sees it low; after
     /// four rises the pad stays in 3-button mode.
-    fn pad_rise(&self, p: usize) -> bool {
-        self.ctrl[p] & 0x40 != 0 && self.data[p] & 0x40 != 0 && !self.th[p] && self.count[p] < 4
+    fn pad_rise(&mut self, p: usize) {
+        if self.ctrl[p] & 0x40 != 0 && self.data[p] & 0x40 != 0 && !self.th[p] {
+            (self.count[p], self.until[p]) = self.count_rise(self.count[p], self.until[p]);
+        }
+    }
+
+    /// A 6-button pad's count as it is now: none once its time is over.
+    fn counted(&self, count: u8, until: u32) -> u8 {
+        if GPGX_PAD || self.now < until {
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Counts a rise of TH, up to four. The first starts the pad's time.
+    fn count_rise(&self, count: u8, until: u32) -> (u8, u32) {
+        match self.counted(count, until) {
+            n @ 0..4 if GPGX_PAD => (n + 1, PAD_TIME),
+            0 => (1, (self.now / PAD_TICK + PAD_TIME) * PAD_TICK),
+            n @ 1..4 => (n + 1, until),
+            n => (n, until),
+        }
     }
 
     fn th_update(&mut self, p: usize) {
@@ -190,23 +244,18 @@ impl Io {
         }
     }
 
-    /// Once per line, like GPGX `gamepad_refresh`: the 6-button counter
-    /// times out about 1.6 ms after the last TH rise.
+    /// Once per line, GPGX `gamepad_refresh`: its pads forget their counts
+    /// at the end of a line.
     pub fn line(&mut self) {
-        // Keep each fixed-size bank separate so the compiler can
-        // advance all six timeouts without an iterator state machine.
-        #[inline(always)]
-        fn advance<const N: usize>(counts: &mut [u8; N], timeouts: &mut [u8; N]) {
-            for (n, t) in counts.iter_mut().zip(timeouts) {
-                // A damaged save can contain any byte, including 255.
-                *t = t.wrapping_add(1);
-                if *t > 26 {
-                    (*n, *t) = (0, 0);
+        if GPGX_PAD {
+            let pads = self.count.iter_mut().chain(&mut self.way_count);
+            for (n, t) in pads.zip(self.until.iter_mut().chain(&mut self.way_until)) {
+                *t = t.saturating_sub(1);
+                if *t == 0 {
+                    *n = 0;
                 }
             }
         }
-        advance(&mut self.count, &mut self.timeout);
-        advance(&mut self.way_count, &mut self.way_timeout);
     }
 
     pub fn set_tap(&mut self, p: usize, tap: Tap) {
@@ -218,7 +267,7 @@ impl Io {
         self.team = [(0x60, 0); 2];
         self.latch = 0;
         self.way_count = [0; 4];
-        self.way_timeout = [0; 4];
+        self.way_until = [0; 4];
         self.way_th = [true; 4];
         self.way_latency = [0; 4];
     }
@@ -361,7 +410,8 @@ impl Io {
     }
 
     fn pad(&self, p: usize) -> u8 {
-        let (b, six, n) = (self.buttons[p], self.six_button[p], self.count[p]);
+        let (b, six) = (self.buttons[p], self.six_button[p]);
+        let n = self.counted(self.count[p], self.until[p]);
         self.pad_lines(self.th[p], self.latency[p], b, six, n)
     }
 
@@ -369,9 +419,9 @@ impl Io {
         if mask & 0x40 != 0 {
             self.way_latency[i] = 0;
             let hi = v & 0x40 != 0;
-            if hi && !self.way_th[i] && self.way_count[i] < 4 {
-                self.way_count[i] += 1;
-                self.way_timeout[i] = 0;
+            if hi && !self.way_th[i] {
+                (self.way_count[i], self.way_until[i]) =
+                    self.count_rise(self.way_count[i], self.way_until[i]);
             }
             self.way_th[i] = hi;
         } else {
@@ -481,7 +531,8 @@ impl Io {
     }
 
     pub fn version(&self) -> u8 {
-        (self.export as u8) << 7 | (self.pal as u8) << 6 | if self.scd { 0 } else { 0x20 }
+        let disk = if self.scd { 0 } else { 0x20 };
+        (self.export as u8) << 7 | (self.pal as u8) << 6 | disk | self.revision
     }
 
     /// Register index = (address >> 1) & 15.
@@ -500,7 +551,7 @@ impl Io {
                             self.way_latency[i],
                             self.tap_pads[i],
                             true,
-                            self.way_count[i],
+                            self.counted(self.way_count[i], self.way_until[i]),
                         )
                     }
                     1 if self.tap[1] == Tap::WayPlay => 0x7f,
@@ -532,11 +583,7 @@ impl Io {
                     0 | 1 if self.activator[p] => self.activator_write(p),
                     0 | 1 if self.xe[p] => self.xe_write(p),
                     0 | 1 if self.mouse[p] => self.mouse_write(p, v, self.ctrl[p]),
-                    // After four rises the pad stays in 3-button mode.
-                    0 | 1 if self.pad_rise(p) => {
-                        self.count[p] += 1;
-                        self.timeout[p] = 0;
-                    }
+                    0 | 1 => self.pad_rise(p),
                     _ => {}
                 }
                 if p < 2 {
@@ -552,9 +599,8 @@ impl Io {
                     return;
                 }
                 self.ctrl[p] = v;
-                if p < 2 && self.plain_pad(p) && self.pad_rise(p) {
-                    self.count[p] += 1;
-                    self.timeout[p] = 0;
+                if p < 2 && self.plain_pad(p) {
+                    self.pad_rise(p);
                 }
                 if p < 2 {
                     self.th_update(p);
@@ -590,7 +636,7 @@ impl Io {
         w.bytes(&self.data);
         w.bytes(&self.ctrl);
         w.bytes(&self.count);
-        w.bytes(&self.timeout);
+        w.bytes(&ticks_left(self.until));
         for m in self.mice {
             w.bytes(&[m.state, m.counter, m.wait]);
         }
@@ -610,7 +656,7 @@ impl Io {
             w.u32(self.latency[p]);
         }
         w.bytes(&self.serial);
-        w.bytes(&self.way_timeout);
+        w.bytes(&ticks_left(self.way_until));
         for i in 0..4 {
             w.bool(self.way_th[i]);
             w.u32(self.way_latency[i]);
@@ -619,7 +665,7 @@ impl Io {
 
     pub fn load(&mut self, r: &mut StateReader) {
         self.load_legacy(r);
-        r.bytes_into(&mut self.way_timeout);
+        self.way_until = read_ticks(r);
         for i in 0..4 {
             self.way_th[i] = r.bool();
             self.way_latency[i] = r.u32();
@@ -630,7 +676,7 @@ impl Io {
         r.bytes_into(&mut self.data);
         r.bytes_into(&mut self.ctrl);
         r.bytes_into(&mut self.count);
-        r.bytes_into(&mut self.timeout);
+        self.until = read_ticks(r);
         for m in &mut self.mice {
             let mut b = [0; 3];
             r.bytes_into(&mut b);
@@ -662,7 +708,7 @@ impl Io {
             self.latency[p] = r.u32();
         }
         r.bytes_into(&mut self.serial);
-        self.way_timeout = [0; 4];
+        self.way_until = [0; 4];
         self.way_th = [true; 4];
         self.way_latency = [0; 4];
     }
@@ -670,21 +716,52 @@ impl Io {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gpgx-parity")]
     #[test]
-    fn pad_timeouts_advance_independently_across_both_banks() {
+    fn a_gpgx_pad_counts_line_ends_from_its_last_pulse() {
         let mut io = Io::new(true, false);
-        io.count = [1, 2];
-        io.timeout = [25, 26];
-        io.way_count = [3, 4, 5, 6];
-        io.way_timeout = [26, 0, 255, 27];
+        (io.count, io.until) = ([1, 2], [2, 1]);
+        (io.way_count, io.way_until) = ([3, 4, 1, 2], [1, 27, 255, 0]);
         io.line();
-        assert_eq!(io.count, [1, 0]);
-        assert_eq!(io.timeout, [26, 0]);
-        assert_eq!(io.way_count, [0, 4, 5, 0]);
-        assert_eq!(io.way_timeout, [0, 1, 0, 0]);
-        io.line();
-        assert_eq!(io.count, [0, 0]);
-        assert_eq!(io.timeout, [0, 1]);
+        assert_eq!((io.count, io.until), ([1, 0], [1, 0]));
+        assert_eq!(
+            (io.way_count, io.way_until),
+            ([0, 4, 1, 0], [0, 26, 254, 0])
+        );
+        assert_eq!(io.count_rise(1, 1), (2, 27));
+    }
+
+    /// Two pads marked near the end of a frame keep the mark into the next,
+    /// each for its own time, and a state keeps what is left to the clock.
+    #[cfg(not(feature = "gpgx-parity"))]
+    #[test]
+    fn a_pads_time_runs_on_through_a_new_frame_and_a_state() {
+        let frame = 262 * super::super::LINE_MCLK;
+        let mut io = Io::new(true, false);
+        for p in 0..2 {
+            io.write(4 + p, 0x40);
+            for (k, th) in [0, 0x40, 0, 0x40, 0].into_iter().enumerate() {
+                io.now = frame - 5000 + p * 2000 + k as u32 * 500;
+                io.write(1 + p, th);
+            }
+        }
+        io.end_frame(frame);
+        let mut w = StateWriter::new();
+        io.save(&mut w);
+        let mut copy = Io::new(true, false);
+        copy.load(&mut StateReader::new(&w.buf));
+        for p in 0..2 {
+            let end = |io: &mut Io| {
+                (0..frame).find(|&now| {
+                    io.now = now;
+                    io.read(1 + p) & 15 != 0
+                })
+            };
+            let first_rise = 4500 - p * 2000;
+            let time = end(&mut io).unwrap() + first_rise;
+            assert!((92_720..=93_100).contains(&time), "pad {p}: {time}");
+            assert_eq!(end(&mut copy), end(&mut io), "pad {p}");
+        }
     }
 
     #[test]
@@ -702,11 +779,10 @@ mod tests {
         let mut r = StateReader::new(&w.buf);
         io.load(&mut r);
         assert!(!r.bad && r.at_end());
-        assert_eq!(io.timeout, [255; 2]);
+        assert_eq!(io.until, [255 * PAD_TICK; 2]);
         io.line();
-        // The 4 Way Play's timeouts come from the state the same way.
-        io.way_timeout = [255; 4];
-        io.line();
+        io.end_frame(262 * super::super::LINE_MCLK);
+        assert_eq!(io.count_rise(255, 0).0, if GPGX_PAD { 255 } else { 1 });
     }
 
     #[test]
@@ -882,5 +958,66 @@ mod tests {
         assert_eq!(reads[5] & 0x0f, 0, "third TH=0 identifies 6 buttons");
         assert_eq!(reads[6] & 0x0f, 0x0b, "fourth TH=1 returns X");
         assert_eq!(io.read(0), 0xa0);
+    }
+
+    /// The Joystick Test Program (PD, 1999) prints what it read "on a real
+    /// Genesis": with 1492 cycles between the edges of TH, five pulses that
+    /// repeat for all of its 19 rows.
+    #[test]
+    fn six_button_count_ends_a_time_after_its_first_pulse() {
+        let mut io = Io::new(true, false);
+        io.write(4, 0x40);
+        io.write(1, 0x40);
+        // TH is high for 100 lines first.
+        let mut lines = 0;
+        let mut row = |io: &mut Io, n: u32| -> Vec<u8> {
+            (n * 10..n * 10 + 10)
+                .map(|step| {
+                    io.now = 100 * 3420 + step * 1492 * 7;
+                    while lines < io.now / 3420 {
+                        io.line();
+                        lines += 1;
+                    }
+                    io.write(1, if step % 2 == 0 { 0x40 } else { 0 });
+                    io.read(1)
+                })
+                .collect()
+        };
+        let console = [0x7f, 0x33, 0x7f, 0x33, 0x7f, 0x30, 0x7f, 0x3f, 0x7f, 0x33];
+        let same = (0..19).filter(|&n| row(&mut io, n) == console).count();
+        assert_eq!(same == 19, !cfg!(feature = "gpgx-parity"), "{same} rows");
+    }
+
+    /// Its second test holds TH low after the third fall, and counts how
+    /// often a loop of 46 cycles still reads the pad's mark: between $110 and
+    /// $120 times.
+    #[test]
+    fn six_button_mark_lasts_as_long_as_on_a_console() {
+        for phase in (0..3420).step_by(171) {
+            let mut io = Io::new(true, false);
+            io.write(4, 0x40);
+            let (mut time, mut line) = (phase, 0);
+            let mut wait = |io: &mut Io, clocks: u32| {
+                time += clocks;
+                io.now = time;
+                while line < time / 3420 {
+                    io.line();
+                    line += 1;
+                }
+            };
+            // The edges come 62 and 70 cycles apart, the loop 36 after the
+            // last. The memory refresh adds 2 cycles to every 128 of the loop.
+            for (th, cycles) in [(0, 62), (0x40, 70), (0, 62), (0x40, 70), (0, 36)] {
+                io.write(1, th);
+                wait(&mut io, cycles * 7);
+            }
+            let mut loops = 0;
+            while io.read(1) == 0x30 {
+                loops += 1;
+                wait(&mut io, 46 * 7 * 130 / 128);
+            }
+            let console = (0x110..=0x120).contains(&loops);
+            assert!(console || cfg!(feature = "gpgx-parity"), "{loops:#x}");
+        }
     }
 }

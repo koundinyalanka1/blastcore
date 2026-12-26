@@ -19,6 +19,27 @@ mod tests;
 use cd::{Cd, Disc};
 use gfx::Gfx;
 
+/// The label that ends formatted backup RAM, as the boot ROM's memory manager
+/// writes it: the volume's name, room for the number of free blocks and two
+/// signatures.
+const BRAM_LABEL: [u8; 64] = *b"___________\0\0\0\0\x40\
+    \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+    SEGA_CD_ROM\0\x01\0\0\0\
+    RAM_CARTRIDGE___";
+
+/// Format backup RAM unless it holds a volume already. The label gives the
+/// number of free 64-byte blocks, all but three, four times.
+fn format_bram(ram: &mut [u8]) {
+    let at = ram.len() - BRAM_LABEL.len();
+    if ram[at + 32..] == BRAM_LABEL[32..] {
+        return;
+    }
+    let free = ((ram.len() / 64 - 3) as u16).to_be_bytes();
+    ram.fill(0);
+    ram[at..].copy_from_slice(&BRAM_LABEL);
+    ram[at + 16..at + 24].copy_from_slice(&[free; 4].concat());
+}
+
 #[derive(Clone)]
 pub struct SubHw {
     pub bios: Vec<u8>,
@@ -675,6 +696,13 @@ impl Scd {
         }
         // Keep frontend-visible allocations stable.
         (self.hw.prg, self.hw.word, self.hw.bram) = (prg, word, bram);
+    }
+
+    /// Backup RAM without a volume (no save yet, or a damaged one) would make
+    /// the boot ROM ask for it to be formatted, and games could not save
+    /// before that. Like GPGX, format it when the console starts.
+    pub fn power_up_bram(&mut self) {
+        format_bram(&mut self.hw.bram);
     }
 
     /// Insert (or with `None`, eject) a disc image.

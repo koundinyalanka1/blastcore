@@ -757,6 +757,8 @@ pub struct Cart {
     /// Pier Solar's SPI EEPROM, present on its T-5740 board only.
     spi: Option<spi::EepromSpi>,
     pub regions: Regions,
+    /// The version number of the console that the program needs.
+    pub console_version: u8,
     /// For each 64 KiB page of $000000-$3FFFFF, the ROM offset of its
     /// first byte when every read in the page is a plain ROM read through
     /// a linear mapping, else [`SLOW`]: the 68000's fast path
@@ -774,6 +776,12 @@ pub struct Cart {
 
 /// A [`Cart`] fast-path entry for a page whose reads take the full path.
 const SLOW: u32 = u32::MAX;
+
+/// Where Datel's two Pro Action Replays have 64 KiB of RAM: above the 4 MiB of
+/// the game that they are plugged under, at $420000 or $600000. No other
+/// cartridge starts with its stack there: a few have such an address, but with
+/// a top byte that is not 0. (GPGX crashes when it loads an Action Replay.)
+const ACTION_REPLAY_RAM: std::ops::Range<u32> = 0x40_0000..0x80_0000;
 
 impl Cart {
     pub fn new(data: &[u8]) -> Result<Self, String> {
@@ -798,11 +806,22 @@ impl Cart {
             let n = rom.len();
             rom[n - 2] = 0xff;
         }
+        let sums = sums(&rom);
+        let mut console_version = 0;
+        if !cfg!(feature = "gpgx-parity") {
+            if let Some((_, field)) = REGION_FIELDS.iter().find(|(of, _)| *of == sums) {
+                rom[0x1f0..0x1f4].copy_from_slice(*field);
+            }
+            console_version = u8::from(sums == NEEDS_VERSION_1);
+            if STALE_CHECKSUMS.contains(&sums) {
+                rom[0x18e..0x190].copy_from_slice(&sums.1.to_be_bytes());
+            }
+        }
         let be32 = |a: usize| u32::from_be_bytes([rom[a], rom[a + 1], rom[a + 2], rom[a + 3]]);
         let product = &rom[0x180..0x18e];
         let intl = &rom[0x150..0x180];
         let sp = be32(0);
-        let checksum = u16::from_be_bytes([rom[0x18e], rom[0x18f]]);
+        let checksum = sums.0;
 
         let (mut start, mut end, mut has_sram) = (0x20_0000u32, 0x20_ffffu32, false);
         let ra_detected = &rom[0x1b0..0x1b2] == b"RA";
@@ -843,6 +862,8 @@ impl Cart {
         {
             // Pugsy (copy protection writes outside ROM) and Sonic 2 have no backup RAM.
             has_sram = false;
+        } else if ACTION_REPLAY_RAM.contains(&sp) {
+            (start, end, has_sram) = (sp & 0xff_0000, sp | 0xffff, true);
         } else if rom.len() <= 0x20_0000 {
             // Undeclared backup RAM still works on hardware with such boards.
             has_sram = true;
@@ -908,7 +929,7 @@ impl Cart {
             end | 0xffff
         };
         let (banked, banks) = power_on_banks(&rom, sram_over_rom);
-        let regions = detect_regions(&rom);
+        let regions = detect_regions(&rom, sums);
         let size = if spi.is_some() {
             spi::SIZE
         } else {
@@ -964,6 +985,7 @@ impl Cart {
             rom_writable: false,
             spi,
             regions,
+            console_version,
             fast: [SLOW; 64],
             linear_end: 0,
             no_fast: 0,
@@ -976,8 +998,18 @@ impl Cart {
         matches!(self.board, Board::Codemasters { has_jcart: true })
     }
 
+    /// What a read above the first 4 MiB finds: the end of a larger ROM, or an
+    /// Action Replay's RAM.
     pub fn linear_ext_read(&self, a: u32) -> Option<u8> {
+        if self.sram_hit(a) {
+            return Some(self.rom_or_sram_read8(a));
+        }
         (!self.banked && (a as usize) < self.rom.len()).then(|| self.rom[a as usize])
+    }
+
+    /// The RAM that a frontend keeps in a file. An Action Replay has no battery.
+    pub fn battery_ram(&mut self) -> Option<&mut Vec<u8>> {
+        (self.has_sram && !ACTION_REPLAY_RAM.contains(&self.sram_start)).then_some(&mut self.sram)
     }
 
     pub fn reset(&mut self) {
@@ -1017,7 +1049,7 @@ impl Cart {
         self.eeprom.is_none() && self.spi.is_none() && self.has_sram && self.sram_enabled
     }
 
-    fn sram_hit(&self, a: u32) -> bool {
+    pub(super) fn sram_hit(&self, a: u32) -> bool {
         self.sram_active() && a >= self.sram_start & 0xff_0000 && a <= self.sram_map_end
     }
 
@@ -1836,15 +1868,71 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Header region detection with GPGX `loadrom.c`'s overrides for cartridges
-/// whose header region field disagrees with the console they require.
-fn detect_regions(rom: &[u8]) -> Regions {
-    let product = &rom[0x180..0x18e];
-    let checksum = u16::from_be_bytes([rom[0x18e], rom[0x18f]]);
+/// Programs that refuse the console their region field asks for, by the
+/// header's checksum and the sum of the words from $200, with the field that
+/// they need. Most are dumps whose first region letter was changed to U. Two
+/// of those games add up the header as well, and stop. GPGX runs none.
+const REGION_FIELDS: [((u16, u16), &[u8; 4]); 11] = [
+    ((0x1833, 0x1833), b"J   "), // Sonic 2 Delta II v0.8 (crashes overseas)
+    ((0x3b8d, 0x3b8d), b"J   "), // Sonic 2 Delta II v0.9 (crashes overseas)
+    ((0x4184, 0x4184), b"EJU "), // Blades of Vengeance (sums the header)
+    ((0x5aad, 0x87c9), b"J   "), // Monster World IV [T-Eng_partial]
+    ((0x72ef, 0x72ef), b"C   "), // FIFA Soccer 97 (sums the header)
+    ((0x77ae, 0x77ae), b"J   "), // Monster World IV
+    ((0x77ae, 0xa95f), b"J   "), // Monster World IV [T+Eng1.02]
+    ((0x84a4, 0x84a4), b"E   "), // Pebble Beach Golf Links (E)
+    ((0xc1da, 0xc1da), b"E   "), // The Smurfs (E)
+    ((0xdc04, 0xdc04), b"U   "), // Shinobi III [T+Por] (B, for Brazil)
+    ((0xf418, 0xf418), b"E   "), // The Chaos Engine (E)
+];
+
+/// Demolition Man (Beta) looks up the low bits of the console's version
+/// number, not its region, in the string "JUxE", and wants the letter in its
+/// region field. That has U, so it needs a console of version 1: the models
+/// with a boot ROM.
+const NEEDS_VERSION_1: (u16, u16) = (0xef34, 0xef34);
+
+/// Hacks, translations and damaged dumps, by their header's checksum and the
+/// sum of their words. The game adds itself up and stops if the header has
+/// another sum, on a console too; here the header gets the right one. This is
+/// a list because other dumps need the wrong one: in five the game's own test
+/// has been reversed.
+const STALE_CHECKSUMS: [(u16, u16); 20] = [
+    (0x0c47, 0xce9a), // Soleil [T+Ita0.5]
+    (0x0d1a, 0x908b), // ECCO [T+Ser1.0]
+    (0x2121, 0x61c9), // Contra - Hard Corps [T+Rus]
+    (0x264a, 0x3fd1), // Sonic The Hedgehog - Splats The Rabbit
+    (0x28bc, 0x0000), // Phantasy Star II (J) [x]
+    (0x2bca, 0x25e3), // Fatal Labyrinth, translated
+    (0x4a20, 0x0678), // Thunder Force III (U)
+    (0x4a20, 0xc8ca), // Thunder Force II (U)
+    (0x4c92, 0x4fec), // Sonic The Hedgehog 2 - Omega
+    (0x5b74, 0xb882), // Rambo III (REV 00) [p1]
+    (0x6161, 0x5783), // California Games [T+Por]
+    (0x65b4, 0x8ecf), // Super Monaco GP (REV 02) [T+Por]
+    (0x65b5, 0x8ed0), // Super Monaco GP (REV 01) [T+Por]
+    (0x7447, 0x93db), // Streets of Rage 2 [T+Por]
+    (0x7447, 0xa38f), // Streets of Rage 2 [T+Rus]
+    (0x7c50, 0xc884), // Two Crude Dudes (J) [x]
+    (0x8f77, 0xd08a), // The Story of Thor [T+Rus]
+    (0xdb77, 0xfe72), // Shove It! [T+Por]
+    (0xe89b, 0xd716), // Altered Beast (REV 02) [T+Por]
+    (0xed02, 0xfade), // Golden Axe (REV 00) [T+Por]
+];
+
+/// The header's checksum, and the sum of the words from $200.
+fn sums(rom: &[u8]) -> (u16, u16) {
     let (words, _) = rom[0x200..].as_chunks::<2>();
-    let real_checksum = words
+    let sum = words
         .iter()
         .fold(0u16, |acc, &w| acc.wrapping_add(u16::from_be_bytes(w)));
+    (u16::from_be_bytes([rom[0x18e], rom[0x18f]]), sum)
+}
+
+/// Header region detection with GPGX `loadrom.c`'s overrides for cartridges
+/// whose header region field disagrees with the console they require.
+fn detect_regions(rom: &[u8], (checksum, real_checksum): (u16, u16)) -> Regions {
+    let product = &rom[0x180..0x18e];
     let force_pal = (contains_bytes(product, b"T-45033") && checksum == 0x0f81)
         || contains_bytes(product, b"T-69046-50")
         || contains_bytes(product, b"T-120106-00")

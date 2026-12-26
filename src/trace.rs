@@ -62,25 +62,29 @@ pub fn z80(frame: u64, pc: u16, mclk: u32, a: u8, irq: bool, iff1: bool) {
 /// `MD_68KTRACE`: PC, frame, VDP line and master clock within the line,
 /// before the bus refresh delay (GPGX's `v_counter` and
 /// `m68k.cycles - mcycles_vdp`). `MD_68KTRACE_FRAMES=first-last` keeps only
-/// those frames; `MD_68KTRACE_REGS=1` appends D0-D7 and A0-A7.
-pub fn m68k(frame: u64, pc: u32, line: u16, mclk: u32, d: &[u32; 8], a: &[u32; 8]) {
+/// those frames; `MD_68KTRACE_REGS=1` appends D0-D7, A0-A7 and SR.
+pub fn m68k(frame: u64, line: u16, mclk: u32, cpu: &crate::cpu::m68000::M68000) {
     FRAME.store(frame, Ordering::Relaxed);
     static TRACE: OnceLock<(Trace, bool)> = OnceLock::new();
     let (trace, regs) = TRACE.get_or_init(|| {
         let regs = std::env::var_os("MD_68KTRACE_REGS").is_some();
         (Trace::open("MD_68KTRACE", None, "MD_68KTRACE_FRAMES"), regs)
     });
-    let regs = Regs(if *regs { Some((d, a)) } else { None });
+    let regs = Regs(regs.then_some(cpu));
+    let pc = cpu.pc & 0xff_ffff;
     trace.line(frame, format_args!("{pc:06X} {frame} {line} {mclk}{regs}"));
 }
 
 /// The registers of a 68000 trace line, each after a space.
-struct Regs<'a>(Option<(&'a [u32; 8], &'a [u32; 8])>);
+struct Regs<'a>(Option<&'a crate::cpu::m68000::M68000>);
 
 impl std::fmt::Display for Regs<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        for r in self.0.into_iter().flat_map(|(d, a)| d.iter().chain(a)) {
-            write!(f, " {r:08X}")?;
+        if let Some(cpu) = self.0 {
+            for r in cpu.d.iter().chain(&cpu.a) {
+                write!(f, " {r:08X}")?;
+            }
+            write!(f, " {:04X}", cpu.sr())?;
         }
         Ok(())
     }
@@ -128,4 +132,16 @@ pub fn zwatch(who: u32, t: u32, addr: u32, v: u8) {
         let frame = FRAME.load(Ordering::Relaxed);
         t_.line(frame, format_args!("{frame} {who:07X} {t} {v:02X}"));
     }
+}
+
+/// Appends one line per YM2612 access of the Mega Drive to the file named by
+/// `MD_FMLOG`: frame, frame master clock, `w` or `r`, the port (0-3) and the
+/// byte written or the status read. `MD_68KTRACE_FRAMES=first-last` keeps
+/// only those frames.
+pub fn ym(read: bool, port: u32, t: u32, v: u8) {
+    static LOG: OnceLock<Trace> = OnceLock::new();
+    let frame = FRAME.load(Ordering::Relaxed);
+    let op = if read { 'r' } else { 'w' };
+    LOG.get_or_init(|| Trace::open("MD_FMLOG", None, "MD_68KTRACE_FRAMES"))
+        .line(frame, format_args!("{frame} {t} {op} {port} {v:02X}"));
 }

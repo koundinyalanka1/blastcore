@@ -386,8 +386,7 @@ impl Machine {
             // A Mode 1 cartridge keeps its own battery RAM.
             (Self::Md(g), SAVE_RAM) => match &mut g.hw.scd {
                 Some(s) if !(s.mode1 && g.hw.cart.has_sram) => Some(&mut s.hw.bram),
-                _ if g.hw.cart.has_sram => Some(&mut g.hw.cart.sram),
-                _ => None,
+                _ => g.hw.cart.battery_ram(),
             },
             (Self::Ms(m), SYSTEM_RAM) => Some(&mut m.hw.ram),
             (Self::Ms(m), SAVE_RAM) if !m.hw.sram.is_empty() => Some(&mut m.hw.sram),

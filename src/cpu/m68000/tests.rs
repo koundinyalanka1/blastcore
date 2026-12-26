@@ -512,6 +512,65 @@ fn a_chk_trap_takes_38_or_40_cycles_by_how_it_compared() {
     }
 }
 
+/// A handler may leave an address error without RTE (FELIZ 2005! starts the
+/// program again), and the next error is then an ordinary one. Only a fault
+/// while the exception is stacked halts a 68000; GPGX halts here.
+#[test]
+fn a_second_address_error_without_an_rte_between_is_taken() {
+    let mut bus = WriteLogBus::new();
+    bus.put32(3 * 4, 0x3300);
+    bus.put16(0x1000, 0x3010); // MOVE.W (A0),D0
+    bus.put16(0x3300, 0x4e71); // NOP
+    let mut cpu = M68000::new();
+    cpu.set_state(0x2700, 0x4000, 0x5000);
+    for halts in [false, cfg!(feature = "gpgx-parity")] {
+        cpu.pc = 0x1000;
+        cpu.a[0] = 0x2001;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.halted, halts);
+        if !halts {
+            assert_eq!(cpu.pc, 0x3300);
+            cpu.step(&mut bus);
+        }
+    }
+    // An RTE ends it.
+    cpu.reset(&mut bus);
+    cpu.set_state(0x2700, 0x4000, 0x5000);
+    bus.put16(0x3300, 0x4e73);
+    for _ in 0..3 {
+        cpu.pc = 0x1000;
+        cpu.step(&mut bus);
+        assert_eq!((cpu.pc, cpu.halted), (0x3300, false));
+        // Drop the seven-word frame's first four words, as handlers do.
+        cpu.a[7] += 8;
+        cpu.step(&mut bus);
+        assert!(!cpu.halted);
+    }
+}
+
+/// The status word's I/N bit tells whether the exception processing itself
+/// faulted. An instruction of a handler is an instruction all the same (Mean
+/// Bean Machine (J) [x] crashes in one); GPGX sets the bit until the RTE.
+#[test]
+fn an_address_error_in_a_handler_is_an_instructions() {
+    let mut bus = WriteLogBus::new();
+    bus.put32(3 * 4, 0x3300);
+    bus.put32(4 * 4, 0x3100);
+    bus.put16(0x1000, 0x4afc); // ILLEGAL
+    bus.put16(0x3100, 0x3010); // MOVE.W (A0),D0
+    let mut cpu = M68000::new();
+    cpu.set_state(0x2700, 0x4000, 0x5000);
+    cpu.pc = 0x1000;
+    cpu.a[0] = 0x2001;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3100);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3300);
+    let status = bus.read16(cpu.a[7]);
+    let marked = cfg!(feature = "gpgx-parity");
+    assert_eq!(status & 0x1f, 0x15 | if marked { 8 } else { 0 });
+}
+
 #[test]
 fn rejects_68020_only_cmpi_tst_checks_chk_movem_and_double_fault() {
     let mut bus = WriteLogBus::new();

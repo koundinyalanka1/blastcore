@@ -2,7 +2,7 @@
 //! the CRC-32 of the ROM (without a copier header). The data is the Genesis
 //! Plus GX game database (`cart_hw/sms_cart.c`): console, region, mapper or
 //! on-board chip, YM2413 soundtrack, 3-D glasses and the controller port 1
-//! peripheral.
+//! peripheral. `MORE_CARTS` adds the ones that database lacks.
 
 use super::Device;
 
@@ -112,11 +112,15 @@ pub(crate) struct Cart {
     pub fm: bool,
     pub glasses: bool,
     pub device: Option<Device>,
+    /// Starts with the Z80's IX at `$FFFF`: at power-on it holds anything,
+    /// and this cartridge's loader gets through only if it is high.
+    pub high_ix: bool,
 }
 
 /// The database entry for a ROM's CRC-32.
 pub(crate) fn find(crc: u32) -> Option<Cart> {
-    let f = CARTS[CARTS.binary_search_by_key(&crc, |c| c.0).ok()?].1;
+    let entry = |t: &[(u32, u16)]| Some(t[t.binary_search_by_key(&crc, |c| c.0).ok()?].1);
+    let f = entry(CARTS).or_else(|| entry(MORE_CARTS))?;
     Some(Cart {
         console: [
             Console::MasterSystem,
@@ -153,6 +157,7 @@ pub(crate) fn find(crc: u32) -> Option<Cart> {
             Some(Device::GraphicBoard),
             Some(Device::MasterTap),
         ][(f >> 13 & 7) as usize],
+        high_ix: crc == 0x2346_5dfb,
     })
 }
 
@@ -538,3 +543,49 @@ const CARTS: &[(u32, u16)] = &[
     (0xff67359b, USA | SMS2 | SEGA), // DataStorm (homebrew)
     (0xffc4ee3f, JAPAN | SG2_RAM | NO_MAPPER), // Magical Kid Wiz (TW)
 ];
+
+/// Cartridges GPGX's database lacks, which it runs wrongly, sorted by CRC:
+/// Game Gear games converted to the Master System, whose palettes and Pause
+/// handler work only in Master System mode, and a translation that sets the
+/// Sega mapper's bank shift bits as if they did nothing.
+#[rustfmt::skip]
+const MORE_CARTS: &[(u32, u16)] = if cfg!(feature = "gpgx-parity") { &[] } else { &[
+    (0x23465dfb, USA | GG | SEGA_X), // Shining Force Gaiden - Final Conflict (JP) [T+Eng 29Nov2005]
+    (0x444abb05, USA | GG_SMS | SEGA), // Frogger [Proto] [GG2SMS v0.92]
+    (0x979263d8, USA | GG_SMS | SEGA), // Power Strike II [GG2SMS v1.0]
+    (0xb37c3ea8, USA | GG_SMS | SEGA), // Pop Breaker (JP) [GG2SMS v1.0]
+    (0xb672ae7a, USA | GG_SMS | SEGA), // Berlin no Kabe (JP) [GG2SMS v1.0]
+    (0xbdfb09f6, USA | GG_SMS | SEGA), // Pop Breaker (JP) [GG2SMS v1.1]
+    (0xdc477a0d, USA | GG_SMS | SEGA), // Berlin no Kabe (JP) [GG2SMS v1.1]
+    (0xf5d98348, USA | GG_SMS | SEGA), // Frogger [Proto] [GG2SMS v0.91]
+    (0xfb7c7bf8, USA | GG_SMS | SEGA), // Pac-Man (JP) [GG2SMS v0.91]
+] };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tables_are_sorted_and_share_no_cartridge() {
+        let sorted = |t: &[(u32, u16)]| t.windows(2).all(|p| p[0].0 < p[1].0);
+        assert!(sorted(CARTS) && sorted(MORE_CARTS));
+        for (crc, _) in MORE_CARTS {
+            assert!(CARTS.binary_search_by_key(crc, |c| c.0).is_err());
+        }
+    }
+
+    #[test]
+    fn cartridges_gpgx_does_not_know() {
+        let found = |crc| find(crc).map(|c| (c.console, c.board));
+        let (hack, translation) = (found(0xb37c_3ea8), found(0x2346_5dfb));
+        if cfg!(feature = "gpgx-parity") {
+            assert_eq!((hack, translation), (None, None));
+            return;
+        }
+        assert_eq!(hack, Some((Console::GameGearSms, Board::Sega)));
+        let no_shift = Board::Mapper(Mapper::SegaX);
+        assert_eq!(translation, Some((Console::GameGear, no_shift)));
+        assert!(find(0x2346_5dfb).unwrap().high_ix);
+        assert!(!find(0xb37c_3ea8).unwrap().high_ix);
+    }
+}

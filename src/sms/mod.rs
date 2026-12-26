@@ -38,8 +38,8 @@ pub(crate) fn power_on_mclk(total_lines: u16, pal: bool) -> u32 {
 /// Version 6 had no FM, version 7 no output filter, version 8 no EEPROM or
 /// Z80 MEMPTR, version 9 no band-limited PSG, version 10 single-slot VDP
 /// sprites and no Game Gear I/O registers, version 11 no boot-ROM flag,
-/// version 12 no treble filter.
-const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0d";
+/// version 12 no treble filter, version 13 a less exact YM2413.
+const STATE_MAGIC: &[u8; 8] = b"SMSMS\x00\x00\x0e";
 
 const GG_IO_RESET: [u8; 6] = [0x00, 0x7f, 0xff, 0x00, 0xff, 0x00];
 
@@ -62,6 +62,7 @@ pub enum Model {
 enum AudioWrite {
     Psg(u8),
     Stereo(u8),
+    FmAddress(u8),
     Fm(u8),
     Control(u8),
 }
@@ -75,6 +76,10 @@ pub struct Hw {
     /// change recomputes it.
     #[cfg(feature = "gpgx-parity")]
     sticky: bool,
+    /// The pads of the frame before, which GPGX still reads in an instruction
+    /// it runs ahead of the frame's input.
+    #[cfg(feature = "gpgx-parity")]
+    last_pads: [u16; 2],
     /// Sega Mark III (Japanese 315-5124 console with FM-70 port decoding).
     pub mark3: bool,
     /// Game Gear running a cartridge in Master System mode.
@@ -662,10 +667,14 @@ impl Hw {
 
     /// Apply a held sound write.
     fn write_sound(&mut self, w: AudioWrite) {
+        // The FM chip runs one of its 18 operators every four clocks. The
+        // write comes a clock after the audio has run to.
+        let turn = self.fm_cycles / 4 + 1;
         match w {
             AudioWrite::Psg(v) => self.psg.write(v),
             AudioWrite::Stereo(v) => self.psg.stereo = v,
-            AudioWrite::Fm(v) => self.fm.write(v),
+            AudioWrite::FmAddress(v) => self.fm.select(v, turn),
+            AudioWrite::Fm(v) => self.fm.write(v, turn),
             AudioWrite::Control(v) => self.audio_control = v,
         }
     }
@@ -1215,7 +1224,7 @@ impl Hw {
             })
         {
             match port & 3 {
-                0 => self.fm.address = v,
+                0 => self.audio_write = Some(AudioWrite::FmAddress(v)),
                 1 => self.audio_write = Some(AudioWrite::Fm(v)),
                 _ => self.audio_write = Some(AudioWrite::Control(v)),
             }
@@ -1510,6 +1519,8 @@ impl Sms {
                 rom_patches: Vec::new(),
                 #[cfg(feature = "gpgx-parity")]
                 sticky: false,
+                #[cfg(feature = "gpgx-parity")]
+                last_pads: [0; 2],
             },
             pal,
             debt: 0,
@@ -1537,6 +1548,9 @@ impl Sms {
         // which holds the zero flag, and SP at $DFF0 as the BIOS leaves it.
         (sms.z80.a, sms.z80.sp) = (0, 0xdff0);
         sms.z80.set_f(0x40);
+        if cart.is_some_and(|c| c.high_ix) {
+            sms.z80.ix = 0xffff;
+        }
         Ok(sms)
     }
 
@@ -1591,7 +1605,11 @@ impl Sms {
         self.fm_treble.clear();
         self.pause = false;
         self.audio.clear();
-        h.psg = if h.model == Model::Sg1000 {
+        // GPGX gives the SG-1000 II (more than 1 KiB of work RAM) the
+        // integrated chip; its cartridges run on clones built, like the
+        // SG-1000, around the discrete TMS9918A (docs/DIAGNOSTICS.md).
+        let gpgx_sg2 = cfg!(feature = "gpgx-parity") && h.ram_mask > 0x3ff;
+        h.psg = if h.model == Model::Sg1000 && !gpgx_sg2 {
             Psg::new_discrete()
         } else {
             Psg::new()
@@ -1694,6 +1712,11 @@ impl Sms {
             // it did.
             #[cfg(feature = "gpgx-parity")]
             let mut sticky_next = hint && self.debt == 0;
+            // On the frame's first line GPGX runs that instruction before it
+            // reads the pads for the frame (Super Smash T.V.).
+            #[cfg(feature = "gpgx-parity")]
+            let mut pads = (sticky_next && line == active)
+                .then(|| std::mem::replace(&mut self.hw.buttons, self.hw.last_pads));
             self.hw.vdp_irq = self.hw.vdp.irq();
             // With no CPU accesses the IRQ line stays put until the next
             // scanline. A delayed H-INT is the exception: step it normally.
@@ -1741,8 +1764,11 @@ impl Sms {
                 let start = self.hw.line_cycle;
                 let c = self.z80.step_deferred(&mut self.hw);
                 #[cfg(feature = "gpgx-parity")]
-                if std::mem::take(&mut sticky_next) {
-                    self.hw.sticky = true;
+                {
+                    self.hw.sticky |= std::mem::take(&mut sticky_next);
+                    if let Some(now) = pads.take() {
+                        self.hw.buttons = now;
+                    }
                 }
                 if self.hw.audio_write.is_some() {
                     std::hint::cold_path();
@@ -1770,9 +1796,12 @@ impl Sms {
         }
         self.hw.vdp.background.end();
         #[cfg(feature = "gpgx-parity")]
-        self.hw
-            .vdp
-            .gpgx_end_frame(self.hw.model == Model::MasterSystem);
+        {
+            self.hw.last_pads = self.hw.buttons;
+            self.hw
+                .vdp
+                .gpgx_end_frame(self.hw.model == Model::MasterSystem);
+        }
         self.frames += 1;
     }
 
@@ -1791,10 +1820,34 @@ impl Sms {
         if let Some(w) = self.hw.audio_write.take() {
             self.hw.write_sound(w);
             if matches!(w, AudioWrite::Psg(_) | AudioWrite::Stereo(_)) {
+                #[cfg(feature = "gpgx-parity")]
+                self.hw.psg.gpgx_hold();
+                #[cfg(not(feature = "gpgx-parity"))]
                 self.push_psg();
+            }
+            #[cfg(feature = "gpgx-parity")]
+            if matches!(w, AudioWrite::FmAddress(_) | AudioWrite::Fm(_))
+                && self.hw.line + 1 == self.hw.vdp.height()
+            {
+                self.gpgx_slip((start + at + 1).saturating_sub(LINE_CYCLES));
             }
         }
         c - at + wait
+    }
+
+    /// GPGX `sound_update`: the turns its YM2413 ran past the end of the
+    /// frame, for a write `late` cycles after it, are dropped and run again
+    /// in the next frame, so the chip is that far ahead from then on.
+    #[cfg(feature = "gpgx-parity")]
+    fn gpgx_slip(&mut self, late: u32) {
+        let h = &mut self.hw;
+        let turns = |cycles: i32| (cycles + 3).div_euclid(4);
+        let now = i32::from(h.fm_cycles) + 1;
+        h.fm_cycles += 4 * (turns(now) - turns(now - late as i32)) as u8;
+        if h.fm_cycles >= 72 {
+            h.fm_cycles -= 72;
+            h.fm_sample = h.fm.clock();
+        }
     }
 
     fn push_psg(&mut self) {
@@ -1991,7 +2044,7 @@ impl Sms {
             Some(m) if m[..7] == STATE_MAGIC[..7] => m[7],
             _ => return false,
         };
-        if !(6..=13).contains(&version) {
+        if !(6..=14).contains(&version) {
             return false;
         }
         let legacy = version == 6;
@@ -2056,7 +2109,11 @@ impl Sms {
             h.audio_control = r.u8();
             h.fm_cycles = r.u8();
             h.fm_sample = r.i32();
-            h.fm.load(&mut r);
+            if version >= 14 {
+                h.fm.load(&mut r);
+            } else {
+                h.fm.load_v13(&mut r);
+            }
             r.bad |= h.fm_cycles >= 72 || h.fm_sample.unsigned_abs() > 160000;
         }
         next.hp.clear();

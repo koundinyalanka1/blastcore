@@ -12,13 +12,16 @@
 # ROM, default 1800), BASE=<tag> also lists the ROMs that diverge earlier than
 # in target/sweep_<tag>.tsv, LAST=1 keeps each ROM's last frame as PPMs under
 # target/sweep_<tag>/, QUIET=1 drops the progress line printed (on stderr) as
-# each ROM finishes. CONTROLS, SEED, INPUT and AUDIO_* pass through to core_diff.
+# each ROM finishes. CONTROLS, SEED, INPUT and AUDIO_* pass through to core_diff,
+# and so does OPTIONS, which by default picks GPGX's FM chips that were read
+# from the die (OPTIONS= for its own defaults).
 # Optional: needs the local GPGX core ($GPGX_CORE, see scripts/env.sh) and a
 # release build of the core; never used by the baseline.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
 src=${1%/} frames=$2 tag=$3
+export OPTIONS="${OPTIONS-ym2612=nuked (ym2612);ym2413_core=nuked}"
 ref=$GPGX_CORE
 [ -f "$ref" ] || { echo "skip: no local GPGX core ($ref)"; exit 0; }
 if [ ! -x target/core_diff ] || [ tests/core_diff.c -nt target/core_diff ]; then

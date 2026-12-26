@@ -44,6 +44,41 @@ fn boot_rom_drives_sub_cpu_comm_irqs_word_ram_pcm_and_bram() {
     assert!(!g.load_state(&state[..state.len() - 1]));
 }
 
+/// Backup RAM without a volume is formatted before the first frame, as GPGX
+/// does and as the boot ROM's memory manager would when asked to.
+#[test]
+fn backup_ram_without_a_volume_is_formatted_at_power_on() {
+    let bram = |g: &Genesis| g.hw.scd.as_ref().unwrap().hw.bram.clone();
+    let start = |fill: &dyn Fn(&mut [u8])| {
+        let mut g = Genesis::new_cd(BOOT, None).unwrap();
+        fill(&mut g.hw.scd.as_mut().unwrap().hw.bram);
+        g.run_frame();
+        g
+    };
+    let label = 0x1fc0;
+    for fill in [0x00, 0xff, 0x5a] {
+        let mut g = start(&|ram| ram.fill(fill));
+        let ram = bram(&g);
+        assert!(ram[1..label].iter().all(|&b| b == 0), "{fill:#x}: cleared");
+        assert_eq!(&ram[label..label + 16], b"___________\0\0\0\0\x40");
+        // 125 of the 128 blocks are free; the count is there four times.
+        assert_eq!(ram[label + 16..label + 24], [0, 125].repeat(4));
+        assert_eq!(&ram[label + 32..label + 43], b"SEGA_CD_ROM");
+        assert_eq!(&ram[label + 48..], b"RAM_CARTRIDGE___");
+        // Only at power-on: what a game leaves there later stays.
+        g.hw.scd.as_mut().unwrap().hw.bram[label..].fill(0);
+        g.run_frame();
+        assert!(bram(&g)[label..].iter().all(|&b| b == 0));
+    }
+    // A volume with saves in it, as a frontend loads it, is left alone.
+    let mut saved = vec![0; 0x2000];
+    format_bram(&mut saved);
+    saved[0x40..0x80].fill(0xa5);
+    saved[label + 16..label + 24].copy_from_slice(&[0, 124].repeat(4));
+    let g = start(&|ram| ram.copy_from_slice(&saved));
+    assert_eq!(bram(&g)[1..], saved[1..]);
+}
+
 #[test]
 fn word_ram_1m_banks_interleave_by_word() {
     assert_eq!(

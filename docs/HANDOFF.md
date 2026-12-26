@@ -1,6 +1,64 @@
-# M14 RetroPal handoff (updated 2026-12-18)
+# M14 RetroPal handoff (updated 2026-12-26)
 
 Read this first, then `ROADMAP.md` (M14 and the [continuation point](../ROADMAP.md#release-path-and-continuation-point)) and `docs/RETROPAL.md`.
+
+## Where the work stands (2026-12-26)
+
+The work of 2026-12-25 and 2026-12-26 is on `main`, after `f84b280`. The newest
+entries of the `ROADMAP.md` log describe it:
+
+- **Both FM chips follow the die.** `src/chips/ym2413.rs` (Master System) and
+  `src/chips/ym2612.rs` (Mega Drive) are new models. In every script tried they
+  give the samples of GPGX's slow die-read cores, which GPGX does not use by
+  default.
+- **Fifty files work that GPGX does not run or shows wrongly**, 41 for the Mega
+  Drive and 9 for the Game Gear.
+- **Every difference from GPGX found so far has a known cause.** The lists are
+  in [DIAGNOSTICS.md](DIAGNOSTICS.md#parity-builds-gpgx-parity).
+
+`scripts/check.sh` and `scripts/check-mobile.sh` pass on this tree. The new
+YM2612 also makes a Mega Drive frame 3 to 16% cheaper in instructions.
+
+**Go on here, in this order:**
+
+1. Hacks and normal games must both run (the user, 2026-12-26). See the last
+   point of this section.
+2. Finish the parity sweep: 1,839 of the 2,293 Mega Drive ROMs have run. On the
+   macOS host, `bash target/wip/resume.sh` runs the other 454 with two jobs and
+   can be stopped and started again. Anywhere else, build a parity core and
+   sweep the whole `md` folder ([how](DIAGNOSTICS.md#parity-builds-gpgx-parity)).
+3. Make a new base for the shipping build:
+   `JOBS=2 bash scripts/sweep-test-set.sh ~/Downloads/retropal_test_roms 10000 tset5`.
+   FM is now compared with GPGX's die-read chips, so the audio columns do not
+   compare with `tset3`; video and RAM do.
+4. Run what this host cannot: `scripts/arm-count.sh` and
+   `scripts/check-retroarch.sh` on Linux. `scripts/check-flutter.sh` was not run
+   either.
+5. Then the next steps in `ROADMAP.md`.
+
+**Do not load the MacBook heavily.** It restarted several times on 2026-12-25
+and 2026-12-26, at least twice with about eight test processes running. The
+cause is unknown: one restart was a watchdog reset, and there is no kernel panic
+report. Use one or two jobs.
+
+**`target/wip/`** (ignored by git, on this host only) holds the unfinished
+sweep, the final builds (`sv/run5.dylib` shipping, `sv/runp5.dylib` parity) and
+the tools that replay a script through Nuked OPN2. Do not run `cargo clean`
+before the sweep is finished. Nuked's code must stay out of the repository.
+
+**For RetroPal, when its pin moves to this work:**
+
+- Save states are now Mega Drive version 20 and Master System version 14. States
+  of the current pin load (Mega Drive from version 14, Master System from 6). An
+  older Blastcore cannot load the new ones, and both sides of a netplay game need the same build.
+- FM music sounds different in most games, by design.
+- The C API, the exported symbols and the core options are the same.
+
+**Hacks with a stale checksum:** 20 hacks and bad dumps of the test set stop on
+a console because the checksum in their header is stale. Blastcore corrects it
+for those 20 only, so any other such hack still stops. Correcting every wrong
+sum is no answer by itself: of the 772 Mega Drive dumps with one, that repairs
+these 20 and breaks 27.
 
 ## User decisions (2026-12-03)
 - Existing RetroPal users must have no problems after the update; do whatever the GPGX→Blastcore swap needs to be clean.
@@ -78,7 +136,7 @@ On the x86-64 host, a Gunstar Heroes frame took 36% less CPU time at `c00a6f4` t
 RetroPal pins `0b857b3` since its `9d5fdb9` (2026-12-18) and ships Android libraries of that build, so its next Android build has the speed-ups; its iOS frameworks get them when the app is next packaged on macOS. Against RetroPal’s previous pin `0198c3c`, every frame and every frame’s save state of the 327 ROMs is identical over 3,000 frames, so players’ save states carry over. Seven games run 3.1% (Sonic Chaos) to 62.2% (Williams Arcade's Greatest Hits) fewer ARM64 instructions per frame than at `0198c3c`.
 
 **Next steps for later sessions:**
-1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): 9 remaining video-only outliers → early MD RAM (frames 2–255) → 8-bit (SMS/GG/SG-1000) early RAM/input timing → audio-only clusters & threshold calibration (including the `asciiwar` YM2612 instrument and YM2413 rhythm and instrument checks) → M14i (S&K lock-on, unlicensed MD / SMS mappers; the SVP is done) & M14k (overclock and device qualification). Double field, render skip and loading states without copying the ROM are implemented.
+1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): the sweeps of the new YM2612 → the hardware checks still open → M14i (S&K lock-on, Game Genie and Action Replay with a game; the SVP and the unlicensed mappers are done) & M14k (overclock and device qualification). The outliers in video, RAM and sound that this list used to begin with are explained. Double field, render skip and loading states without copying the ROM are implemented.
 2. RetroPal pins `0b857b3` and ships its Android libraries since `9d5fdb9`. For a later Blastcore `main`, move the pin, rebuild the Android libraries with RetroPal's build script, and run its Flutter, Python, notices and native checks and `scripts/probe_blastcore.py`. Pushing the libraries needs `lfs.github.com` among the cloud environment's allowed hosts, because Git LFS confirms each upload there. Rebase the Yage loader changes onto RetroPal’s `main` and push them, build the iOS frameworks from the pin on macOS with the latest stable Rust (1.100 or newer), and verify the new loader on both platforms. Repeat T4 and complete T3/T5/T6 qualification, including battery saves, FM audio, NTSC video, cheats, simulators, physical devices including 32-bit ARM TV, frame times on the slowest of them, and publisher sign-off.
 3. Speed (M14k): continue with the candidates in `ROADMAP.md` ("M14k speed, next"), in order. Each must leave every frame identical (`scripts/check-exact.sh`), and no game may run more ARM64 or x86-64 instructions (`scripts/arm-count.sh` on every game).
 

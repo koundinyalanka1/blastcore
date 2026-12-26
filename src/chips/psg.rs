@@ -39,6 +39,9 @@ pub struct Psg {
     pub stereo: u8,
     /// The discrete SN76489AN (SG-1000); fixed by the model, not saved.
     pub discrete: bool,
+    /// `gpgx-parity`: a level written since the last tick, not yet heard.
+    #[cfg(feature = "gpgx-parity")]
+    held: bool,
 }
 
 impl Default for Psg {
@@ -65,6 +68,8 @@ impl Psg {
             lfsr: 0x8000,
             stereo: 0xff,
             discrete: false,
+            #[cfg(feature = "gpgx-parity")]
+            held: false,
         }
     }
 
@@ -111,8 +116,19 @@ impl Psg {
         }
     }
 
+    /// GPGX changes a channel's level at the first tick after the write
+    /// (`psg_write`); the chip, and the shipping build, at the write.
+    #[cfg(feature = "gpgx-parity")]
+    pub fn gpgx_hold(&mut self) {
+        self.held = true;
+    }
+
     /// Advance one internal tick (input clock / 16).
     pub fn tick(&mut self) {
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.held = false;
+        }
         for ch in 0..4 {
             if self.counter[ch] > 1 {
                 self.counter[ch] -= 1;
@@ -166,6 +182,10 @@ impl Psg {
     /// output unchanged. Silent channels do not count: one left at period
     /// 0 toggles on every tick.
     pub fn next_edge(&self) -> u32 {
+        #[cfg(feature = "gpgx-parity")]
+        if self.held {
+            return 1;
+        }
         (0..4)
             .filter(|&ch| self.audible(ch))
             .map(|ch| self.counter[ch].max(1) as u32)
@@ -286,6 +306,10 @@ impl Psg {
         }
         self.lfsr = r.u16();
         self.stereo = r.u8();
+        #[cfg(feature = "gpgx-parity")]
+        {
+            self.held = true;
+        }
     }
 }
 
