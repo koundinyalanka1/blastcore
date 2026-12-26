@@ -403,6 +403,24 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-26 · RetroArch test readiness after publication
+
+[Publication](https://github.com/koundinyalanka1/blastcore/actions/runs/51906612971)
+verified the ten successful tag checks and SHA-256 sums for the original
+six archives. The Windows build at `81760a9` produced the expected LF.
+A separate frontend run on that packaging commit failed the disc selection
+check with no captured disc log. A seven-second delayed launch of RetroArch
+1.20.0 on Linux reproduced a startup race. The fixed five-second wait sent
+tray commands too early and the frontend attempted to load an empty slot.
+This demonstrates one failure mode. The original runner's timing is unknown.
+
+`scripts/check-retroarch.sh` now waits for a PLAYING response, checks each
+save slot before proceeding and reports disc indices and fingerprints on
+failure. With the same seven-second delay it restored disc two. Running
+`BLASTCORE_LIBRETRO=<tagged Linux core> bash scripts/check-retroarch.sh <four cartridges>`
+passed all 12 cases. No core, tag or app changes. Physical devices and
+live achievements **not run**.
+
 ### 2026-12-26 · Release checks and Windows archive metadata
 
 The [qualification report](docs/RELEASE-0.2.0-rc.1.md) records real games,

@@ -77,26 +77,59 @@ savestate_auto_load = "false"
 cheevos_enable = "false"
 EOF
 send() { printf '%s' "$1" > "/dev/udp/127.0.0.1/$port"; sleep 1; }
+# On a cold Xvfb/GL start the first eject command can precede the UDP
+# listener. Retry a read-only query, never a tray toggle or slot change.
+wait_ready() {
+    python3 - "$port" <<'PY'
+import socket, sys, time
+
+deadline = time.monotonic() + 20
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(0.2)
+    while time.monotonic() < deadline:
+        sock.sendto(b"GET_STATUS", ("127.0.0.1", int(sys.argv[1])))
+        try:
+            if sock.recv(1024).startswith(b"GET_STATUS PLAYING"):
+                break
+        except socket.timeout:
+            pass
+    else:
+        sys.exit("FAIL: RetroArch did not report active content")
+PY
+}
+save_slot() {
+    send SAVE_STATE
+    # State writes run on a frontend worker. Wait for the requested slot
+    # before selecting another disc or trying to read it back.
+    for ((attempt=0; attempt<50; attempt++)); do
+        [[ -s $1 ]] && return 0
+        sleep 0.1
+    done
+    echo "FAIL: missing $1" >&2
+    return 1
+}
 version=$(retroarch --version 2>&1 | head -1)
 fail=0
 for c in "$out/system/pair.m3u" "$out"/content/* "$out/system/game.cue"; do
     stem=$(basename "${c%.*}")
     log="$out/$stem.log"
-    timeout 40 xvfb-run -a retroarch -v --config="$cfg" -L "$core" "$c" > "$log" 2>&1 &
+    state="$out/states/$stem.state"
+    trap 'tail -60 "$log" >&2' ERR
+    timeout 60 xvfb-run -a retroarch -v --config="$cfg" -L "$core" "$c" > "$log" 2>&1 &
     pid=$!
-    sleep 5
+    wait_ready
     if [[ $c == *.m3u ]]; then
         send DISK_EJECT_TOGGLE
         send DISK_NEXT
         send DISK_EJECT_TOGGLE
     fi
-    send SAVE_STATE
+    save_slot "$state"
     if [[ $c == *.m3u ]]; then
         send DISK_EJECT_TOGGLE
         send DISK_PREV
         send DISK_EJECT_TOGGLE
         send STATE_SLOT_PLUS
-        send SAVE_STATE
+        save_slot "${state}1"
         send STATE_SLOT_MINUS
     fi
     send LOAD_STATE
@@ -104,7 +137,7 @@ for c in "$out/system/pair.m3u" "$out"/content/* "$out/system/game.cue"; do
         # Verify the restored selection from a third independent snapshot.
         send STATE_SLOT_PLUS
         send STATE_SLOT_PLUS
-        send SAVE_STATE
+        save_slot "${state}2"
     fi
     send QUIT
     if ! wait "$pid"; then
@@ -112,7 +145,6 @@ for c in "$out/system/pair.m3u" "$out"/content/* "$out/system/game.cue"; do
         fail=1
         continue
     fi
-    state="$out/states/$stem.state"
     # RetroArch reads a cartridge for the core, which asks to open discs itself.
     loaded="Loading content file"
     [[ $c == *.cue || $c == *.iso || $c == *.m3u ]] && loaded="Content loading skipped"
@@ -134,12 +166,13 @@ def selection(suffix):
 
 second, first, restored = map(selection, ('', '1', '2'))
 if second[0] != 1 or first[0] != 0 or second[1] == first[1] or restored != second:
-    sys.exit('FAIL: changing discs and loading a state did not restore disc two')
+    sys.exit(f'FAIL: expected discs 2, 1, 2 with matching fingerprints, saw {second}, {first}, {restored}')
 print('PASS: RetroArch loaded pair.m3u and selected discs 2, 1, then 2 by state load')
 PY
     else
         echo "PASS: RetroArch ran $(basename "$c"), saved and loaded a $(wc -c < "$state" | tr -d " ")-byte state"
     fi
+    trap - ERR
 done
 echo "$version"
 exit $fail
