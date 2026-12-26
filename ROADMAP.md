@@ -403,6 +403,55 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-26 · Sprite overflow and SSP1601 performance follow-up
+
+After the [first fix](https://github.com/koundinyalanka1/blastcore/commit/fce8e7d),
+47 of the 200 cartridges ran slower than rc.1 in both orders in a short run.
+Retested those 47 and the four changed games in both orders at 1,200,
+2,400 and 2,400 timed frames. Six were behind in every order. Virtua
+Racing was the only one more than 1% behind on median wall FPS (−2.92%).
+Four Android AArch64 frames still executed the same 11,291,626
+instructions per frame. Equal instruction counts do not guarantee
+equal throughput.
+
+- Tried four SSP1601 dispatch changes separately. Keeping just the ALU
+  inline in the interpreter was the smallest change and won both orders
+  in all three 2,400-frame trials (+0.49% to +0.51% against rc.1).
+  Every variant matched all 10,000 frame hashes. No opcode, wait state,
+  DSP budget or sample timing changed.
+- Keep the queued overflow as a boolean for Mode 4. Track the fifth TMS
+  sprite separately and combine the two only at the save boundary. A
+  Mode 4 overflow discards a stale TMS index. The regression test covers
+  mode changes with and without a state restore, including a saved flag
+  with no index.
+- `FMT=rgb565 BASE=403c465 bash scripts/arm-count.sh <rom> 1200 4`,
+  Android AArch64 under QEMU. The split flag alone saved 576 instructions
+  per frame in OutRun (GG), Greendog, Bonanza Bros. and Battletoads (SMS).
+  The remaining differences against rc.1 were +0.00% to +0.02%.
+- Combining the inline ALU and the sprite change still left Virtua Racing
+  3.15% behind rc.1 on hosted Linux ARM64 despite 3.11% fewer Android
+  instructions. A separate trace of the SSP1601 found runs of identical
+  shifts, indirect accumulator transfers and stack returns in the hot path.
+  The interpreter now dispatches those transfers and returns directly.
+  It executes repeated unconditional shifts together, charging one cycle
+  each, without crossing a line or running extra steps while parked.
+- Replayed the three further variants on ARM64 with `FMT=rgb565
+  target/core_hash <core> <rom> 10000`. Each matched every rc.1
+  frame in Virtua Racing. With both changes together, two
+  `scripts/sweep-frame-pacing.py --frames 1200` trials gave +0.21%
+  and +0.01% against rc.1. The library order wins split evenly. Treat
+  this as a tie. Both audio clocks met the sample delivery checks.
+- `cargo +stable test --lib --locked --offline genesis::svp::tests`
+  passed 16 tests, including PC wrap, cycle budget, parking, sign,
+  accumulator low word, pointer updates and return-stack behavior.
+  Of the 50 Mega Drive cartridges, only Virtua Racing had the SVP header.
+  The other systems never enter the DSP. No state, option, ABI or
+  release version change.
+
+Performance on physical phones and TVs, end-to-end speaker latency,
+commercial Pico and Sega CD play and a live RetroAchievements award
+**not run**. These measurements do not clear those release gates.
+
 ### 2026-12-26 · Cartridge audit and the first TMS sprite overflow
 
 The [119-game review](docs/DIAGNOSTICS.md#auditing-the-119-cartridge-differences-in-020-rc1)

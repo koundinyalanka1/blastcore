@@ -158,7 +158,7 @@ impl Svp {
     pub fn run(&mut self, rom: &[u8]) {
         let mut budget = LINE_CYCLES;
         loop {
-            budget -= self.step(rom);
+            budget -= self.step(rom, budget);
             if budget <= 0 || self.wait != 0 {
                 break;
             }
@@ -190,6 +190,8 @@ impl Svp {
     }
 
     /// The ALU operation in bits 13-15 of `op` on the accumulator.
+    // Keep the accumulator in the interpreter loop across ALU operations.
+    #[inline(always)]
     fn alu(&mut self, op: u16, v: u32) {
         match op >> 13 {
             1 => {
@@ -471,8 +473,8 @@ impl Svp {
         (op as usize >> 6) & 4 | op as usize & 3
     }
 
-    /// Execute one instruction and return its cycle cost.
-    fn step(&mut self, rom: &[u8]) -> i32 {
+    /// Execute an instruction or a run of identical shifts within the line budget.
+    fn step(&mut self, rom: &[u8], budget: i32) -> i32 {
         let op = self.fetch();
         let d = (op as usize >> 4) & 15;
         let s = op as usize & 15;
@@ -480,6 +482,11 @@ impl Svp {
             // ld d, s
             0x00 => match op {
                 0 => {}
+                0x0065 => {
+                    // ld PC, STACK (return)
+                    let pc = self.pop();
+                    return self.jump(pc);
+                }
                 0x0037 => self.a = self.p(), // ld A, P moves all 32 bits
                 _ => {
                     let v = self.read_reg(s, rom);
@@ -490,11 +497,19 @@ impl Svp {
             0x01 => {
                 let (ri, bank, m) = Self::ptr_fields(op);
                 let v = self.ptr_read(ri, bank, m);
-                return self.write_reg(d, v);
+                if d == REG_A {
+                    self.a = self.a & 0xffff | (v as u32) << 16;
+                } else {
+                    return self.write_reg(d, v);
+                }
             }
             // ld (ri), s
             0x02 => {
-                let v = self.read_reg(d, rom);
+                let v = if d == REG_A {
+                    (self.a >> 16) as u16
+                } else {
+                    self.read_reg(d, rom)
+                };
                 let (ri, bank, m) = Self::ptr_fields(op);
                 self.ptr_write(ri, bank, m, v);
             }
@@ -609,6 +624,27 @@ impl Svp {
                 if self.cond(op) {
                     return self.jump(to);
                 }
+            }
+            // Consecutive unconditional shifts only expose the final
+            // flags. Stop at a line boundary or after one parked step.
+            0x48 if matches!(op, 0x9002 | 0x9003) => {
+                let mut cycles = 1;
+                let mut a = self.a;
+                loop {
+                    a = if op == 0x9003 {
+                        a << 1
+                    } else {
+                        ((a as i32) >> 1) as u32
+                    };
+                    if cycles >= budget || self.wait != 0 || self.prog[self.pc as usize] != op {
+                        break;
+                    }
+                    self.pc = self.pc.wrapping_add(1);
+                    cycles += 1;
+                }
+                self.a = a;
+                self.flags(a, false);
+                return cycles;
             }
             // mod cond, op
             0x48 if self.cond(op) => {
@@ -779,9 +815,52 @@ mod tests {
             if s.pc == end {
                 return;
             }
-            s.step(rom);
+            s.step(rom, 1);
         }
         panic!("program did not reach {end:04x}, pc {:04x}", s.pc);
+    }
+
+    #[test]
+    fn shifts_stop_at_budget_wait_and_pc_wrap() {
+        for shift in [0x9002, 0x9003] {
+            let (mut s, rom) = machine(&[shift; 6]);
+            s.a = 0x8000_0003;
+            s.st = FLAG_L | FLAG_V | FLAG_Z;
+            s.pc = 0xffff;
+            s.prog[0xffff] = shift;
+            s.prog[0] = shift;
+            s.prog[1] = shift;
+            let mut single = s.clone();
+            assert_eq!(s.step(&rom, 2), 2);
+            for _ in 0..2 {
+                assert_eq!(single.step(&rom, 1), 1);
+            }
+            assert_eq!((s.a, s.st, s.pc, s.last), (single.a, single.st, 1, shift));
+            s.pc = 0x400;
+            s.wait = WAIT_XST;
+            s.run(&rom);
+            assert_eq!(s.pc, 0x401);
+            s.wait = 0;
+            assert_eq!(s.step(&rom, 10), 5);
+            assert_eq!(s.pc, 0x406);
+        }
+    }
+
+    #[test]
+    fn accumulator_indirect_loads_preserve_the_low_word_and_return_pops_pc() {
+        let (mut s, rom) = machine(&[0x0234, 0x0435, 0x0065]);
+        // ld A,(r0+!), ld (r1+!),A and ld PC,STACK.
+        s.a = 0xaaaa_1357;
+        s.r[0] = 9;
+        s.r[1] = 12;
+        s.ram[9] = 0x8001;
+        s.push(0x1234);
+        assert_eq!(s.step(&rom, 1), 1);
+        assert_eq!((s.a, s.r[0]), (0x8001_1357, 10));
+        assert_eq!(s.step(&rom, 1), 1);
+        assert_eq!((s.ram[12], s.r[1]), (0x8001, 13));
+        assert_eq!(s.step(&rom, 1), 2);
+        assert_eq!((s.pc, s.sp, s.last), (0x1234, 0, 0x0065));
     }
 
     #[test]
