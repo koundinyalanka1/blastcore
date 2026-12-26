@@ -17,8 +17,9 @@ entries of the `ROADMAP.md` log describe it:
   in [DIAGNOSTICS.md](DIAGNOSTICS.md#parity-builds-gpgx-parity).
 
 `scripts/check.sh` and `scripts/check-mobile.sh` pass on this tree, and CI
-passed all six jobs at `204cf9d` (baseline, Flutter and mobile, on Linux and
-macOS; [run](https://github.com/koundinyalanka1/blastcore/actions/runs/51883933618)). The new
+passed all six jobs (baseline, Flutter and mobile, on Linux and macOS) at `204cf9d`
+([run](https://github.com/koundinyalanka1/blastcore/actions/runs/51883933618)) and `c58f243`
+([run](https://github.com/koundinyalanka1/blastcore/actions/runs/51889154219)). The new
 YM2612 also makes a Mega Drive frame 3 to 16% cheaper in instructions.
 
 **Go on here, in this order:**
@@ -39,13 +40,41 @@ YM2612 also makes a Mega Drive frame 3 to 16% cheaper in instructions.
    game may get slower) and `scripts/check-retroarch.sh`.
 5. Then the next steps in `ROADMAP.md`.
 
+**In a cloud session** (Linux, a fresh clone), start with step 4, which only
+Linux can run, and a small version of step 2.
+
+- `target/wip/`, `local-media/` and the 3,154-ROM test set are on the MacBook
+  only, so step 1 and the full sweep of step 2 stay there.
+- RetroPal's private repository has 200 cartridges in Git LFS, 50 for each of
+  `md`, `sms`, `gg` and `sg`. With `$YAGE` as its checkout, this compares the
+  shipping build with GPGX on them:
+
+  ```sh
+  git -C "$YAGE" lfs pull -I 'test-media/Blastcore/**' -X ''
+  bash scripts/setup-local-media.sh gpgx
+  bash scripts/sweep-test-set.sh "$YAGE/test-media/Blastcore" 10000 cloud1
+  ```
+
+- [SETUP.md](SETUP.md) lists the packages for step 4. Give `scripts/arm-count.sh`
+  the same cartridges and `BASE=f84b280`, RetroPal's current pin.
+- RetroPal's `scripts/probe_blastcore.py` hashes sound, picture and memory
+  together, so its recorded hashes will not match once the pin moves. Between
+  `f84b280` and `c58f243`, over its 600 frames, the sound changes in 49 of the 50
+  Mega Drive and 11 of the 50 Master System cartridges, by design. Three pictures
+  and 16 memory traces change as well, all on the Mega Drive. Fatal Labyrinth's
+  memory differs from GPGX in as many frames as before, and the others come
+  closer to it: 42 of the 50 now match GPGX in everything, up from 19. Game Gear
+  and SG-1000 do not change. Record new hashes with the new pin.
+- This repository is public. Keep ROMs, saves and frames of commercial games out
+  of it.
+
 **Do not load the MacBook heavily.** It restarted several times on 2026-12-25
 and 2026-12-26, at least twice with about eight test processes running. The
 cause is unknown: one restart was a watchdog reset, and there is no kernel panic
 report. Use one or two jobs.
 
 **`target/wip/`** (ignored by git, on this host only) holds the unfinished
-sweep, the final builds (`sv/run5.dylib` shipping, `sv/runp5.dylib` parity) and
+sweep, the final builds (`sv/run6.dylib` shipping, `sv/runp5.dylib` parity) and
 the tools that replay a script through Nuked OPN2. Do not run `cargo clean`
 before the sweep is finished. Nuked's code must stay out of the repository.
 
@@ -73,7 +102,7 @@ still show nothing, because the files are damaged. They need better copies.
 
 ## Current branches and next checks
 
-RetroPal’s `main` pins Blastcore `main` at `0b857b3` in `scripts/libretro_cores.json`, since RetroPal’s `9d5fdb9` (2026-12-18), and Blastcore’s iOS `expected_extensions` there end in `m3u`. Its committed Android libraries are that build since the same commit, and its iOS frameworks are built from the pin when the app is packaged on macOS. The integration began on RetroPal’s `blastcore-integration` branch, whose `1313a97` pinned Blastcore `0861e70` for all four Sega cartridge systems. The builds include Master System FM and all four NTSC presets. Existing RetroPal Sega settings migrate on load. New saves use `<game>.blastcore.sav` and `<rom>.blastcore.ssN`. Players’ GPGX files retain their original names.
+RetroPal’s `main` pins Blastcore `main` at `f84b280` in `scripts/libretro_cores.json`, since RetroPal’s `e829d689` (2026-12-20), and Blastcore’s iOS `expected_extensions` there end in `m3u`. Its committed Android libraries are that build since the same commit, and its iOS frameworks are built from the pin when the app is packaged on macOS. The integration began on RetroPal’s `blastcore-integration` branch, whose `1313a97` pinned Blastcore `0861e70` for all four Sega cartridge systems. The builds include Master System FM and all four NTSC presets. Existing RetroPal Sega settings migrate on load. New saves use `<game>.blastcore.sav` and `<rom>.blastcore.ssN`. Players’ GPGX files retain their original names.
 
 Blastcore’s work now lands on `main`, and the `ROADMAP.md` log records each change with its checks. In the first integration, Blastcore’s `retropal-integration` branch carried the CI fixes: the local baseline and all mobile artifact checks passed, and GitHub Actions passed on Ubuntu and macOS at `8373f53` ([baseline run 47163335864](https://github.com/koundinyalanka1/blastcore/actions/runs/47163335864)). From its integration branch, RetroPal built a debug APK with all three Android ABIs and verified both iOS framework packages; the Flutter, Python, CTest and iPhone simulator loader/contract checks passed.
 
@@ -141,7 +170,7 @@ RetroPal pins `0b857b3` since its `9d5fdb9` (2026-12-18) and ships Android libra
 
 **Next steps for later sessions:**
 1. Follow the ordered accuracy and M14 slices in `ROADMAP.md` ("Next steps for later sessions"): the sweeps of the new YM2612 → the hardware checks still open → M14i (S&K lock-on, Game Genie and Action Replay with a game; the SVP and the unlicensed mappers are done) & M14k (overclock and device qualification). The outliers in video, RAM and sound that this list used to begin with are explained. Double field, render skip and loading states without copying the ROM are implemented.
-2. RetroPal pins `0b857b3` and ships its Android libraries since `9d5fdb9`. For a later Blastcore `main`, move the pin, rebuild the Android libraries with RetroPal's build script, and run its Flutter, Python, notices and native checks and `scripts/probe_blastcore.py`. Pushing the libraries needs `lfs.github.com` among the cloud environment's allowed hosts, because Git LFS confirms each upload there. Rebase the Yage loader changes onto RetroPal’s `main` and push them, build the iOS frameworks from the pin on macOS with the latest stable Rust (1.100 or newer), and verify the new loader on both platforms. Repeat T4 and complete T3/T5/T6 qualification, including battery saves, FM audio, NTSC video, cheats, simulators, physical devices including 32-bit ARM TV, frame times on the slowest of them, and publisher sign-off.
+2. RetroPal pins `f84b280` and ships its Android libraries since `e829d689`. For a later Blastcore `main`, move the pin, rebuild the Android libraries with RetroPal's build script, and run its Flutter, Python, notices and native checks and `scripts/probe_blastcore.py`. Pushing the libraries needs `lfs.github.com` among the cloud environment's allowed hosts, because Git LFS confirms each upload there. Rebase the Yage loader changes onto RetroPal’s `main` and push them, build the iOS frameworks from the pin on macOS with the latest stable Rust (1.100 or newer), and verify the new loader on both platforms. Repeat T4 and complete T3/T5/T6 qualification, including battery saves, FM audio, NTSC video, cheats, simulators, physical devices including 32-bit ARM TV, frame times on the slowest of them, and publisher sign-off.
 3. Speed (M14k): continue with the candidates in `ROADMAP.md` ("M14k speed, next"), in order. Each must leave every frame identical (`scripts/check-exact.sh`), and no game may run more ARM64 or x86-64 instructions (`scripts/arm-count.sh` on every game).
 
 Requested ROMs belong in `~/Downloads/retropal_test_roms`. Since 2026-12-04 that test set holds every Sega title requested below, except the Japanese Phantasy Star and Ys for the Master System (their USA versions are present). Its layout and the 10,000-frame sweep are in `docs/DIAGNOSTICS.md` ("Local test set").

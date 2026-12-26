@@ -136,7 +136,7 @@ exact comparisons and speed audits run on them.
 
 ## RetroPal integration branch
 
-RetroPal commit `1313a97` on `blastcore-integration` includes the following changes. They are in RetroPal's `main`, which pins Blastcore `0b857b3` and ships its Android libraries since `9d5fdb9` (2026-12-18).
+RetroPal commit `1313a97` on `blastcore-integration` includes the following changes. They are in RetroPal's `main`, which pins Blastcore `f84b280` and ships its Android libraries since `e829d689` (2026-12-20).
 
 | File | Change |
 | --- | --- |
