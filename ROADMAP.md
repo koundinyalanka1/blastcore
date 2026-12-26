@@ -403,6 +403,25 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-26 · Release checks and Windows archive metadata
+
+The [qualification report](docs/RELEASE-0.2.0-rc.1.md) records real games,
+coverage limits and the two benchmark hosts. All ten checks passed at
+`8072ad2`, including both `scripts/check.sh` runs, Flutter, desktop package
+smokes, RetroArch and `scripts/check-mobile.sh`. The tagged Windows archive
+had CRLF in REVISION and the Linux publication step rejected the final CR.
+Write LF bytes on every host. The verifier now compares the full record with
+both valid endings for previously built archives. The binaries, ABI, options
+and tag stay unchanged.
+
+Run the verification step from `.github/workflows/ci.yml` against the six
+tagged artifacts. All six matched the version, revision and core metadata.
+A wrong digit and an extra line both failed. The downloaded Linux x86-64
+core matched the one tested in RetroArch. Four older RetroArch saves loaded
+and resaved in the new formats. Rebuilding the tagged Windows archive with
+the new writer, physical device testing, live awards and the full Mac-only
+set were **not run**.
+
 ### 2026-12-26 · First libretro release candidate (M12, M14)
 
 The shipping code at `68e8fd2` replaces the FM models used in the previous

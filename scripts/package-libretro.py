@@ -109,7 +109,8 @@ def main():
             ios(stage, revision)
         for source in (INFO, ROOT / "LICENSE", ROOT / "packaging/INSTALL.md"):
             shutil.copy2(source, stage)
-        (stage / "REVISION").write_text(f"{revision}\n", encoding="ascii")
+        # A tag job on Linux checks every platform, including Windows.
+        (stage / "REVISION").write_bytes(f"{revision}\n".encode("ascii"))
         dest = OUT / f"blastcore-{VERSION}-{kind}.zip"
         with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(stage.rglob("*")):

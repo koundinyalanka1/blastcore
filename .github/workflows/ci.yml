@@ -190,7 +190,11 @@ jobs:
           for kind in android ios linux-x86_64 linux-arm64 macos-universal windows-x86_64; do
             archive="blastcore-$version-$kind.zip"
             unzip -tq "$archive"
-            test "$(unzip -p "$archive" REVISION)" = "$GITHUB_SHA"
+            # Older Windows archives use CRLF. Match the entire record and
+            # reject extra lines, whitespace or even a single changed digit.
+            unzip -p "$archive" REVISION > revision
+            printf '%s\n' "$GITHUB_SHA" | cmp -s - revision ||
+              printf '%s\r\n' "$GITHUB_SHA" | cmp - revision
             unzip -p "$archive" blastcore_libretro.info | cmp - ../packaging/blastcore_libretro.info
           done
           test "$(find . -name '*.zip' | wc -l)" -eq 6
