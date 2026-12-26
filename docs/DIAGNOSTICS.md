@@ -1005,7 +1005,7 @@ bash scripts/sweep-gpgx.sh local-media/roms 10000 par target/sweep_par.so
 | Z80: `INI` and `IND` take 4 more T-states, after the read (table above) | `src/cpu/z80.rs` (`gpgx_extra`) |
 | Master System: the IRQ line stays high after the instruction that follows a line interrupt raised on a line boundary, until a status read or an interrupt-enable change recomputes it (table above) | `src/sms/mod.rs` (`sticky`) |
 | Master System: a 224-line mode change is dropped when register 0 also changed during the frame (`gemitas`, table above) | `src/sms/vdp.rs` (`gpgx_end_frame`) |
-| Master System and SG-1000: a status read clears bit 1 of the TMS fifth-sprite number (GPGX's Mega Drive DMA check) | `src/sms/vdp.rs` (`read_status_inner`) |
+| Master System and SG-1000: later scans replace the TMS fifth-sprite index even while overflow is set, and a status read clears bit 1 of the number (GPGX's Mega Drive DMA check). The shipping core holds the first overflow index until the CPU reads status. | `src/sms/vdp.rs` (`tms_scan_index`, `read_status_inner`) |
 | SG-1000: sprites collide where a sprite's box covers a pixel an earlier sprite shows, not where their 1 bits meet | `src/sms/vdp.rs` (`tms_line`) |
 | 68000: divide by zero clears only C (the 68000 also clears V, sets Z and, for `DIVU`, copies bit 31 of the dividend into N); `DIVS` of `$80000000` by −1 gives a zero quotient instead of an overflow | `src/cpu/m68000.rs` |
 | Mega Drive: Musashi checks for an interrupt right after an SR write with the level from before a VDP write inside that instruction | `src/genesis/mod.rs` (`writes_sr`) |
@@ -1061,6 +1061,81 @@ the video and RAM of the other seven match:
 
 The first 1,644 of them ran before the DAC in all slots was added. Only
 `Combat Cars` and `Universal Solder` use that, and both were run again.
+
+### Auditing the 119 cartridge differences in 0.2.0-rc.1
+
+This is a separate 200-game sample. The shipping comparison ran 10,000
+frames per cartridge from power-on at `403c465` (same emulator source as
+the tag). It used GPGX `51348f6`, the scripted controls with seed 1 and
+both die-read FM chips. Only the differing cartridges needed a second
+pass with `gpgx-parity`. A match requires identical video levels and work
+RAM on every frame and audio inside the documented spectral and level
+tolerances. A diagnostic match identifies a reference difference. It
+does not certify the behavior of either emulator on a physical console.
+
+| System | Games | Shipping matches | Rechecked | Matched on recheck | Remaining |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mega Drive | 50 | 18 | 32 | 32 | 0 |
+| Master System | 50 | 16 | 34 | 24 | 10 audio only |
+| Game Gear | 50 | 29 | 21 | 21 | 0 |
+| SG-1000 | 50 | 18 | 32 | 32 | 0 |
+| Total | 200 | 81 | 119 | 109 | 10 |
+
+Isolated builds also replayed the same inputs with individual reference
+behaviors enabled. Comparing `tests/core_hash.c` outputs exposed the following
+effects even when a change was too small to cross the audio threshold.
+
+- **Mega Drive.** Letting the YM2612 slip at the frame boundary changed
+  audio and sometimes gameplay, including Comix Zone. Stale off-screen
+  sprite markers affected work RAM in Alex Kidd, Phantasy Star IV and
+  NFL 98. A synthetic Z80 DAC stream crossing NTSC and PAL frame ends
+  checks the chip phase separately from the number of host samples.
+- **8-bit systems.** Interrupt refresh counts and the extra four cycles of
+  Z80 block input instructions can change random numbers, polling times and
+  later play. Check `LD A,R` immediately inside both interrupt handlers,
+  including the seven-bit wrap. Check INI, IND and both repeating forms.
+  PSG tick rounding changes PCM even in games that pass the audio test.
+  Sindbad Mystery also responds to TMS sprite collision rules. Removing
+  only the sticky line interrupt from the diagnostic core changes memory
+  at frame 1,209 in Game Gear OutRun and frame 1,031 in SMS Xenon 2.
+- **Master System FM.** The ten residual cases total 29 audio frames.
+  Nine start at the first FM enable and last three frames each. Megumi
+  Rescue switches in frame 91 and differs for two frames starting at 92.
+  Their video and RAM match for the full run in diagnostic mode. The
+  following independent test isolates the reference's idle DAC step.
+
+To repeat the comparison, use a separate clean checkout of `403c465` and
+your own media. The second sweep may use just the differing games.
+
+```sh
+bash scripts/setup-local-media.sh gpgx
+cargo +stable build --release --locked --offline --features libretro --lib
+bash scripts/sweep-gpgx.sh "$ROMS" 10000 normal
+cargo +stable build --release --locked --offline --features libretro,gpgx-parity --lib --target-dir target/parity
+. scripts/env.sh
+bash scripts/sweep-gpgx.sh "$ROMS" 10000 diagnostic "target/parity/release/libblastcore.$DYLIB"
+```
+
+The idle FM test writes no notes. It waits for the analysis window to fill,
+then writes only the mixer control on frame 5. With the switch off both
+cores stay silent. With the switch on, the reference measures −56.3, −50.4
+and −57.7 dBFS on frames 5–7. Blastcore stays silent in both cases. The
+second comparison therefore returns 1. Keep the normal audio thresholds.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+for enabled in (0, 1):
+    rom = bytearray(16384)
+    rom[:14] = bytes.fromhex('f3 01 00 20 0b 78 b1 20 fb 3e 00 d3 f2 76')
+    rom[10] = enabled
+    Path(f'target/idle-{enabled}.sms').write_bytes(rom)
+PY
+for gate in 0 1; do
+    OPTIONS='ym2413=enabled;ym2413_core=nuked' target/core_diff \
+        "target/release/libblastcore.$DYLIB" "$GPGX_CORE" "target/idle-$gate.sms" 16
+done
+```
 
 ### Hacks with a stale checksum
 

@@ -163,7 +163,9 @@ pub struct Vdp {
     pub skip_render: bool,
     /// Sprites past the hardware limit, kept only when `sprite_limit` is off.
     extra: [Vec<[u8; 4]>; 2],
-    spr_ovr: bool,
+    /// Next line's overflow. 0 = none, 1 = Mode 4 or an older state's
+    /// boolean flag, 4..=31 = the fifth TMS sprite's table index.
+    spr_ovr: u8,
     /// First Mode 4 sprite collision: `(line << 8) | ((x + 13) >> 1)` (GPGX `spr_col`).
     spr_col: u16,
     /// Palette indices of the most recently rendered line (for HBlank `remap_line`).
@@ -256,7 +258,7 @@ impl Vdp {
             sprite_limit: true,
             skip_render: false,
             extra: [Vec::new(), Vec::new()],
-            spr_ovr: false,
+            spr_ovr: 0,
             spr_col: 0,
             last_idx: [0x40; 256],
             palette_ready: false,
@@ -390,10 +392,12 @@ impl Vdp {
         {
             self.status &= !2;
         }
-        let mut v = self.status | if self.regs[0] & 4 != 0 { 0x1f } else { 0 };
+        let mode4 = self.mode4();
+        let mut v = self.status | if mode4 { 0x1f } else { 0 };
         self.status &= 0x1f;
         if let Some((line, hc)) = timing
             && v & 0x20 != 0
+            && mode4
             && line == (self.spr_col >> 8)
             && (hc < (self.spr_col as u8) || hc > 0xf3)
         {
@@ -715,7 +719,7 @@ impl Vdp {
         // As in GPGX, the overflow flag found while parsing the previous
         // line is applied here, and sprites are parsed even with the display
         // off.
-        self.status |= (std::mem::take(&mut self.spr_ovr) as u8) << 6;
+        self.status |= u8::from(std::mem::take(&mut self.spr_ovr) != 0) << 6;
         if r[1] & 0x40 == 0 {
             self.parse_sprites(y as i32);
             self.last_idx.fill(0x40);
@@ -922,7 +926,7 @@ impl Vdp {
                 let entries = &self.vram[sat..sat + 128];
                 if entries[0] == 0xd0 {
                     self.obj_count[slot] = 0;
-                    self.status &= 0xe0;
+                    self.tms_scan_index(0);
                     return;
                 }
                 let table = if self.background.active() {
@@ -957,7 +961,16 @@ impl Vdp {
                         self.vram[sat + n * 4 + 3],
                     ];
                     if count == 4 {
-                        self.spr_ovr |= line < h;
+                        // The optional extra sprites affect only the picture.
+                        // Remember the first excess sprite even if we keep scanning.
+                        if i == end && line < h {
+                            if cfg!(feature = "gpgx-parity") {
+                                self.spr_ovr = 1;
+                            } else {
+                                self.spr_ovr = n as u8;
+                                i = n;
+                            }
+                        }
                         if self.sprite_limit {
                             i = n;
                             break;
@@ -970,7 +983,7 @@ impl Vdp {
                 }
             }
             self.obj_count[slot] = count as u8;
-            self.status = (self.status & 0xe0) | (i as u8 & 0x1f);
+            self.tms_scan_index(i as u8);
             return;
         }
         let height = if r[1] & 2 != 0 { 16 } else { 8 };
@@ -1009,7 +1022,7 @@ impl Vdp {
             }
             let o = [row, sat[xn + i * 2], n, 0];
             if count == 8 {
-                self.spr_ovr |= (0..h).contains(&line);
+                self.spr_ovr |= u8::from((0..h).contains(&line));
                 if self.sprite_limit {
                     break;
                 }
@@ -1022,9 +1035,27 @@ impl Vdp {
         self.obj_count[slot] = count as u8;
     }
 
+    /// TMS9918A status register, bits 6 and 4..0. Once the fifth sprite
+    /// flag is set, scanning later rows must leave its index alone until
+    /// the CPU reads status. GPGX keeps reporting the latest scan instead.
+    #[inline]
+    fn tms_scan_index(&mut self, index: u8) {
+        if cfg!(feature = "gpgx-parity") || self.status & 0x40 == 0 {
+            self.status = (self.status & 0xe0) | (index & 0x1f);
+        }
+    }
+
     fn tms_line(&mut self, y: usize) {
         let r = self.regs;
-        self.status |= (std::mem::take(&mut self.spr_ovr) as u8) << 6;
+        let pending = std::mem::take(&mut self.spr_ovr);
+        if pending != 0 {
+            // A status read between sprite evaluation and this line can
+            // release the previous latch. Publish the queued index then.
+            if pending >= 4 {
+                self.tms_scan_index(pending);
+            }
+            self.status |= 0x40;
+        }
         if r[1] & 0x40 == 0 {
             self.parse_sprites(y as i32);
             self.last_idx.fill(0x40);
@@ -1256,7 +1287,8 @@ impl Vdp {
             }
         }
         w.bytes(&self.obj_count);
-        w.bool(self.spr_ovr);
+        // Still one byte. Old readers accept any nonzero value as true.
+        w.u8(self.spr_ovr);
         w.u16(self.spr_col);
         w.u16(self.height);
     }
@@ -1292,7 +1324,7 @@ impl Vdp {
             }
             let c = r.u8().min(8);
             self.obj_count = [c, 0];
-            self.spr_ovr = r.bool();
+            self.spr_ovr = u8::from(r.bool());
             self.spr_col = 0;
         } else {
             for slot in &mut self.obj {
@@ -1304,7 +1336,7 @@ impl Vdp {
             for c in &mut self.obj_count {
                 *c = (*c).min(8);
             }
-            self.spr_ovr = r.bool();
+            self.spr_ovr = r.u8().min(31);
             self.spr_col = r.u16();
         }
         let h = r.u16();
@@ -1378,6 +1410,62 @@ fn row_pixels(planes: [u8; 4]) -> u64 {
 #[cfg(test)]
 mod sprite_limit_tests {
     use super::*;
+
+    #[test]
+    fn tms_status_ignores_mode4_register_bit_and_collision_position() {
+        let mut v = Vdp::new(Kind::Tms, false);
+        // Register 0 bit 2 selects Mode 4 only on later VDPs.
+        v.write_ctrl(4);
+        v.write_ctrl(0x80);
+        v.status = 0x65;
+        v.spr_col = (7 << 8) | 100;
+        assert_eq!(v.read_status_at(7, 10), 0x65);
+        assert_eq!(v.read_status_at(7, 120), 5);
+    }
+
+    #[test]
+    #[cfg(not(feature = "gpgx-parity"))]
+    fn fifth_sprite_stays_latched_until_read_even_with_extra_sprites() {
+        for limit in [true, false] {
+            for skip in [true, false] {
+                let mut v = Vdp::new(Kind::Tms, false);
+                v.sprite_limit = limit;
+                v.skip_render = skip;
+                v.regs[1] = 0x40;
+                v.regs[5] = 0x7e;
+                // Line 8 has sprites 0, 1, 2, 3, 5 and 6. Sprite 0 leaves
+                // on line 9, so the fifth sprite there is number 6.
+                for (n, y) in [0, 7, 7, 7, 80, 7, 7, 0xd0].into_iter().enumerate() {
+                    v.vram[0x3f00 + n * 4] = y;
+                }
+                v.parse_sprites(7);
+                v.render_line(8);
+                // The first overflow is visible. The next is in the pipeline.
+                let mut saved = StateWriter::new();
+                v.save(&mut saved);
+                let mut loaded = Vdp::new(Kind::Tms, false);
+                loaded.sprite_limit = limit;
+                loaded.skip_render = skip;
+                let mut reader = StateReader::new(&saved.buf);
+                loaded.load(&mut reader);
+                assert!(!reader.bad);
+                for chip in [&mut v, &mut loaded] {
+                    let mut unread = chip.clone();
+                    unread.render_line(9);
+                    unread.vram[0x3f00] = 0xd0;
+                    unread.render_line(10);
+                    assert_eq!(unread.read_status() & 0x5f, 0x45);
+                    assert_eq!(chip.read_status() & 0x5f, 0x45);
+                    assert_eq!(chip.read_status() & 0x40, 0);
+                    chip.vram[0x3f00] = 0xd0;
+                    chip.render_line(9);
+                    assert_eq!(chip.read_status() & 0x5f, 0x46);
+                    chip.render_line(10);
+                    assert_eq!(chip.read_status() & 0x5f, 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn tms_row_and_sprite_masks_match_individual_pixels() {
@@ -1555,10 +1643,13 @@ mod sprite_limit_tests {
     fn lifting_the_limit_draws_more_sprites_but_keeps_the_flags() {
         let (pixel, backdrop, v) = line_with_9_sprites(true);
         assert_eq!(pixel, backdrop, "the hardware stops at eight sprites");
-        assert!(v.spr_ovr && v.status & 0x20 == 0);
+        assert!(v.spr_ovr != 0 && v.status & 0x20 == 0);
         let (pixel, backdrop, v) = line_with_9_sprites(false);
         assert_ne!(pixel, backdrop, "the ninth sprite is drawn");
-        assert!(v.spr_ovr && v.status & 0x20 == 0, "flags as on hardware");
+        assert!(
+            v.spr_ovr != 0 && v.status & 0x20 == 0,
+            "flags as on hardware"
+        );
     }
 
     /// Line 0 with nine sprites, the first two overlapping, in Mode 4 or in
@@ -1605,7 +1696,7 @@ mod sprite_limit_tests {
         for mode4 in [true, false] {
             let (drawn, picture, v) = colliding_line(mode4, false);
             assert!(
-                v.status & 0x20 != 0 && v.spr_ovr,
+                v.status & 0x20 != 0 && v.spr_ovr != 0,
                 "mode 4 {mode4}: collision and overflow"
             );
             assert_ne!(picture[4], 0x808080, "mode 4 {mode4}: drawn");

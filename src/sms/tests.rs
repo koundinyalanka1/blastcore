@@ -695,6 +695,35 @@ fn a_psg_level_sounds_from_the_clock_of_its_write() {
 
 /// GPGX mutes the FM sound back to the last write to the chip.
 #[test]
+fn enabling_idle_fm_does_not_create_a_click_or_shift_sample_delivery() {
+    // Wait until the analysis window is full. OUT ($F2),A enables the
+    // mixer in frame 5, without touching any voice or PSG register.
+    let mut rom = vec![0; 0x4000];
+    rom[..14].copy_from_slice(&[
+        0xf3, 0x01, 0, 0x20, // DI / LD BC,$2000
+        0x0b, 0x78, 0xb1, 0x20, 0xfb, // DEC BC / LD A,B / OR C / JR NZ,-5
+        0x3e, 0, 0xd3, 0xf2, 0x76, // LD A,n / OUT ($F2),A / HALT
+    ]);
+    let mut muted = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    rom[10] = 1;
+    let mut enabled = Sms::new(Model::MasterSystem, &rom, false).unwrap();
+    for m in [&mut muted, &mut enabled] {
+        m.set_fm(Some(true));
+    }
+    for frame in 1..=16 {
+        muted.run_frame();
+        enabled.run_frame();
+        assert_eq!(enabled.hw.audio_control & 1, u8::from(frame >= 5));
+        assert_eq!(muted.hw.audio_control & 1, 0);
+        assert!(!enabled.audio.is_empty());
+        assert_eq!(enabled.audio, muted.audio);
+        assert!(enabled.audio.iter().all(|&s| s == 0));
+        muted.audio.clear();
+        enabled.audio.clear();
+    }
+}
+
+#[test]
 fn an_fm_mute_spares_the_sound_before_it() {
     let mut m = Sms::new(Model::MasterSystem, SMS, false).unwrap();
     m.set_fm(Some(true));

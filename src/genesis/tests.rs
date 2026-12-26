@@ -697,6 +697,33 @@ fn a_picture_has_240_lines_at_both_rates() {
 }
 
 #[test]
+fn a_z80_dac_stream_keeps_the_ym_clock_at_frame_boundaries() {
+    let rom = rom_with_header(0x4000, b"", b"");
+    for pal in [false, true] {
+        let mut g = Genesis::new(&rom, Some((true, pal))).unwrap();
+        (g.hw.z80_reset, g.hw.z80_busreq) = (false, false);
+        // Enable the DAC, select its data register, then write every 29
+        // T-states. The bus access can land past the last line of a frame.
+        for (port, value) in [(0, 0x2b), (1, 0x80), (0, 0x2a)] {
+            g.hw.z80_area_write(0x4000 + port, value, false);
+        }
+        g.hw.zram[..6].copy_from_slice(&[0x32, 1, 0x40, 0x3c, 0x18, 0xfa]);
+        let frame = u32::from(g.hw.vdp.total_lines()) * LINE_MCLK;
+        let mut slipped = false;
+        for n in 1..=32 {
+            g.run_frame();
+            slipped |= g.hw.ym_lead() != 0;
+            assert_eq!(g.audio.len() / 2, (n * frame / YM_DIV) as usize);
+        }
+        // The diagnostic build reproduces the reference's clock slip.
+        // Neither build should lose a host sample or mute the stream.
+        assert_eq!(slipped, cfg!(feature = "gpgx-parity"), "PAL={pal}");
+        assert!(g.audio.iter().any(|&s| s > 1000));
+        assert!(g.audio.iter().any(|&s| s < -1000));
+    }
+}
+
+#[test]
 fn sound_chips_run_to_each_access() {
     // A DAC stream written twice a line keeps both values, and a level
     // sounds from the first sample on whose DAC slot (cycles 4 to 7) it

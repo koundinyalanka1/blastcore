@@ -50,7 +50,9 @@ Both emulators ran 10,000 scripted frames per game on the runtime source from `6
 | SG-1000 | 50 | 20 | 20 | 19 | 18 |
 | Total | 200 | 119 | 89 | 109 | 81 |
 
-A single differing frame prevents a whole-game match. The audio comparison measures level and frequency bands. The timing checks above measure sample delivery against the core's video clock. They answer different questions. The project documents [deliberate hardware differences](https://github.com/koundinyalanka1/blastcore/blob/v0.2.0-rc.1/docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6). Individual mismatches in this run still need review.
+A single differing frame prevents a whole-game match. The audio comparison measures level and frequency bands. The timing checks above measure sample delivery against the core's video clock. They answer different questions. The project documents [deliberate hardware differences](https://github.com/koundinyalanka1/blastcore/blob/v0.2.0-rc.1/docs/DIAGNOSTICS.md#deliberate-differences-from-gpgx-51348f6).
+
+The [follow-up audit](DIAGNOSTICS.md#auditing-the-119-cartridge-differences-in-020-rc1) reproduced all 119 differences. Enabling diagnostic reference behavior yielded 109 further matches. The ten remaining cases totaled 29 frames of audio differences at FM enable. The published binaries and the shipping counts above are unchanged. The subsequent TMS sprite status fix is on main.
 
 ## Remaining limits
 

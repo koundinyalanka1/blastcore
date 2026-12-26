@@ -403,6 +403,56 @@ That count predates M2e and M7a and is not the current baseline. The dated log
 entries below record the current checkout's verification. No milestone after M1
 is marked complete solely on the strength of starter or ABI tests.
 
+### 2026-12-26 · Cartridge audit and the first TMS sprite overflow
+
+The [119-game review](docs/DIAGNOSTICS.md#auditing-the-119-cartridge-differences-in-020-rc1)
+reproduced the shipping results from `403c465`. Run `tests/core_diff.c` as
+in `scripts/sweep-gpgx.sh` against `51348f6`, 10,000 scripted frames for each
+of the 200 private cartridges. All ran. Replaying the 119 differences in
+diagnostic mode matched video and work RAM in all 119, and audio in 109.
+All 29 remaining audio frames fell at FM enable. A silent synthetic ROM
+reproduced the reference transient. The production mixer stays silent.
+
+The TMS9918A status register identifies the fifth sprite on the first
+overflowing line until read. A subsequent scan could replace the index,
+even with zero if the table ended immediately. Removing the visual
+sprite limit used to change the number too. Preserve the unread latch
+and queue the next line's index separately in the existing one-byte
+overflow field. Old 0/1 states still load. Only Mode 4 uses the Mode 4
+status mask and collision position. No frontend option or ABI changes.
+
+- `cargo +stable test --locked --offline --lib fifth_sprite` reproduced
+  $40 instead of $45 before the fix. Tests cover adjacent overflows,
+  status reads, unlimited sprites, frameskip and save/load. Added Z80
+  interrupt refresh and block-input tests, a PAL/NTSC Z80 DAC stream
+  and an idle FM gate test, including diagnostic timing expectations.
+- `FMT=rgb565 target/core_hash <core> <rom> 10000` for each build on
+  Linux ARM64 found changes in four SG-1000 games. Choplifter and
+  Hustle Chumy changed only in memory. Exerion and Sindbad Mystery
+  changed in video and audio too. All four already differed from GPGX.
+  Rechecked those changes directly with `core_diff`. The other 196
+  replays were bit-identical. The shipping match count remains 81/200.
+- `scripts/sweep-frame-pacing.py --frames 1200`, RGB565, two library
+  orders on hosted Linux ARM64. All 200 led GPGX in both orders. Median
+  uncapped FPS (core / GPGX) were 3,353 / 2,514 on Mega Drive, 12,309 /
+  7,984 on Master System, 13,668 / 8,982 on Game Gear and 13,860 /
+  8,137 on SG-1000. Zero wall or CPU misses or delivery failures in
+  480,000 timed frames. Maximum sample error 0.027743 ms. In a separate
+  comparison against the previous build the median per-game FPS changes
+  rounded to 0.0%, +0.3%, +0.1% and +0.3% respectively. Individual
+  measurements fluctuate. These runs do not establish a speedup over rc.1.
+- Formatting and all-feature Clippy passed. The sandbox denied loopback
+  sockets in three all-feature tests. Running `cargo +stable test --locked
+  --offline --lib --all-features -- netplay::tests player::tests` with
+  loopback access passed all 34.
+- `BLASTCORE_LIBRETRO=<new core> bash scripts/check-retroarch.sh <four cartridges>`
+  passed 12 cases in RetroArch 1.20.0 under Xvfb. The frontend used
+  null audio. Sample timing was checked separately.
+
+Physical VDP captures, sustained low-end phone and TV runs, commercial
+Pico and Sega CD media, speaker latency and a live RetroAchievements
+award **not run**. The stable release gates remain open.
+
 ### 2026-12-26 · RetroArch test readiness after publication
 
 [Publication](https://github.com/koundinyalanka1/blastcore/actions/runs/51906612971)

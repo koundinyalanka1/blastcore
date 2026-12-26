@@ -71,6 +71,55 @@ fn run_until_halt(cpu: &mut Z80, bus: &mut Ram, limit: usize) -> u64 {
 }
 
 #[test]
+fn block_input_charges_each_port_read_once() {
+    // INI, IND, INIR and INDR. A repeating instruction refetches both
+    // opcode bytes. Only a taken repeat adds five T-states.
+    let extra = if cfg!(feature = "gpgx-parity") { 4 } else { 0 };
+    for op in [0xa2, 0xaa, 0xb2, 0xba] {
+        let mut bus = Ram::new(&[0xed, op], 0);
+        let mut cpu = Z80::new();
+        cpu.set_bc(0x02be);
+        cpu.set_hl(0x8000);
+        let step = if op & 8 == 0 { 1 } else { -1 };
+        let again = op & 0x10 != 0;
+        assert_eq!(cpu.step(&mut bus), if again { 21 } else { 16 } + extra);
+        assert_eq!(bus.mem[0x8000], 0xbe);
+        assert_eq!((cpu.b, cpu.hl(), cpu.r), (1, (0x8000 + step) as u16, 2));
+        if again {
+            assert_eq!(cpu.pc, 0);
+            assert_eq!(cpu.step(&mut bus), 16 + extra);
+            assert_eq!(bus.mem[(0x8000 + step) as usize], 0xbe);
+            assert_eq!((cpu.b, cpu.hl(), cpu.r), (0, (0x8000 + 2 * step) as u16, 4));
+        }
+        assert_eq!(cpu.pc, 2);
+    }
+}
+
+#[test]
+fn ld_a_r_observes_the_interrupt_acknowledge_and_wraps_only_seven_bits() {
+    for nmi in [false, true] {
+        let mut bus = Ram::new(&[0xed, 0x5f], if nmi { 0x66 } else { 0x38 });
+        let mut cpu = Z80::new();
+        cpu.r = 0xfd;
+        cpu.iff1 = true;
+        cpu.im = 1;
+        if nmi {
+            cpu.nmi();
+        } else {
+            cpu.irq = true;
+        }
+        assert_eq!(cpu.step(&mut bus), if nmi { 11 } else { 13 });
+        assert_eq!(cpu.step(&mut bus), 9);
+        let expected = if cfg!(feature = "gpgx-parity") {
+            0xff
+        } else {
+            0x80
+        };
+        assert_eq!((cpu.a, cpu.r), (expected, expected));
+    }
+}
+
+#[test]
 fn z80_ldir_copies_and_times_block() {
     // LD HL,$0100; LD DE,$0200; LD BC,4; LDIR; HALT
     let mut bus = Ram::new(&[0x21, 0, 1, 0x11, 0, 2, 0x01, 4, 0, 0xed, 0xb0, 0x76], 0);
